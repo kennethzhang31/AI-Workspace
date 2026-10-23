@@ -153,3 +153,4 @@ No assumptions about lost state unless a test covers it.
 - Odysseus: https://github.com/odysseus-dev/odysseus/tree/main
 - LabDeck local reference: /srv/data/repos/igvi-lab-deck/
 - Waystation local reference (inspiration for named sessions): /srv/data/repos/Waystation/
+- Opencode: https://github.com/anomalyco/opencode
