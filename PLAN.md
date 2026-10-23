@@ -1,215 +1,155 @@
 # AI Workspace Plan
 
-Updated: 2026-10-17 (Asia/Taipei)
-Status: architecture discussion; no application implementation yet.
+Updated: 2026-10-23
+Status: design agreed in discussion. No application exists yet. Phase 0
+acceptance tests are pending; earlier preliminary probes are not validated proof.
 
-## User direction
+## Product
 
-Build a personal self-hosted AI workspace with projects, agent chats, ordinary
-chat, files, artifact previews, research, task automation, and cron scheduling.
-Use Odysseus as the preferred repository-structure reference. Use the local
-LabDeck project for project navigation, agent interactions, approvals, persistent
-sessions, file previews, and activity presentation.
+- One desktop workspace combining Odysseus (dashboard, chat, research,
+  artifacts, cron), LabDeck (coding projects, prompts, changes, previews) and
+  Waystation (persistent named sessions).
+- OpenCode agents do the work, with multiple providers and models. We do not
+  rebuild the agent loop.
+- OpenCode is a pinned upstream dependency, not a fork. Check its license before
+  reusing anything; patch upstream minimally, only for a proven unsupported need.
 
-A desktop app is an explicit user requirement, alongside self-hosting. The
-primary client is an installed desktop application connected to an independent
-self-hosted server. Browser access is optional. Scheduled execution must not
-depend on an open desktop client. Self-hosting did not replace the desktop
-requirement; the earlier browser-primary interpretation was incorrect.
+## Stack
 
-## Discussion history
+- Client: Tauri 2, React + TypeScript, Vite, Tailwind, shadcn/ui, TanStack Query.
+  Desktop is primary, running locally, Linux first. A responsive phone client
+  may come later, over a private VPN with authenticated HTTPS.
+- Engine: Python FastAPI on its own Python runtime.
+- Bridge/supervisor: uses a client generated from the pinned OpenAPI spec, plus
+  a narrow, tested SSE layer.
+- Storage: SQLite (WAL) on a local disk on the same host; SQLAlchemy Core with
+  explicit transactions; Alembic migrations; artifacts on the filesystem.
 
-1. Considered a desktop client backed by an independent server.
-2. Proposed a TypeScript monorepo with apps and shared packages.
-3. User preferred self-hosting and then explicitly preferred Odysseus structure.
-4. Revised proposal to a Python backend with top-level core, routes, services,
-   integrations, and deployment directories. React/TypeScript remains a frontend
-   proposal, not an explicit user decision or a description of Odysseus.
-5. User requested this file to track discussion and a source-based comparison.
-6. User reaffirmed the desktop app requirement. Desktop is the primary client;
-   self-hosting describes the backend deployment, not a browser-only product.
+## Ownership and processes
 
-## Proposed architecture
+- OpenCode store: native sessions, messages, context, tools, subagents and
+  permission enforcement.
+- Workstation store: intent, tasks, audit, captured events, processes, artifact
+  refs, native generation/session IDs. It logs native activity; it does not
+  rebuild OpenCode internals. Native replay is not guaranteed.
+- Captured output is coalesced. Engine and bridge exchange commands only through
+  shared SQLite; neither calls the other directly or controls its lifecycle.
+- Separate systemd units for the engine, the bridge, each private OpenCode
+  instance and each project process. They are not children, so they should
+  survive restarts (subject to Phase 0).
+- A generation identifies one OpenCode instance invocation. Engine/bridge
+  restarts preserve it; a native restart creates a new one.
+- One OpenCode instance per project if worktree handling and native identity
+  check out; otherwise fall back to a smaller scope.
+- Each instance: loopback auth; isolated config/data/state; no unsupported
+  external TUI attachments. Inherited global config and project/worktree
+  configs/plugins are blocked, and the block verified. Host credentials use
+  minimal, supported methods only.
 
-- Installed desktop client connected to a self-hosted backend. Tauri with a
-  narrow Rust native bridge is proposed; framework choice is not yet finalized.
-- Modular monolith backend with a separate execution worker process.
-- Python + FastAPI + Uvicorn backend; Pydantic request/response schemas.
-- SQLAlchemy + SQLite initially; filesystem storage for projects and artifacts.
-- Versioned database migrations; Alembic is a candidate, not yet selected.
-- HTTP commands/queries and persisted SSE run events with reconnect cursors.
-- One execution service for interactive agents, research, and automation.
-- Server owns application database writes; workers claim jobs and submit events
-  through an authenticated internal interface. The queue is database-backed.
-- Server owns project paths and configured mounted folders. Remote client files
-  require explicit upload/download; local worker pairing is future work.
-- React + TypeScript frontend is proposed, bundled into the desktop app. It
-  connects to the server through authenticated HTTP and SSE. Optional browser
-  access can reuse the frontend. Vanilla ES modules remain an alternative.
-- The desktop bridge owns native file dialogs, credential-vault integration,
-  notifications, and external file opening. Business logic stays on the server.
-- Closing the app disconnects the client without stopping server runs or cron.
-  The server may run on the same machine or a remote self-hosted machine; local
-  service startup/installation and desktop packaging remain design decisions.
-- Docker Compose deployment. Initially server and worker; search and vector
-  services are optional additions whose need must be established.
+## Concepts
 
-## Architecture diagram
+- Provider route, runtime, profile, session, task, run (one attempt), project
+  process.
+- Profiles (assistant, planner, builder, reviewer, researcher) set model, tools,
+  skills, permissions and limits. Each run snapshots its profile.
+- Native subagents now; host-managed team tasks later, with one orchestration
+  owner.
 
-Proposed components and connections; framework choices remain provisional.
-The server and workers run independently of the desktop app, either on the same
-computer or on a remote self-hosted machine.
+## Chat vs Work (same conversation UI)
 
-```mermaid
-flowchart TB
-    desktop["Desktop app: primary client<br/>Tauri + React/TypeScript proposed"]
-    browser["Optional browser client"]
+| Aspect | Chat | Work |
+|---|---|---|
+| Repo | None (scratch instance) | Assigned repo |
+| Edit/shell/delegation/workstation mutations | Denied | Per permissions |
+| Tools | Explicit, tested allowlist | Profile tools |
+| Reads | Scoped; optional search per policy | Repo scope |
+| Unverified reads | Denied; attachments inline or direct-provider fallback | n/a |
 
-    subgraph host["Self-hosted backend"]
-        api["API and authentication<br/>Python + FastAPI"]
-        services["Application services<br/>Projects, chat, research, artifacts, automations"]
-        scheduler["Cron scheduler<br/>Timezones and occurrence policies"]
-        execution["Execution service<br/>Queue, approvals, cancellation, recovery"]
-        db[("SQLite via SQLAlchemy<br/>Metadata, queue, events, schedules")]
-        workers["Separate worker processes<br/>Agent runs, research, preview generation"]
-        files[("Server filesystem<br/>Project folders and versioned artifacts")]
+- Chat→Work is an explicit escalation, with a new session or handoff if needed.
+  Switching to Chat does not stop active work. General chat is first-class (1b).
 
-        api --> services
-        services --> execution
-        scheduler -->|Enqueue scheduled runs| execution
-        services --> db
-        execution --> db
-        services --> files
-        workers -->|Claim jobs and submit events via internal API| execution
-        workers -->|Scoped file access| files
-    end
+## Processes, previews, isolation
 
-    external["External integrations<br/>Model providers, agent runtimes, search, MCP"]
-    desktop -->|Authenticated HTTP commands and queries| api
-    api -->|Persisted SSE events| desktop
-    browser -.->|HTTP and SSE| api
-    workers --> external
-```
+- Managed dev servers/watchers have their own lifecycle, separate from finite
+  agent attempts: logs, ports, readiness, URL, stop/restart. Worktrees are kept
+  while referenced.
+- Single writer by default; isolated parallel worktrees are opt-in. Integration
+  needs approval and uses exact revisions. Non-Git projects are not forced into Git.
+- Untrusted previews open in the system browser on loopback at first, with no
+  Tauri IPC and no credentials; later, a distinct authenticated origin. A
+  terminal comes later, as a WebSocket exception.
 
-Chat requests, research tasks, and scheduled automations use the same execution
-service. Workers report state through the server rather than writing application
-tables directly. Closing the desktop app leaves backend jobs and cron running;
-the backend host must remain available. Worker process separation alone does
-not provide a security sandbox.
+## Workstation tools
 
-## Proposed repository structure
+- MCP vs custom tools: decided in Phase 0. Native tools stay unchanged.
+- Small surface: recipe discovery/status, process start/stop, logs, artifacts;
+  review later.
+- Recipes are human-approved and immutable, with the hash stored outside the
+  writable repo; restarts use the snapshot. Limitation: repo scripts stay mutable.
+- Scope derives from the authenticated session/tool ID with a per-instance MCP
+  identity; if unverified, fall back to a smaller scope or trusted correlation.
+  Mutating tools fail closed without a trusted native call/adapter ID.
+- Host keys let transport retry the same call; new calls are distinct. Starting
+  a recipe with an active process returns it or a conflict. Unknown outcomes are
+  never auto-retried.
+- Stop only verified, owned processes, never by raw PID. Log redaction of
+  sensitive data is best effort.
 
-```text
-ai-workspace/
-  app.py                 Application composition and startup
-  pyproject.toml         Backend dependencies and tooling
-  core/                  Configuration, auth, database, events, storage
-  routes/                HTTP endpoints, validation, event streams
-  services/
-    projects/
-    conversations/
-    execution/           Queue, run lifecycle, approvals, recovery
-    research/            Investigations, sources, findings, reports
-    artifacts/           Versions, extraction, preview processing
-    automations/         Definitions, cron, schedule occurrences
-  integrations/
-    providers/           Model endpoint adapters
-    runtimes/            Agent runtime adapters
-    search/
-  tools/                 Agent-callable adapters to application services
-  mcp_servers/           Workspace capabilities exposed over MCP
-  frontend/              Shared client UI, proposed React/TypeScript
-  desktop/               Proposed Tauri shell, Rust bridge, native packaging
-  migrations/
-  config/
-  docker/
-  scripts/
-  tests/
-  docs/
-  .env.example
-  compose.yaml
-```
+## Approvals, state, safety
 
-Routes and agent tools call services. Services use core infrastructure and
-integration interfaces. Avoid feature-specific logic accumulating in core or
-app.py. These directories do not imply independent microservices.
+- An approval covers one exact native request in one generation, or a
+  workstation human recipe/merge action. It is operation-scoped, expires, is
+  one-shot, and never allows something OpenCode denied.
+- State and event writes are transactional, with CAS, leases and fencing.
+- Cancellation stays pending until termination is confirmed. Until then the run
+  may still cause effects. Unknown side-effect outcomes are never automatically
+  re-executed.
+- OS separation of the agent from the DB and secrets is required before any
+  powerful shell. No sandbox claims based on hooks, MCP or worktrees.
+- Usage comes from the runtime; unknown or estimated values are labeled.
+  Budgets are soft, with no hard cap.
 
-## Core records and execution rules
+## Phase 0 (2 focused engineering days)
 
-Records: workspace, project, conversation, message, task, run, run event,
-approval, artifact/version, investigation/source/finding, automation, schedule,
-and schedule occurrence.
+Output: a short matrix marking each item confirmed, fallback or blocked, with
+evidence (version, commands, date) and retained tests. No open-ended docs.
 
-- A task is an objective; a run is one execution attempt. Retrying creates a run.
-- Persist ordered events before streaming. Desktop/browser disconnect does not
-  cancel server execution.
-- Track worker leases/heartbeats; reconcile interrupted work after restart.
-- Do not automatically replay uncertain external side effects.
-- Scope approvals to run and operation; cancellation expires pending requests.
-- Start with one writing run per project. Concurrent writing needs isolation.
-- Artifact versions preserve earlier outputs and producing-run provenance.
-- Research stores evidence and reports outside conversation text.
-- Scheduler records cron, IANA timezone, overlap, missed-run, timeout, retry,
-  and execution-budget policies. Unique occurrences prevent duplicate enqueue.
-- Execution is at least once; external effects need idempotency where possible.
-- Unattended runs use explicit permission policies or wait for human approval.
-- Worker process separation is not an OS sandbox. Define filesystem, process,
-  credential, and network enforcement before enabling powerful tools.
+1. Pin exact version, checksum, license, spec.
+2. Health, sessions, events, reconnect, abort.
+3. Model selection, auth, usage.
+4. Chat allowlist, scoped reads, isolation including repo config override.
+5. MCP/native tool identity; listing a real pending permission after a
+   same-generation reconnect.
+6. Worktree: the target the tool actually acts on.
+7. Generated client; systemd survival; OS separation.
 
-## Reference inspection: Odysseus main
+Pending requests after a generation restart, or with missing state, fail closed.
+No assumptions about lost state unless a test covers it.
 
-Inspected online on 2026-10-16. These are observations of fetched main-branch
-files, not pinned-commit guarantees or a complete runtime audit.
+## Phases
 
-Structure: app.py, core/, routes/, src/, services/, integrations/, mcp_servers/,
-static/, config/, docker/, scripts/, tests/, specs/, companion/, and website/.
-core contains auth/database/middleware; src contains substantial agent, model,
-chat, memory, and background-job logic; services contains research/search/shell
-and other feature areas. Our proposed services layout consolidates feature logic
-rather than copying the split between src and services.
+- **1a:** One repo, one session, approvals, diffs, managed recipe preview.
+  Proof: the agent finishes and the preview keeps running. Easy same-generation
+  resync. Cost display.
+- **1b:** Chat, files, profiles.
+- **2:** Hard recovery: lost native state, stale owner, unknown effects.
+- **3:** Teams, research, cron, remote access, other runtimes.
 
-Verified technologies:
-- Python FastAPI/Uvicorn, Pydantic, HTTPX, SQLAlchemy.
-- SQLite by default; external PostgreSQL configuration and psycopg2 dependency.
-- Static HTML/CSS/JavaScript, raw ES modules served by FastAPI without a frontend
-  build step. It is not the React/TypeScript frontend proposed for our project.
-- ChromaDB HTTP client and FastEmbed local ONNX embeddings.
-- croniter, MCP Python SDK, pypdf, BeautifulSoup, Markdown and nh3 sanitization.
-- bcrypt, cryptography, pyotp, pytest and pytest-asyncio.
-- Compose includes application, ChromaDB, SearXNG, and ntfy services.
-- app.py describes single-process operation by convention; Compose enables
-  in-process pollers/tasks. Our independent durable worker is a proposed change,
-  not an established property of Odysseus.
+## Manual verification (pending; nothing claimed as tested)
 
-Sources:
-- https://github.com/odysseus-dev/odysseus/tree/main
-- https://github.com/odysseus-dev/odysseus/blob/main/requirements.txt
-- https://github.com/odysseus-dev/odysseus/blob/main/app.py
-- https://github.com/odysseus-dev/odysseus/blob/main/core/database.py
-- https://github.com/odysseus-dev/odysseus/blob/main/docker-compose.yml
-- https://github.com/odysseus-dev/odysseus/tree/main/static
-- Local reference: /srv/data/repos/igvi-lab-deck/
+| Check | Expected | Status |
+|---|---|---|
+| OpenCode version, checksum, license pinned | Recorded and matching | Pending |
+| Global + project/worktree config/plugins ignored | Nothing inherited | Pending |
+| Chat edit/shell/delegation/workstation mutation/unscoped reads | Denied | Pending |
+| Pending permission after same-gen reconnect | Listed | Pending |
+| Mutating tool without trusted ID | Fails closed | Pending |
+| Engine/bridge restart | Instances and processes keep running | Pending |
+| Agent run ends | Preview URL still serves | Pending |
+| Cancel before confirmation | Shown as pending, not stopped; effects may continue until confirmed | Pending |
 
-## Delivery proposal
+## References (existing, not re-inspected)
 
-1. Desktop shell and server connection, project creation, authentication,
-   persistence, and self-hosted server deployment.
-2. One complete agent conversation with approvals, activity, files, previews,
-   cancellation, and reconnection.
-3. Durable background execution and interruption recovery.
-4. Automation definitions, cron, and execution history.
-5. Evidence-based research workflows and cited reports.
-6. Bounded parallel workers and isolated worktrees where needed.
-
-## Open decisions
-
-- React/TypeScript frontend versus Odysseus-style vanilla ES modules.
-- Desktop framework, target operating systems, installer/update strategy, and
-  optional same-machine server installation. Desktop itself is required.
-- First runtime/provider and direct-chat support priorities.
-- Single-owner initial release versus shared multi-user workspaces.
-- Worker isolation and unattended execution policy.
-- Search provider; when semantic retrieval warrants vector infrastructure.
-- Exact API conventions, migration tooling, dependency versions and lockfiles.
-- Independent implementation versus fork/reuse; assess upstream license terms
-  if copying code. Structural inspiration does not require a fork.
+- Odysseus: https://github.com/odysseus-dev/odysseus/tree/main
+- LabDeck local reference: /srv/data/repos/igvi-lab-deck/
+- Waystation local reference (inspiration for named sessions): /srv/data/repos/Waystation/
