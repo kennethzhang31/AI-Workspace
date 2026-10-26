@@ -1,0 +1,18 @@
+[Unit]
+Description=AI Workspace supervisor
+
+[Service]
+Type=exec
+WorkingDirectory=/srv/data/repos/ai-workspace
+EnvironmentFile=%h/.config/ai-workspace/managed.env
+ExecStart=/usr/bin/node --import /srv/data/repos/ai-workspace/node_modules/tsx/dist/loader.mjs /srv/data/repos/ai-workspace/packages/supervisor/src/main.ts
+Restart=on-failure
+RestartSec=2
+KillMode=control-group
+TimeoutStopSec=10
+UMask=0077
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=10
+
+[Install]
+WantedBy=default.target

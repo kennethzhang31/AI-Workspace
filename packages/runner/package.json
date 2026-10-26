@@ -1,0 +1,22 @@
+{
+  "name": "@ai-workspace/runner",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --root ../.. packages/runner/test",
+    "deliver": "tsx src/main.ts"
+  },
+  "dependencies": {
+    "@ai-workspace/repo-tools": "workspace:*",
+    "@ai-workspace/runtimes": "workspace:*",
+    "@ai-workspace/shared": "workspace:*",
+    "better-sqlite3": "^11.8.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12"
+  }
+}

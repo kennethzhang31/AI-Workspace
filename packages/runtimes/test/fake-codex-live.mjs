@@ -1,0 +1,85 @@
+#!/usr/bin/env node
+// A minimal live `codex app-server` stand-in: every turn calls one dynamic tool, then replies
+// with the tool's output. Received messages are appended to FAKE_CODEX_LOG as JSON lines.
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const log = (value) => appendFileSync(process.env.FAKE_CODEX_LOG, `${JSON.stringify(value)}\n`);
+const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
+let next = 1000;
+const waiting = new Map();
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line);
+  log(message);
+  if (message.method === undefined && waiting.has(message.id)) {
+    waiting.get(message.id)(message.result);
+    waiting.delete(message.id);
+    return;
+  }
+  const { id, method, params } = message;
+  if (method === 'initialize') send({ id, result: {} });
+  else if (method === 'model/list') {
+    // Two pages, so callers must follow `nextCursor`.
+    const pages = {
+      '': {
+        data: [
+          {
+            model: 'fake-sol',
+            displayName: 'Fake Sol',
+            description: 'Workhorse',
+            isDefault: true,
+            defaultReasoningEffort: 'low',
+            supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'ultra' }],
+          },
+        ],
+        nextCursor: 'page-2',
+      },
+      'page-2': {
+        data: [
+          {
+            model: 'fake-luna',
+            displayName: 'Fake Luna',
+            description: '',
+            isDefault: false,
+            defaultReasoningEffort: 'ultra',
+            supportedReasoningEfforts: [{ reasoningEffort: 'medium' }],
+          },
+        ],
+        nextCursor: null,
+      },
+    };
+    send({ id, result: pages[params.cursor ?? ''] });
+  }
+  else if (method === 'thread/start' || method === 'thread/resume')
+    send({ id, result: { thread: { id: params.threadId ?? 'thread-1' }, model: 'fake-model' } });
+  else if (method === 'turn/start') {
+    send({ id, result: { turn: { id: 'turn-1' } } });
+    const call = next++;
+    waiting.set(call, (result) => {
+      const text = result.contentItems.map((item) => item.text).join('');
+      send({
+        method: 'item/completed',
+        params: {
+          threadId: params.threadId,
+          item: { type: 'agentMessage', id: 'm1', text: `tool said ${text} (${result.success})` },
+        },
+      });
+      send({
+        method: 'turn/completed',
+        params: { threadId: params.threadId, turn: { id: 'turn-1', status: 'completed' } },
+      });
+    });
+    send({
+      id: call,
+      method: 'item/tool/call',
+      params: {
+        threadId: params.threadId,
+        turnId: 'turn-1',
+        callId: 'c1',
+        namespace: null,
+        tool: process.env.FAKE_CODEX_TOOL ?? 'task_report',
+        arguments: JSON.parse(process.env.FAKE_CODEX_ARGS ?? '{"kind":"finding","body":"x"}'),
+      },
+    });
+  }
+});

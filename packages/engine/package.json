@@ -1,0 +1,22 @@
+{
+  "name": "@ai-workspace/engine",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "scripts": {
+    "dev": "tsx src/main.ts",
+    "start": "tsx src/main.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --root ../.. packages/engine/test"
+  },
+  "dependencies": {
+    "@ai-workspace/db": "workspace:*",
+    "@ai-workspace/runtimes": "workspace:*",
+    "@ai-workspace/shared": "workspace:*",
+    "@hono/node-server": "^1.13.8",
+    "hono": "^4.7.2",
+    "yaml": "2.8.1",
+    "zod": "^4.6.7"
+  }
+}

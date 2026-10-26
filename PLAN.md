@@ -1,156 +1,135 @@
-# AI Workspace Plan
+# AI Workspace: proposed baseline
 
-Updated: 2026-10-23
-Status: design agreed in discussion. No application exists yet. Phase 0
-acceptance tests are pending; earlier preliminary probes are not validated proof.
+Updated: 2026-10-25
+Status: Phase 1 partial. Coordination, project-owned sessions, exact approvals, bounded runner transport and one-shot approval consumption are implemented. The next increment adds opt-in managed Codex text tasks with authenticated supervisor dispatch, independent systemd runners, a pinned tools-disabled adapter, durable output and Stop. Full runtime qualification, Claude integration, repository editing, effectful approval callbacks and the remaining Build workbench gates are not complete. See [progress](docs/phase-1.md), [managed increment](docs/managed-codex-increment.md) and [qualification evidence](docs/evidence/managed-codex.md).
+
+Standalone direct-API Chat is now a bounded slice pulled forward from Phase 3: separate app-owned conversations, configured model picker, tools-free streaming/Stop, durable partial replies and association with existing projects. It uses its own provider credential, never runtime subscription authentication. This does not advance the managed execution/supervisor/adapter gates. See [Chat protocol](docs/chat-protocol.md).
+
+The browser connects automatically to the trusted local engine without a token or Authorization header; `AI_WORKSPACE_TOKEN` is no longer required. Engine and Vite remain bound to `127.0.0.1`. Public API access checks exact loopback Host authorities, a configured loopback Origin allowlist, and rejects cross-site Fetch Metadata even without Origin. Native local clients may omit Origin: local processes are trusted, not isolated by these guards. Runner-scoped credentials and provider API keys remain required; public routes cannot provision runners or consume their approval grants. LAN/Tailscale exposure and remote authentication remain future work.
 
 ## Product
 
-- One desktop workspace combining Odysseus (dashboard, chat, research,
-  artifacts, cron), LabDeck (coding projects, prompts, changes, previews) and
-  Waystation (persistent named sessions).
-- OpenCode agents do the work, with multiple providers and models. We do not
-  rebuild the agent loop.
-- OpenCode is a pinned upstream dependency, not a fork. Check its license before
-  reusing anything; patch upstream minimally, only for a proven unsupported need.
+Build a local-first workspace for research and software work. The app coordinates existing agent runtimes and tools; it does not implement its own coding-agent loop.
 
-## Stack
+**Deployment: one workstation.** This Linux device (Ubuntu, GNOME on Wayland) is the workstation and the only host. It runs the engine, supervisor, runners, dev servers, database, artifacts, and the browser or Electron client that the user works in directly. There is no separate server, remote engine host, or cloud relay. "Engine host" elsewhere in this plan and in the code means this workstation. Any later companion client connects to it directly.
 
-- Client: Tauri 2, React + TypeScript, Vite, Tailwind, shadcn/ui, TanStack Query.
-  Desktop is primary, running locally, Linux first. A responsive phone client
-  may come later, over a private VPN with authenticated HTTPS.
-- Engine: Python FastAPI on its own Python runtime.
-- Bridge/supervisor: uses a client generated from the pinned OpenAPI spec, plus
-  a narrow, tested SSE layer.
-- Storage: SQLite (WAL) on a local disk on the same host; SQLAlchemy Core with
-  explicit transactions; Alembic migrations; artifacts on the filesystem.
+**Workspace:** model-picker chat, sourced deep research with citations, model comparison, documents and memory. Later: notes, tasks, calendar, schedules, and finally email.
 
-## Ownership and processes
+**Build:** projects and managed task worktrees; sequential and parallel agent work; terminal; reviewable diffs with annotations sent to the agent; Chromium preview and managed dev servers; GitHub integration. A phone-accessible PWA is a companion, not a separate engine.
 
-- OpenCode store: native sessions, messages, context, tools, subagents and
-  permission enforcement.
-- Workstation store: intent, tasks, audit, captured events, processes, artifact
-  refs, native generation/session IDs. It logs native activity; it does not
-  rebuild OpenCode internals. Native replay is not guaranteed.
-- Captured output is coalesced. Engine and bridge exchange commands only through
-  shared SQLite; neither calls the other directly or controls its lifecycle.
-- Separate systemd units for the engine, the bridge, each private OpenCode
-  instance and each project process. They are not children, so they should
-  survive restarts (subject to Phase 0).
-- A generation identifies one OpenCode instance invocation. Engine/bridge
-  restarts preserve it; a native restart creates a new one.
-- One OpenCode instance per project if worktree handling and native identity
-  check out; otherwise fall back to a smaller scope.
-- Each instance: loopback auth; isolated config/data/state; no unsupported
-  external TUI attachments. Inherited global config and project/worktree
-  configs/plugins are blocked, and the block verified. Host credentials use
-  minimal, supported methods only.
+Projects may point to repositories, but research and documents must not require Git. Shared concepts include projects, sessions, runs/attempts, approvals, artifacts, and an activity feed. Native transcripts and checkpoints remain owned by their runtimes.
 
-## Concepts
+**Project creation on the workstation:** show the directory and instructions fields immediately, without an Advanced options disclosure. The browser and engine both run on the workstation. The single Browse button opens a native OS folder-selection dialog on the workstation desktop. Keep manual absolute-path entry. Native failures must be actionable; no in-app folder browser or directory-listing API is provided. Selection fills the field; cancellation leaves it unchanged. Existing project directory validation still applies.
 
-- Provider route, runtime, profile, session, task, run (one attempt), project
-  process.
-- Profiles (assistant, planner, builder, reviewer, researcher) set model, tools,
-  skills, permissions and limits. Each run snapshots its profile.
-- Native subagents now; host-managed team tasks later, with one orchestration
-  owner.
+The local brainstorm at `/srv/data/reference.md` is additional, nonbinding product vision: general chat and knowledge, projects and development, and optional future role-based orchestration sharing sessions, context, and artifacts. Keep providers, external runtimes, and roles distinct. Roles may eventually coordinate external runtimes after supervisor/adapters and lifecycle/authority gates are proven; autonomous teams are not a current capability or an earlier delivery promise. The brainstorm's broad engine, full sidebar, and alternate phase order are not adopted. **Projects with nested sessions remains the primary navigation; Build describes a capability, not a mandatory navigation item.** See the pinned [Orca](docs/orca-ui-research.md) and [Odysseus](docs/odysseus-ui-research.md) research for contextual workbench and broader chat/knowledge inspiration.
 
-## Chat vs Work (same conversation UI)
+## Runtime tiers
 
-| Aspect | Chat | Work |
-|---|---|---|
-| Repo | None (scratch instance) | Assigned repo |
-| Edit/shell/delegation/workstation mutations | Denied | Per permissions |
-| Tools | Explicit, tested allowlist | Profile tools |
-| Reads | Scoped; optional search per policy | Repo scope |
-| Unverified reads | Denied; attachments inline or direct-provider fallback | n/a |
+Use three explicit execution tiers, with capabilities visible in the UI:
 
-- Chat→Work is an explicit escalation, with a new session or handoff if needed.
-  Switching to Chat does not stop active work. General chat is first-class (1b).
+1. **Structured runtimes:** Claude Agent SDK and OpenAI Codex app-server. Use the SDK's published TypeScript types; generate Codex types with `codex app-server generate-ts` from the pinned runtime. Use their structured events, tool requests, approvals, and supported recovery features. This is the default tier for unattended agent work. Both adapters are required for the structured-runtime phase exit.
+2. **CLI sessions:** any interactive CLI in `node-pty`, including OpenCode, Gemini CLI, Pi, and Aider. Provide terminal input and attention hooks when available; heuristics may mark attention-needed but cannot establish structured approval semantics. Default to supervised use. Never auto-approve from terminal text or heuristics.
+3. **Direct model APIs:** provider APIs, OpenRouter, Ollama, and vLLM for direct chat/research/comparison and explicitly supported tool use. This is not a route for consuming subscription credentials.
 
-## Processes, previews, isolation
+Use official subscription authentication only inside the corresponding supported runtime. Phase 0 must verify current auth support, recovery behavior, and terms for Claude and Codex against primary sources and tests; do not promise compatibility before that evidence. Subscription-based Claude chat is allowed only through the Claude Agent SDK with tools disabled, and only after fail-closed behavior is proven. Direct APIs require their own credentials and billing route.
 
-- Managed dev servers/watchers have their own lifecycle, separate from finite
-  agent attempts: logs, ports, readiness, URL, stop/restart. Worktrees are kept
-  while referenced.
-- Single writer by default; isolated parallel worktrees are opt-in. Integration
-  needs approval and uses exact revisions. Non-Git projects are not forced into Git.
-- Untrusted previews open in the system browser on loopback at first, with no
-  Tauri IPC and no credentials; later, a distinct authenticated origin. A
-  terminal comes later, as a WebSocket exception.
+## Stack and process ownership
 
-## Workstation tools
+- **Engine:** Node.js + TypeScript + Hono (the user-requested implementation supersedes Fastify); `better-sqlite3` with WAL and local-disk storage; Drizzle migrations. The engine is the sole main-database writer.
+- **Workstation tools:** TypeScript MCP SDK, with a small, authenticated, per-session and per-project tool surface. Validate whether MCP is the best adapter boundary during Phase 0; do not expose unrestricted host tools.
+- **Client:** React, Vite, Tailwind, shadcn/ui, TanStack Query, Monaco, and xterm. Electron is a thin desktop client; the engine and work continue independently of its window.
+- **Optional companion (later):** the same React app as a PWA reaching the workstation directly over authenticated HTTPS through Tailscale. It is a client of the workstation engine, not a second host. ntfy may wake/notify, but notification payloads contain no sensitive content.
+- **OS support:** Linux on this workstation first, with systemd user units in the user's session. Import the graphical-session environment so desktop features such as the folder chooser work. Enable lingering only if work should keep running after logout, and keep logout/reboot outcomes explicit either way. Qualify launchd next; Windows is deferred. Use native service-manager operations rather than introducing a generic cross-platform lifecycle framework.
+- **Native-only folder selection (implemented, desktop qualification pending):** a narrowly scoped POST invokes fixed `/usr/bin/zenity` on Linux or `/usr/bin/osascript` with a static `choose folder` script on macOS, without a shell or interpolated caller data, under existing loopback/origin/body protections. One Browse button and manual entry appear in creation/settings. One engine-wide dialog, two-minute lifetime, bounded output and process-group cleanup on timeout/disconnect are implemented. Missing graphical prerequisites and chooser errors are actionable; cancellation preserves the field. Live workstation diagnosis found the healthy running engine returns 404 for the new route and requires an approved restart. Its graphical variables and accessible Wayland socket are present; a bounded real Zenity launch timed out and was reaped. Completed GNOME selection/cancellation and macOS host qualification remain pending. See [workstation setup and evidence](README.md#workstation-folder-selection).
 
-- MCP vs custom tools: decided in Phase 0. Native tools stay unchanged.
-- Small surface: recipe discovery/status, process start/stop, logs, artifacts;
-  review later.
-- Recipes are human-approved and immutable, with the hash stored outside the
-  writable repo; restarts use the snapshot. Limitation: repo scripts stay mutable.
-- Scope derives from the authenticated session/tool ID with a per-instance MCP
-  identity; if unverified, fall back to a smaller scope or trusted correlation.
-  Mutating tools fail closed without a trusted native call/adapter ID.
-- Host keys let transport retry the same call; new calls are distinct. Starting
-  a recipe with an active process returns it or a conflict. Unknown outcomes are
-  never auto-retried.
-- Stop only verified, owned processes, never by raw PID. Log redaction of
-  sensitive data is best effort.
+The engine and supervisor/control service are independent OS services. Each runner (PTY owner, structured-runtime wrapper, or direct-model job), and each dev server, is a separately managed OS unit, never a child whose lifecycle depends on the engine, Electron, or supervisor. The supervisor requests OS lifecycle operations and reconciles an inventory of owned units; it does not own their processes. Each runner owns its vendor process or API connection, terminal/approval lifetime, and runtime-specific state. Process survival does not guarantee a provider can resume an interrupted API stream.
 
-## Approvals, state, safety
+Closing the app or restarting the engine must not stop healthy runners or dev servers. A runner crash is not a transparent checkpoint: create a new incarnation, invalidate approvals for the old one, and do not blindly replay effects. Logout, reboot, and service-manager restart outcomes must be explicit; default to marking affected work interrupted unless a tested runtime recovery path proves otherwise.
 
-- An approval covers one exact native request in one generation, or a
-  workstation human recipe/merge action. It is operation-scoped, expires, is
-  one-shot, and never allows something OpenCode denied.
-- State and event writes are transactional, with CAS, leases and fencing.
-- Cancellation stays pending until termination is confirmed. Until then the run
-  may still cause effects. Unknown side-effect outcomes are never automatically
-  re-executed.
-- OS separation of the agent from the DB and secrets is required before any
-  powerful shell. No sandbox claims based on hooks, MCP or worktrees.
-- Usage comes from the runtime; unknown or estimated values are labeled.
-  Budgets are soft, with no hard cap.
+## Durable state and protocols
 
-## Phase 0 (2 focused engineering days)
+The workstation database stores intent and coordination metadata: project/session IDs, runtime and profile snapshots, run attempts and incarnations, exact pending approvals, owned-unit identity, artifact references, activity events, and explicit interrupted/unknown outcomes. Runtime-native transcripts and checkpoints stay in the runtime's supported storage. Artifacts are on local disk with database references.
 
-Output: a short matrix marking each item confirmed, fallback or blocked, with
-evidence (version, commands, date) and retained tests. No open-ended docs.
+When the engine is offline, each runner needs a small durable local outbox for pending requests/events, with monotonic sequence numbers and engine-side deduplication. Phase 0 chooses and tests the smallest suitable format, replay rules, bounds, and disk-full behavior; do not invent an unbounded append-only log. A runner must not begin new effects when its required durable record cannot be written. Recovery must tolerate duplicate delivery and an engine outage without losing or duplicating an approval decision.
 
-1. Pin exact version, checksum, license, spec.
-2. Health, sessions, events, reconnect, abort.
-3. Model selection, auth, usage.
-4. Chat allowlist, scoped reads, isolation including repo config override.
-5. MCP/native tool identity; listing a real pending permission after a
-   same-generation reconnect.
-6. Worktree: the target the tool actually acts on.
-7. Generated client; systemd survival; OS separation.
+Control protocols are authenticated and versioned. Identify a managed process by service-manager-owned unit identity and an incarnation, not a raw PID. Define the narrow lifecycle commands, health/inventory reconciliation, event ordering, reconnect and idempotency behavior in Phase 0. Bound local spools and logs; on disk exhaustion fail closed for new effects and preserve an actionable status where possible.
 
-Pending requests after a generation restart, or with missing state, fail closed.
-No assumptions about lost state unless a test covers it.
+An approval binds to one exact request, run attempt, and runner incarnation, with a request fingerprint and expiry. Exact duplicate decisions are idempotent only while current, unexpired and unconsumed. A scoped runner's consumption transaction sets `consumedAt` and one identity-only audit event before returning a single grant. This is **at-most-once grant**, not exactly-once effects: every subsequent consumption returns 409, including after a lost success response; observations of consumed requests never replay approved authority. Consumption is a claim, not evidence of an effect. Future adapters may act only on their first successful consume response and must never automatically retry an uncertain effect. Stale, missing, mismatched, or expired approvals fail closed. CLI attention detection never approves. Cancellation remains pending until termination is confirmed; report uncertain side effects.
 
-## Phases
+Profiles snapshot the selected model, tools, scopes, limits, and runtime configuration version for each attempt. Show usage and budgets when the runtime/provider supplies them; label estimates and unknown values explicitly. Never imply a hard cap where only a soft budget exists.
 
-- **1a:** One repo, one session, approvals, diffs, managed recipe preview.
-  Proof: the agent finishes and the preview keeps running. Easy same-generation
-  resync. Cost display.
-- **1b:** Chat, files, profiles.
-- **2:** Hard recovery: lost native state, stale owner, unknown effects.
-- **3:** Teams, research, cron, remote access, other runtimes.
+## Workflows and boundaries
 
-## Manual verification (pending; nothing claimed as tested)
+**Chat to Build is an explicit capability escalation.** Chat cannot edit repository/host files, run shell commands, delegate to coding agents, or cause external side effects. Product-owned persistence of conversations, documents, memory, and research artifacts is allowed through scoped app operations; research may use explicitly allowlisted retrieval tools. Moving to Build requests explicit project and capability scope and starts a new session or a clear handoff when required. Switching back to Chat does not silently stop active work.
 
-| Check | Expected | Status |
-|---|---|---|
-| OpenCode version, checksum, license pinned | Recorded and matching | Pending |
-| Global + project/worktree config/plugins ignored | Nothing inherited | Pending |
-| Chat edit/shell/delegation/workstation mutation/unscoped reads | Denied | Pending |
-| Pending permission after same-gen reconnect | Listed | Pending |
-| Mutating tool without trusted ID | Fails closed | Pending |
-| Engine/bridge restart | Instances and processes keep running | Pending |
-| Agent run ends | Preview URL still serves | Pending |
-| Cancel before confirmation | Shown as pending, not stopped; effects may continue until confirmed | Pending |
+**Git and parallelism:** keep work in managed worktrees; start sequentially and make isolated parallel worktrees opt-in initially. No automatic merge or push. Diff annotations retain the source revision and file/range fingerprint; mark them outdated when their snapshot changes. Review against a snapshot of exact revisions. Retention must account for dirty work and references. Non-Git projects remain supported for research/documents. GitHub access uses supported `gh` or GitHub API authentication; never prompt for or store raw Git credentials in agent-facing content.
 
-## References (existing, not re-inspected)
+**Preview and terminal:** previews run in separately managed project services with allocated ports, readiness state, logs, and explicit stop/restart. Treat repo code, browser content, and preview output as untrusted. Electron's embedded Chromium must have an isolated guest: no Node integration, preload bridge, app cookies, or unrestricted app IPC; deny dangerous navigation. Use separate origins/ports and no arbitrary remote proxy. Worktrees and service separation are lifecycle boundaries, not sandboxes.
 
-- Odysseus: https://github.com/odysseus-dev/odysseus/tree/main
-- LabDeck local reference: /srv/data/repos/igvi-lab-deck/
-- Waystation local reference (inspiration for named sessions): /srv/data/repos/Waystation/
-- Opencode: https://github.com/anomalyco/opencode
+**Orchestration (current priority; M0–M7 built 2026-10-26; runner hosting is opt-in until qualified on the workstation):** the engine is the orchestrator of record. A coordinator is an ordinary Claude or Codex session that also gets delegation tools (Claude SDK MCP server, Codex `dynamicTools`): `task_delegate({agent, spec, title})` (an agent from the shared library that is on the project's team), bounded `task_wait`/`task_status`, `task_result`, `task_cancel` and `task_message` (one worker or all of the coordinator's live workers). Each delegation creates a child worker session linked to its coordinator, with its own worktree and approvals. Workers report with `task_report`, `task_ask` and `task_done`. By default turns run on the engine's live agent host, where an engine restart interrupts work and pending approvals are denied. With `AI_WORKSPACE_LIVE_HOST=runner` and a supervisor, each session runs in its own runner unit. Its turns, exact durable approvals and workspace tool calls then survive an engine restart. No runtime starts, embeds or wraps the other: runtime-native subagents stay disabled (Codex `agents.enabled=false`, since `features.multi_agent*` does not remove them on 0.164.0; Claude `Task` and teammate tools disallowed) and Codex is never mounted as an MCP server inside Claude. Workers focus on one task. Each one receives its spec and returns a result: no delegation tools (depth 1), and no worker-to-worker messages or worker broadcasts. Communication is strictly coordinator to worker. Workers send only upward: status, a blocking question, a finding (such as a changed interface or broken fixture), or completion. The coordinator decides whether to relay a finding to one worker or all of them. A message to a running worker becomes a follow-up turn. Pause and stop go through the supervisor, not a prompt. Messages are information, never authority: they cannot widen tools or scope or count as approval. Approvals still go to the human inbox. The coordinator can never approve on a worker's behalf. A worker reports completion exactly once, keyed by task and session, so a stale session cannot complete a retry. It returns a short summary plus artifact and diff references, never its transcript. The engine enforces child-count and budget caps. Merges remain explicit human actions. Up to six workers run in parallel, three by default, each in its own worktree. Files changed by more than one task are flagged, never merged. Delivery sequence: [agents orchestration plan](docs/agents-orchestration.md). Orca at `77efa5a` is the closest reference (Run, Task, Dispatch, `worker_done` keyed by task and dispatch IDs, `ask`, decision gates, depth tracking). Its agents coordinate by running an `orca` CLI taught by a skill and a dispatch preamble, with work delivered into PTY terminals or native chat sessions through a mailbox. Ours are structured, authenticated tools, and a worker's completion report never grants authority.
+
+**Secrets and authority:** untrusted repositories, web pages, memory, email, and preview content may attempt prompt injection. Keep engine database, credentials, and control sockets inaccessible to shells by default. Before enabling unattended shell, demonstrate OS-level separation and provide only the minimal credentials a task actually needs. Hooks, MCP, worktrees, and prompts do not constitute a sandbox. Email is last: reading, drafting, and sending are distinct capabilities; email-derived tool actions remain inert until fresh exact human approval. Email content itself can never grant authority or count as approval.
+
+## Phase 0 — evidence and spikes (budget about one week)
+
+This is a budget, not a delivery-date guarantee. Produce a concise evidence matrix (version/commit, source, commands, date, result, fallback/blocker) and the minimal retained spike tests. Resolve these before committing to runtime promises:
+
+1. **Protocol and recovery:** pin candidate Claude Agent SDK and Codex app-server versions and schema sources. For each, exercise session start, events, tool approval held for minutes, approve/deny, cancellation, and resume/reconnect. Kill the engine and runner separately while an approval is pending; observe replay, identity, and side effects. Verify subscription auth setup/recovery and current terms from official sources. Mark unsupported or unverified behaviors as pending; do not infer them.
+2. **Process model:** on the workstation, prove systemd user units can independently start, stop, health-check, and reconcile engine, supervisor, each runner, and dev server; prove PTY reconnect after engine restart. Record logout/reboot behavior and define explicit interrupted states. Check launchd feasibility without promising support yet.
+3. **Configuration and capabilities:** prove tool disabling for subscription-backed Claude chat fails closed. Check runtime auth/config isolation and whether repo config can widen tools or expose credentials. Establish a safe CLI default with supervised input and no inferred approval.
+4. **Durability:** prototype the bounded runner outbox, engine-offline queuing, ordering/deduplication, disk-full fail-closed behavior, SQLite WAL/migrations, and recovery after engine/runner termination. Confirm old-incarnation approvals are rejected and no side-effecting request is blindly replayed.
+5. **Security boundaries:** threat-model untrusted repo/web/memory/preview input, Electron guest isolation, unit identity, secrets, control sockets, GitHub auth, and the boundary required before unattended shell. Worktrees/units alone are not isolation.
+6. **Reuse and licensing:** inspect candidate repositories at exact commits before borrowing anything. Orca's README and `package.json` indicate Electron, `node-pty`, Claude Agent SDK, Monaco, and xterm; these are useful reference points, not an architecture mandate. Its MIT license names Lovecast Inc (2026): if code is later imported, preserve the full copyright and license and record exact commit/file in `THIRD_PARTY_NOTICES`. Check dependency, asset, and trademark rights separately; do not copy Orca branding. Odysseus is reference-only: verify the exact commit's license before any reuse; no code or assets are imported by this plan. Do not make a blanket claim about all Odysseus versions or license obligations.
+
+Phase 0 exit requires evidence for the two structured adapters' essential lifecycle and approvals, a proven process-survival/reconnect shape, and a bounded durable handoff design. Otherwise reduce scope or record a blocker; do not paper over a failed capability with a claim.
+
+## Delivery phases
+
+### Phase 1 — one-repo Build vertical slice
+
+Implement one repository and sequential structured run first. Make the first adapter pass the end-to-end approval and recovery checks, then add the second adapter; both Claude and Codex are required for phase exit. Include projects, session/run attempts, activity/inbox, task worktree, runner units, terminal, reviewable diff, annotations, and exact approvals. Functional dev-server management, preview, and GitHub integration belong to Phase 2. Do not add parallel execution until lifecycle and recovery are reliable.
+
+Acceptance walkthrough: start work, close/reopen the client, inspect activity and diff, make an exact approval, review an annotation, and confirm no automatic merge/push. Separately restart the engine while a runner is alive; confirm PTY reconnect and offline queued inbox/event recovery. Reject a stale approval after runner incarnation changes. A failure or unknown effect is visible and is not blindly replayed.
+
+Project creation acceptance: all fields are visible on opening. On the workstation, Browse opens a native folder chooser and selecting an existing folder fills its absolute path. Cancel preserves the prior value. Unavailable chooser, missing graphical session, timeout, abort and repeated-click handling have automated coverage; manual entry remains usable and failures never open an in-app browser. Real desktop selection/cancellation acceptance on GNOME Wayland and macOS is still pending and is not implied by fake-process/browser tests or the bounded Zenity launch. If a companion client is added later, it must not present a dialog on the workstation desktop as a folder chooser on its own device.
+
+Current partial slice includes approval consumption and additive migration `0007_managed_runs` for immutable Codex task/context/profile snapshots and exact service identities. Diagnostics still terminate as `runtimeUnavailable`; separately configured managed text tasks use authenticated supervisor provisioning and independent runner units. Tools remain disabled. Next gates include the complete adapter lifecycle/approval qualification, Claude, OS authority separation before unattended shell, worktrees, PTY, diffs and annotations. See [runner protocol](docs/runner-protocol.md) and [managed setup](docs/managed-codex-setup.md).
+
+Consumption validates the raw runner credential and derives scope inside the immediate transaction after acquiring its lock; credential expiry, approval expiry and `consumedAt` share one captured timestamp. Regression evidence includes auth-to-transaction expiry/revocation rejection and separate workers overlapping on a real SQLite write lock (`SQLITE_BUSY` while held, one grant on release, and 409 on a later contender call). Overlapping HTTP calls alone are not lock-contention evidence.
+
+### Phase 2 — parallel Build and companion
+
+Add opt-in isolated worktrees and parallel runs, arbitrary CLI agents through `node-pty`, dev-server management with port allocation, Chromium design/preview mode, GitHub integration, and optional PWA phone access to the workstation. Launch a non-SDK CLI, type into it, detach/reattach across an engine restart, observe attention-needed, and stop it without inferring approval from output. Test service independence, stale diff annotations, worktree retention, authenticated remote access, and notification payload minimization. Keep project writes and merges explicit.
+
+### Phase 3 — Workspace research
+
+Add direct-provider model-picker chat, research with source capture/citations, model comparison, documents, and user-visible memory. Keep source provenance and distinguish retrieved evidence from generated claims. Add structured-runtime chat routes only where Phase 0 proves the capability boundary; subscription Claude chat must use the proven tools-disabled route.
+
+### Phase 4 — personal organization
+
+Add notes, tasks, calendar, and schedules. Approving schedule creation authorizes launching its snapshotted profile, not future tool actions. Each occurrence uses its own attempt identity and requests fresh exact approvals where policy requires them; unattended runs may wait in the inbox. Give scheduled occurrences stable identities and explicit outcomes. Unknown side effects are not retried automatically; duplicate delivery must not duplicate an action. Scheduling never bypasses profile scope or approval rules.
+
+### Phase 5 — email
+
+Add explicitly scoped read and draft capabilities, then separately approved send. Treat all incoming message content as untrusted. Email-derived tool actions require fresh exact human approval; content cannot alter profile authority or approve an action. Require a fresh approval bound to the exact send content/recipients and current attempt; changes invalidate it.
+
+## Todo
+
+- [ ] **Session auto-naming from runtime summaries.** Today the engine names a session from the first line of its first message (60 characters, only while it is still "New session"; `packages/db/src/agent.ts` `beginTurn`), which copies the prompt rather than summarizing it. Keep that as an instant placeholder, then replace it with the runtime's own generated name: Codex `thread/name/updated` (`threadName`), and Claude Code's session display title (auto-generated summary) read through the Agent SDK after a turn. Never overwrite a name the user set. Add a Rename action to the session header, since sessions cannot be renamed in the UI yet.
+
+## Non-goals and references
+
+- No OpenCode-only architecture, fork, or OpenCode runtime dependency; OpenCode is one supported CLI among others.
+- No separate server or remote engine host; the workstation is the only host.
+- No custom coding-agent loop, cloud relay, broad orchestration framework, or full IDE replacement.
+- No Windows promise in the initial delivery; no assumption that app or engine lifetime owns execution.
+- LabDeck and Waystation are historical inspiration only, not runtime dependencies. This plan supersedes the prior Python/Tauri/OpenCode-only proposal.
+
+References to re-check at the pinned revision during Phase 0:
+
+- Orca README: https://github.com/stablyai/orca
+- Orca package manifest: https://raw.githubusercontent.com/stablyai/orca/main/package.json
+- Orca license: https://raw.githubusercontent.com/stablyai/orca/main/LICENSE
+- Odysseus threat model: https://github.com/odysseus-dev/odysseus/blob/main/THREAT_MODEL.md
+- Claude Agent SDK and Codex app-server official docs/schema/auth sources: [baseline matrix](docs/evidence/runtime-baseline.md) and [personal smoke results](docs/evidence/personal-runtime-smoke.md); full approval/lifecycle/recovery qualification remains pending.
+- Additional local product vision: `/srv/data/reference.md`; durable summary and adoption boundaries are recorded above so the plan does not depend on that local file being available.

@@ -1,0 +1,1182 @@
+/* The project team diagram (team.tsx): Star, Solar and Lanes layouts, and the overview card. */
+
+.pt-page {
+  display: grid;
+  gap: 24px;
+  padding-bottom: 48px;
+  min-width: 0;
+}
+.pt-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px 20px;
+}
+.pt-toolbar h1 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+.pt-segmented {
+  margin: 0;
+  padding: 0;
+  min-inline-size: auto;
+  display: inline-flex;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-small);
+  overflow: hidden;
+}
+.pt-segmented button {
+  padding: 6px 14px;
+  background: transparent;
+  color: var(--muted);
+}
+.pt-segmented button.on {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.pt-changes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.pt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 12px 0;
+}
+.pt-field {
+  display: grid;
+  gap: 4px;
+  margin: 10px 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+.pt-field textarea,
+.pt-field input,
+.pt-field select {
+  color: var(--foreground);
+  background: var(--surface-raised);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-small);
+  padding: 6px 8px;
+}
+
+/* Nodes */
+.pt-node,
+.pt-task,
+.pt-lib-item,
+.pt-caps {
+  position: relative;
+  z-index: 1;
+  text-align: left;
+  color: var(--foreground);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  cursor: pointer;
+}
+.pt-node {
+  display: grid;
+  gap: 6px;
+  width: 210px;
+  padding: 14px 16px;
+}
+.pt-node.compact {
+  width: 170px;
+  padding: 10px 12px;
+}
+.pt-node.coordinator:not(.compact) {
+  width: 290px;
+}
+.pt-node.coordinator {
+  border-color: var(--control-border);
+  background: var(--surface-raised);
+}
+.pt-node.you {
+  width: 170px;
+  border-style: dashed;
+}
+.pt-node.you.attention {
+  border-color: var(--warning);
+  box-shadow: 0 0 0 3px var(--warning-surface);
+  animation: pt-breathe 1.6s ease-in-out infinite;
+}
+.pt-node.broken,
+.pt-lib-item.broken {
+  border-color: var(--danger);
+  background: var(--danger-surface);
+}
+[class*="pt-"].selected {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.pt-node-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.pt-node-head strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.pt-node-meta {
+  font-size: 0.75rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pt-node-foot {
+  display: flex;
+  gap: 8px;
+  font-size: 0.72rem;
+  color: var(--subtle);
+}
+.pt-node-foot:empty {
+  display: none;
+}
+.pt-tag {
+  font-size: 0.68rem;
+  padding: 1px 6px;
+  border-radius: 99px;
+  border: 1px solid var(--control-border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pt-runtime {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  font: 600 0.7rem var(--mono);
+  background: var(--surface-selected);
+}
+.pt-runtime.claude {
+  color: #d9a07a;
+}
+.pt-runtime.codex {
+  color: #9db8d6;
+}
+.pt-runtime.you {
+  color: var(--warning);
+}
+.pt-caps {
+  padding: 4px 12px;
+  font-size: 0.75rem;
+  color: var(--muted);
+  border-radius: 99px;
+  border-style: dashed;
+}
+
+/* Tasks */
+.pt-task {
+  display: grid;
+  gap: 5px;
+  width: 210px;
+  padding: 12px 14px;
+  transition: box-shadow 0.3s;
+}
+.pt-task.completed,
+.pt-task.cancelled {
+  opacity: 0.6;
+}
+.pt-task.awaiting {
+  border-color: var(--warning);
+}
+.pt-task.failed {
+  border-color: var(--danger);
+}
+.pt-task.flash-up {
+  box-shadow:
+    0 0 0 3px var(--success-surface),
+    0 0 0 4px var(--success);
+}
+.pt-task.flash-down {
+  box-shadow:
+    0 0 0 3px var(--surface-selected),
+    0 0 0 4px var(--accent);
+}
+.pt-task-msg {
+  font-size: 0.75rem;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.pt-task-msg.ask {
+  color: var(--warning);
+}
+.pt-task-msg.approve {
+  font-family: var(--mono);
+  color: var(--warning);
+}
+.pt-dot {
+  display: inline-block;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--subtle);
+}
+.pt-dot.running,
+.pt-dot.queued {
+  background: var(--accent);
+  animation: pt-breathe 1.2s ease-in-out infinite;
+}
+.pt-dot.awaiting {
+  background: var(--warning);
+}
+.pt-dot.completed {
+  background: var(--success);
+}
+.pt-dot.failed {
+  background: var(--danger);
+}
+
+/* Edges */
+.pt-edges {
+  position: absolute;
+  inset: 0 auto auto 0;
+  pointer-events: none;
+  z-index: 0;
+  overflow: visible;
+}
+.pt-edge {
+  fill: none;
+  stroke: var(--control-border);
+  stroke-width: 1.5;
+}
+.pt-edge.delegates,
+.pt-edge.running,
+.pt-edge.queued {
+  stroke: var(--muted);
+}
+.pt-edge.faint,
+.pt-edge.completed,
+.pt-edge.cancelled {
+  stroke: var(--border);
+}
+.pt-edge.approval-path {
+  stroke: var(--warning);
+  stroke-dasharray: 1 4;
+  opacity: 0.35;
+}
+.pt-edge.broken,
+.pt-edge.failed {
+  stroke: var(--danger);
+  stroke-dasharray: 4 4;
+}
+.pt-edge.awaiting {
+  stroke: var(--muted);
+}
+.pt-edge.approval {
+  stroke: var(--warning);
+  stroke-width: 2;
+  stroke-dasharray: 6 4;
+  animation: pt-march 1s linear infinite;
+}
+.pt-edge.question {
+  stroke: var(--warning);
+  stroke-width: 2;
+}
+.pt-edge.overlap {
+  stroke: var(--danger);
+  stroke-dasharray: 3 5;
+}
+.pt-edge-label {
+  font-size: 10px;
+  fill: var(--muted);
+  paint-order: stroke;
+  stroke: var(--background);
+  stroke-width: 4px;
+}
+.pt-edge-label.overlap {
+  fill: var(--danger);
+}
+.pt-edge-label.approval,
+.pt-edge-label.question {
+  fill: var(--warning);
+}
+.pt-edge-pulse {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 5;
+  stroke-linecap: round;
+  stroke-dasharray: 5 200;
+  animation: pt-down 0.9s ease-in-out forwards;
+}
+.pt-edge-pulse.up {
+  stroke: var(--success);
+  animation-name: pt-up;
+}
+@keyframes pt-down {
+  from {
+    stroke-dashoffset: 5;
+  }
+  to {
+    stroke-dashoffset: -100;
+  }
+}
+@keyframes pt-up {
+  from {
+    stroke-dashoffset: -100;
+  }
+  to {
+    stroke-dashoffset: 5;
+  }
+}
+@keyframes pt-march {
+  to {
+    stroke-dashoffset: -100;
+  }
+}
+@keyframes pt-breathe {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+/* Library and inspector */
+.pt-library h3,
+.pt-inspector h3 {
+  margin: 0 0 4px;
+  font-size: 0.95rem;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pt-library ul {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+.pt-library.tray ul {
+  display: flex;
+  flex-wrap: wrap;
+}
+.pt-lib-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 12px 14px;
+}
+.pt-library.tray .pt-lib-item {
+  width: auto;
+}
+.pt-lib-item > span:nth-child(2) {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.pt-lib-item[draggable="true"] {
+  cursor: grab;
+}
+.pt-lib-actions {
+  display: flex;
+  gap: 10px;
+  padding: 2px 10px 0;
+}
+.pt-inspector {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  padding: 20px;
+  align-self: start;
+  position: sticky;
+  top: 12px;
+}
+.pt-approval {
+  border: 1px solid var(--warning);
+  background: var(--warning-surface);
+  border-radius: var(--radius-small);
+  padding: 8px 10px;
+  margin: 8px 0;
+}
+.pt-approval code {
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  word-break: break-all;
+}
+.pt-overlap-note {
+  color: var(--danger);
+}
+.pt-mini-list {
+  padding-left: 16px;
+}
+.pt-add-slot {
+  display: grid;
+  place-items: center;
+  min-height: 64px;
+  min-width: 170px;
+  padding: 8px 12px;
+  border: 1px dashed var(--control-border);
+  border-radius: var(--radius-surface);
+  color: var(--subtle);
+  font-size: 0.8rem;
+}
+.pt-drop-hover,
+.pt-drop-hover .pt-add-slot {
+  outline: 2px dashed var(--accent);
+  outline-offset: 4px;
+}
+.pt-node.worker.pt-drop-hover {
+  outline-color: var(--danger);
+  cursor: not-allowed;
+}
+
+/* Variant A: Star */
+.pt-a {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 280px;
+  gap: 24px;
+  align-items: start;
+}
+.pt-a-rail {
+  display: grid;
+  gap: 24px;
+  align-self: start;
+  position: sticky;
+  top: 12px;
+}
+.pt-a-rail .pt-inspector {
+  position: static;
+}
+.pt-a .pt-node:not(.coordinator),
+.pt-a .pt-task {
+  width: 180px;
+}
+.pt-a-canvas {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 72px;
+  padding: 36px 28px 80px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-media);
+  overflow-x: auto;
+}
+.pt-a-top > * {
+  flex: none;
+}
+.pt-a-caps {
+  position: absolute;
+  left: 20px;
+  bottom: 18px;
+  z-index: 1;
+}
+.pt-a-top {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 64px;
+  align-items: center;
+}
+.pt-a-workers {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  width: 100%;
+  align-items: start;
+  gap: 48px 32px;
+  padding: 12px;
+  border-radius: var(--radius-surface);
+}
+.pt-a-col {
+  display: grid;
+  gap: 40px;
+  justify-items: center;
+}
+.pt-col-label {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Variant B: Solar system. Space stays dark in both themes, so it carries its own colours. */
+.pt-b {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+.pt-b-stage {
+  display: grid;
+  gap: 24px;
+  min-width: 0;
+}
+.pt-b .pt-inspector {
+  position: static;
+  max-width: 1120px;
+  width: 100%;
+  margin: 0 auto;
+}
+.pt-solar {
+  --space: #07080d;
+  --space-ink: #e9e7df;
+  --space-muted: #9a98a3;
+  --orbit: rgb(255 255 255 / 0.13);
+  --claude-planet: var(--claude);
+  --codex-planet: var(--codex);
+  --space-glow: color-mix(in srgb, var(--accent) 14%, #141420);
+  position: relative;
+  width: 100%;
+  max-width: 1120px;
+  aspect-ratio: 16 / 11;
+  margin: 0 auto;
+  overflow: hidden;
+  border-radius: var(--radius-media);
+  border: 1px solid var(--border);
+  color: var(--space-ink);
+  background:
+    radial-gradient(1px 1px at 12% 18%, rgb(255 255 255 / 0.7), transparent),
+    radial-gradient(1px 1px at 78% 12%, rgb(255 255 255 / 0.55), transparent),
+    radial-gradient(1px 1px at 34% 82%, rgb(255 255 255 / 0.5), transparent),
+    radial-gradient(1.5px 1.5px at 88% 64%, rgb(255 255 255 / 0.6), transparent),
+    radial-gradient(1px 1px at 55% 30%, rgb(255 255 255 / 0.35), transparent),
+    radial-gradient(1px 1px at 6% 58%, rgb(255 255 255 / 0.45), transparent),
+    radial-gradient(1px 1px at 66% 92%, rgb(255 255 255 / 0.4), transparent),
+    radial-gradient(1px 1px at 24% 40%, rgb(255 255 255 / 0.3), transparent),
+    radial-gradient(ellipse at center, var(--space-glow) 0%, var(--space) 70%);
+}
+.pt-solar .pt-edges {
+  z-index: 1;
+}
+.pt-orbit {
+  fill: none;
+  stroke: var(--orbit);
+  stroke-width: 1;
+}
+.pt-orbit.broken {
+  stroke: rgb(229 166 158 / 0.4);
+  stroke-dasharray: 4 6;
+}
+.pt-beam {
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-dasharray: 0 6;
+}
+.pt-beam.question {
+  stroke: #e2c879;
+}
+.pt-beam.approval {
+  stroke: #e2c879;
+  stroke-width: 3;
+  animation: pt-march 3s linear infinite;
+}
+.pt-beam.overlap {
+  stroke: #e5a69e;
+}
+
+/* Bodies */
+.pt-sun,
+.pt-planet,
+.pt-moon {
+  position: absolute;
+  border-radius: 50%;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+  color: inherit;
+}
+.pt-sun {
+  z-index: 3;
+  width: 104px;
+  height: 104px;
+  transform: translate(-50%, -50%);
+  background: radial-gradient(
+    circle at 40% 38%,
+    #fff4cf 0%,
+    #f6c35d 38%,
+    #e08a2e 72%,
+    #b4561d 100%
+  );
+  box-shadow:
+    0 0 28px 6px rgb(246 180 80 / 0.45),
+    0 0 90px 24px rgb(246 160 60 / 0.18);
+}
+.pt-sun-core,
+.pt-planet-core {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  font: 700 1.05rem var(--mono);
+  color: rgb(0 0 0 / 0.55);
+}
+.pt-planet {
+  transition: box-shadow 0.3s;
+}
+.pt-planet.claude {
+  background: radial-gradient(
+    circle at 35% 32%,
+    #f7d2b6 0%,
+    var(--claude-planet) 45%,
+    #7d4127 100%
+  );
+}
+.pt-planet.codex {
+  background: radial-gradient(circle at 35% 32%, #d8e7f7 0%, var(--codex-planet) 45%, #2d4d78 100%);
+}
+.pt-planet.broken {
+  background: transparent;
+  outline: 2px dashed #e5a69e;
+  outline-offset: -2px;
+}
+.pt-planet.broken .pt-planet-core {
+  color: #e5a69e;
+}
+.pt-body-label {
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 8px);
+  transform: translateX(-50%);
+  display: grid;
+  justify-items: center;
+  gap: 1px;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  line-height: 1.25;
+  text-shadow: 0 1px 3px #000;
+  pointer-events: none;
+}
+.pt-body-label strong {
+  font-size: 0.82rem;
+}
+.pt-body-label span {
+  color: var(--space-muted);
+}
+.pt-sun .pt-body-label {
+  top: calc(100% + 12px);
+}
+/* Selection is shown by the white dotted lines; a ring appears only for keyboard focus. */
+.pt-solar .selected {
+  outline: none;
+}
+.pt-sun:focus-visible,
+.pt-planet:focus-visible,
+.pt-moon:focus-visible,
+.pt-station:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 4px;
+}
+.pt-planet.pt-drop-hover {
+  outline: 2px dashed #e5a69e;
+  outline-offset: 6px;
+  cursor: not-allowed;
+}
+.pt-sun.pt-drop-hover {
+  outline: 2px dashed #fff;
+  outline-offset: 8px;
+}
+.pt-solar.pt-drop-hover {
+  outline: 2px dashed var(--accent);
+  outline-offset: 4px;
+}
+.pt-moon {
+  display: inline-grid;
+  place-items: center;
+  transform: translate(-50%, -50%);
+  font: 700 0.7rem var(--mono);
+  color: #111;
+  background: #cfd2d8;
+  box-shadow: inset -3px -3px 6px rgb(0 0 0 / 0.35);
+  transition: box-shadow 0.3s;
+}
+.pt-moon.queued,
+.pt-moon.running {
+  background: #e9e7df;
+}
+.pt-moon.awaiting {
+  background: #e2c879;
+  box-shadow:
+    0 0 0 4px rgb(226 200 121 / 0.25),
+    inset -3px -3px 6px rgb(0 0 0 / 0.3);
+  animation: pt-breathe 1.4s ease-in-out infinite;
+}
+.pt-moon.asking {
+  background: #f1dfa6;
+}
+.pt-moon.completed {
+  background: #8fae86;
+  opacity: 0.75;
+}
+.pt-moon.failed {
+  background: #e5a69e;
+}
+.pt-moon.cancelled {
+  background: #6b6b72;
+  opacity: 0.6;
+}
+.pt-moon.flash-up {
+  box-shadow: 0 0 0 5px rgb(169 199 157 / 0.55);
+}
+.pt-moon.flash-down {
+  box-shadow: 0 0 0 5px rgb(255 255 255 / 0.5);
+}
+.pt-solar .pt-edge-pulse {
+  stroke: #fff;
+}
+.pt-solar .pt-edge-pulse.up {
+  stroke: #a9c79d;
+}
+
+/* Dotted tethers: sun to planets and to You, planets to their moons. */
+.pt-tether {
+  stroke: rgb(255 255 255 / 0.32);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-dasharray: 0 7;
+}
+.pt-tether.moon {
+  stroke: rgb(255 255 255 / 0.4);
+  stroke-width: 1.6;
+  stroke-dasharray: 0 5;
+}
+.pt-tether.moon.final {
+  stroke: rgb(255 255 255 / 0.18);
+}
+.pt-tether.you {
+  stroke: rgb(226 200 121 / 0.3);
+}
+.pt-tether.broken {
+  stroke: rgb(229 166 158 / 0.45);
+}
+.pt-tether.selected {
+  stroke: #fff;
+  stroke-width: 2.4;
+}
+
+/* You: a station body, no box. */
+.pt-station {
+  position: absolute;
+  z-index: 6;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 2px dotted rgb(226 200 121 / 0.7);
+  background: radial-gradient(circle at 40% 35%, #3b3a46 0%, #1c1b24 100%);
+  color: #e2c879;
+  cursor: pointer;
+}
+.pt-station .pt-planet-core {
+  color: #e2c879;
+  font-size: 0.8rem;
+}
+.pt-station.attention {
+  box-shadow: 0 0 0 6px rgb(226 200 121 / 0.18);
+  animation: pt-breathe 1.6s ease-in-out infinite;
+}
+
+/* Corner text: caps, motion and legend, without boxes. */
+.pt-solar-caps {
+  position: absolute;
+  left: 18px;
+  bottom: 14px;
+  z-index: 6;
+  display: flex;
+  gap: 16px;
+}
+.pt-solar .pt-caps {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--space-muted);
+  font-size: 0.75rem;
+  text-decoration: underline dotted rgb(255 255 255 / 0.3);
+  text-underline-offset: 4px;
+}
+.pt-solar .pt-caps:hover,
+.pt-solar .pt-caps.selected {
+  color: var(--space-ink);
+  outline: none;
+}
+.pt-solar-legend {
+  position: absolute;
+  right: 18px;
+  bottom: 14px;
+  z-index: 6;
+  display: flex;
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.72rem;
+  color: var(--space-muted);
+}
+.pt-solar-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pt-solar-legend .pt-moon {
+  position: static;
+  transform: none;
+  width: 10px;
+  height: 10px;
+  animation: none;
+  cursor: default;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pt-moon.awaiting,
+  .pt-station.attention,
+  .pt-beam.approval {
+    animation: none;
+  }
+}
+
+/* Variant C: Lanes */
+.pt-c {
+  display: grid;
+  gap: 28px;
+  max-width: 980px;
+}
+.pt-c-needs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--warning);
+  border-radius: var(--radius-surface);
+  background: var(--warning-surface);
+}
+.pt-c-needs .pt-approval {
+  margin: 0;
+  background: var(--surface);
+}
+.pt-c-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 20px;
+}
+.pt-c-tree {
+  list-style: none;
+  margin: 0 0 0 18px;
+  padding: 24px 0 0 0;
+  border-left: 1px solid var(--control-border);
+  display: grid;
+  gap: 24px;
+}
+.pt-c-lane {
+  position: relative;
+  padding-left: 32px;
+}
+.pt-c-lane::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 34px;
+  width: 28px;
+  border-top: 1px solid var(--control-border);
+}
+.pt-c-tasks {
+  display: flex;
+  gap: 16px;
+  overflow-x: auto;
+  padding: 4px;
+  flex: 1;
+  min-width: 0;
+}
+.pt-c-tasks .pt-task {
+  flex: none;
+}
+.pt-c-inline {
+  margin: 16px 0 8px;
+  padding: 18px 20px;
+  background: var(--surface);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-surface);
+  max-width: 560px;
+}
+.pt-c-library summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+/* Notices */
+.pt-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 20;
+  max-width: calc(100vw - 32px);
+  padding: 8px 14px;
+  background: var(--surface-raised);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-small);
+  box-shadow: var(--shadow-floating);
+  font-size: 0.85rem;
+}
+
+@media (max-width: 1100px) {
+  .pt-a {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pt-a-rail {
+    position: static;
+  }
+  .pt-inspector {
+    position: static;
+  }
+}
+@media (max-width: 720px) {
+  .pt-node,
+  .pt-task {
+    width: 160px;
+  }
+  .pt-a-top {
+    gap: 16px;
+  }
+}
+.pt-page > *,
+.pt-approval,
+.pt-c-needs > * {
+  min-width: 0;
+}
+.pt-c {
+  grid-template-columns: minmax(0, 1fr);
+}
+.pt-c-tree {
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (max-width: 720px) {
+  .pt-c-row > .pt-c-tasks {
+    flex-basis: 100%;
+  }
+}
+
+/* Overview card: compact lanes in Solar's visual language, on the normal app surface. */
+.pt-team-card {
+  --tc-line: color-mix(in srgb, var(--muted) 55%, transparent);
+  padding: 16px 18px 18px;
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.pt-team-card header {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.pt-team-card h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+.pt-team-card header .link-button {
+  margin-left: auto;
+}
+.pt-team-card-needs {
+  font-size: 0.75rem;
+  color: var(--warning);
+}
+.pt-tc-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 4px 6px 4px 0;
+  border: 0;
+  background: none;
+  color: var(--foreground);
+  text-align: left;
+  cursor: pointer;
+}
+.pt-tc-row strong {
+  font-size: 0.88rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pt-tc-meta {
+  font-size: 0.75rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pt-tc-row.coordinator .pt-tc-meta {
+  margin-left: 4px;
+}
+.pt-tc-sun {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle at 40% 38%,
+    #fff4cf 0%,
+    #f6c35d 40%,
+    #e08a2e 75%,
+    #b4561d 100%
+  );
+  box-shadow: 0 0 10px 2px rgb(246 180 80 / 0.35);
+}
+.pt-tc-planet {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+}
+.pt-tc-planet.claude {
+  background: radial-gradient(circle at 35% 32%, #f7d2b6 0%, #d9926a 45%, #7d4127 100%);
+}
+.pt-tc-planet.codex {
+  background: radial-gradient(circle at 35% 32%, #d8e7f7 0%, #7fa7d6 45%, #2d4d78 100%);
+}
+.pt-tc-planet.broken {
+  background: transparent;
+  border: 1.5px dashed var(--danger);
+}
+/* The coordinator's dotted trunk, with a dotted branch to each worker. */
+.pt-tc-workers {
+  list-style: none;
+  margin: 2px 0 0 9px;
+  padding: 0;
+}
+.pt-tc-worker {
+  position: relative;
+  display: grid;
+  /* Moons sit right after their planet's name; the summary is right-aligned. */
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 3px 0 3px 26px;
+}
+/* Each row draws its piece of the dotted trunk and its own dotted branch. */
+.pt-tc-worker::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-left: 2px dotted var(--tc-line);
+}
+/* Anchored to the planet's line, so a wrapped summary does not move the branch. */
+.pt-tc-worker:last-child::after {
+  bottom: auto;
+  height: 18px;
+}
+.pt-tc-worker::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 17px;
+  width: 20px;
+  border-top: 2px dotted var(--tc-line);
+}
+.pt-tc-worker:hover::before,
+.pt-tc-worker:focus-within::before {
+  border-top-color: var(--foreground);
+}
+.pt-tc-worker.broken strong {
+  color: var(--muted);
+}
+.pt-tc-moons {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pt-moon.pt-tc-moon {
+  position: static;
+  transform: none;
+  width: 16px;
+  height: 16px;
+  font-size: 0.6rem;
+  box-shadow: inset -2px -2px 4px rgb(0 0 0 / 0.25);
+}
+.pt-moon.pt-tc-moon.final {
+  width: 9px;
+  height: 9px;
+}
+.pt-moon.pt-tc-moon.awaiting {
+  box-shadow: 0 0 0 3px rgb(226 200 121 / 0.3);
+}
+.pt-tc-moon:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.pt-tc-more {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+@media (max-width: 560px) {
+  .pt-tc-worker {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .pt-tc-worker > .pt-tc-meta {
+    grid-column: 1 / -1;
+    padding-left: 24px;
+    margin-top: -4px;
+  }
+}
+
+/* Team page */
+.team-page {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+}
+.team-page-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  justify-content: space-between;
+  gap: 12px 20px;
+}
+.team-page-header h1 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+.pt-page {
+  padding-bottom: 0;
+}
+.team-diagram-toggle {
+  justify-self: start;
+}
+/* Sidebar: the Team row, first under each project. */
+.session-option.team-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.team-option-sun {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 40% 38%, #fff4cf 0%, #f6c35d 40%, #e08a2e 80%);
+}
+
+/* Session details: the session's own team, expandable to the full diagram. */
+.pt-team-card-foot {
+  margin-top: 8px;
+}
+.project-dialog:has(.session-team-dialog) {
+  width: min(1180px, calc(100vw - 32px));
+  max-width: none;
+}
+.session-team-dialog {
+  display: grid;
+  gap: 16px;
+}
+.session-team-dialog > .pt-segmented {
+  justify-self: start;
+}

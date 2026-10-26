@@ -1,0 +1,96 @@
+.sidebar-chats {
+  padding-left: 12px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.chat-workspace {
+  max-width: 960px;
+  margin: 0 auto;
+  display: grid;
+  gap: 24px;
+  min-width: 0;
+}
+.chat-welcome {
+  padding: 32px;
+  display: grid;
+  gap: 16px;
+  justify-items: start;
+}
+.chat-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  flex-wrap: wrap;
+  gap: 24px;
+}
+.chat-move {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.chat-move label {
+  width: 100%;
+}
+.chat-move select {
+  max-width: 240px;
+}
+.chat-transcript {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  gap: 16px;
+}
+.chat-message {
+  padding: 20px 24px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  min-width: 0;
+}
+.chat-user {
+  background: var(--background);
+}
+.chat-message header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.chat-message p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.chat-composer {
+  display: grid;
+  gap: 8px;
+  padding: 20px 24px;
+}
+.chat-composer select {
+  max-width: 100%;
+  width: fit-content;
+}
+.chat-composer textarea {
+  width: 100%;
+  resize: vertical;
+}
+.chat-composer .actions {
+  margin-top: 8px;
+}
+.chat-workspace select {
+  min-height: 44px;
+}
+@media (max-width: 720px) {
+  .chat-message,
+  .chat-composer {
+    padding: 16px;
+  }
+  .chat-move {
+    width: 100%;
+  }
+  .chat-move select {
+    flex: 1;
+    min-width: 0;
+  }
+}
