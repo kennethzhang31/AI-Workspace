@@ -58,7 +58,6 @@ try {
   });
   const project = await store.createProject({ name: 'Smoke', path: repo });
   store.orchestration.saveProjectSettings(project.id, {
-    coordinator: { configId: coordinator.id, note: '' },
     workers: [{ configId: worker.id, note: '' }],
     defaultWorkerConfigId: worker.id,
     permission: 'auto',

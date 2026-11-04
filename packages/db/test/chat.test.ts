@@ -1,7 +1,10 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import Database from 'better-sqlite3';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { Store } from '../src/index.js';
 
@@ -253,3 +256,110 @@ it.each(['begin', 'move'])(
     }
   },
 );
+
+it('deletes a conversation with its messages, refuses while a response is active, and reports unknown chats', () => {
+  const chat = create(),
+    other = create();
+  const attempt = begin(chat.id, 'Still here?');
+  expect(() => store.chat.delete(chat.id)).toThrow('Chat response active');
+  store.chat.checkpoint(chat.id, attempt.assistantMessage.id, 'Yes', 'complete');
+  expect(store.chat.get(chat.id).messages).toHaveLength(2);
+  store.chat.delete(chat.id);
+  expect(() => store.chat.conversation(chat.id)).toThrow('Chat not found');
+  expect(store.sqlite.prepare('SELECT COUNT(*) AS n FROM chat_messages').get()).toEqual({ n: 0 });
+  expect(store.chat.conversation(other.id).id).toBe(other.id);
+  expect(() => store.chat.delete(chat.id)).toThrow('Chat not found');
+});
+
+it('stores thinking beside the answer on checkpoint and enforces its own byte cap', () => {
+  const chat = create(),
+    attempt = begin(chat.id);
+  const saved = store.chat.checkpoint(
+    chat.id,
+    attempt.assistantMessage.id,
+    'Answer',
+    'complete',
+    null,
+    'Reasoning ☀',
+  );
+  expect(saved).toMatchObject({ content: 'Answer', thinking: 'Reasoning ☀' });
+  expect(store.chat.get(chat.id).messages[1]).toEqual(saved);
+  expect(() =>
+    store.chat.checkpoint(
+      chat.id,
+      attempt.assistantMessage.id,
+      'Answer',
+      'complete',
+      null,
+      'x'.repeat(256 * 1024 + 1),
+    ),
+  ).toThrow('Response limit');
+  expect(store.chat.get(chat.id).messages[1]).toEqual(saved);
+});
+it('leaves saved thinking untouched when a checkpoint omits it', () => {
+  const chat = create(),
+    attempt = begin(chat.id);
+  store.chat.checkpoint(chat.id, attempt.assistantMessage.id, 'Partial', 'streaming', null, 'Kept');
+  store.chat.checkpoint(chat.id, attempt.assistantMessage.id, 'Done', 'complete');
+  expect(store.chat.get(chat.id).messages[1]).toMatchObject({
+    content: 'Done',
+    status: 'complete',
+    thinking: 'Kept',
+  });
+});
+it('keeps streamed thinking through recovery as interrupted', () => {
+  const chat = create(),
+    attempt = begin(chat.id);
+  store.chat.checkpoint(
+    chat.id,
+    attempt.assistantMessage.id,
+    'Partial',
+    'streaming',
+    null,
+    'Thought so far',
+  );
+  store.chat.recover();
+  expect(store.chat.get(chat.id).messages[1]).toMatchObject({
+    status: 'interrupted',
+    errorCode: 'engine_restarted',
+    content: 'Partial',
+    thinking: 'Thought so far',
+  });
+});
+it('migrates existing chat messages with empty thinking and keeps their content', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'chat-thinking-migration-'));
+  try {
+    const migrations = join(directory, 'before-0027');
+    await mkdir(join(migrations, 'meta'), { recursive: true });
+    const source = new URL('../migrations/', import.meta.url);
+    for (const file of (await readdir(source)).filter((name) => name.endsWith('.sql')))
+      await copyFile(new URL(file, source), join(migrations, file));
+    const journal = JSON.parse(await readFile(new URL('meta/_journal.json', source), 'utf8')) as {
+      entries: { tag: string }[];
+    };
+    expect(journal.entries.at(-1)?.tag).toBe('0030_project_setup_command');
+    await writeFile(
+      join(migrations, 'meta/_journal.json'),
+      JSON.stringify({ ...journal, entries: journal.entries.slice(0, -2) }),
+    );
+    const filename = join(directory, 'legacy.sqlite');
+    const legacy = new Database(filename);
+    migrate(drizzle(legacy), { migrationsFolder: migrations });
+    const time = '2026-11-01T00:00:00.000Z';
+    legacy.exec(
+      `INSERT INTO chat_conversations VALUES ('c1', NULL, 'Old', 'test-model', NULL, '${time}', '${time}');
+       INSERT INTO chat_messages (id, conversation_id, sequence, role, status, content, model_id, error_code, created_at, updated_at)
+         VALUES ('m1', 'c1', 1, 'user', 'complete', 'Question', 'test-model', NULL, '${time}', '${time}'),
+                ('m2', 'c1', 2, 'assistant', 'complete', 'Old answer', 'test-model', NULL, '${time}', '${time}');`,
+    );
+    legacy.close();
+    store.close();
+    store = new Store(filename);
+    expect(store.chat.get('c1').messages).toEqual([
+      expect.objectContaining({ id: 'm1', content: 'Question', thinking: '' }),
+      expect.objectContaining({ id: 'm2', content: 'Old answer', thinking: '' }),
+    ]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

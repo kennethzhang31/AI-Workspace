@@ -3,6 +3,7 @@ import {
   AGENT_LIMITS,
   type AgentItem,
   type AgentItemKind,
+  type AgentItemSkill,
   type AgentItemStatus,
   type AgentPermission,
   type AgentRole,
@@ -12,6 +13,8 @@ import {
   type AgentSummary,
   type AgentWorktree,
   type OrchestrationSnapshot,
+  type TokenUsage,
+  type TokenUsageBucket,
   WorkspaceError,
 } from '@ai-workspace/shared';
 import type Database from 'better-sqlite3';
@@ -145,6 +148,8 @@ export class AgentStore {
       configId?: string | null;
       /** Who wrote the message: the person, the coordinator, or the engine waking a session. */
       origin?: 'human' | 'coordinator' | 'engine';
+      /** A skill the person picked with `/`; the item keeps its name and hash, not a text prefix. */
+      skill?: AgentItemSkill;
     },
   ): { session: AgentSession; item: AgentItem; title: string | null } {
     return this.transaction(() => {
@@ -170,7 +175,10 @@ export class AgentStore {
         kind: 'user',
         status: 'complete',
         text: input.text,
-        data: input.origin && input.origin !== 'human' ? { origin: input.origin } : {},
+        data: {
+          ...(input.origin && input.origin !== 'human' ? { origin: input.origin } : {}),
+          ...(input.skill ? { skill: input.skill } : {}),
+        },
       });
       // A session still carrying the default title takes its name from the first request.
       let title: string | null = null;
@@ -293,12 +301,15 @@ export class AgentStore {
   /** Ends a turn: open work is closed explicitly, never left looking live. */
   finishTurn(
     sessionId: string,
-    outcome: 'completed' | 'interrupted' | 'failed',
+    outcome: 'completed' | 'interrupted' | 'failed' | 'refused',
     error: string | null,
+    usage?: TokenUsage,
   ): AgentSession {
     return this.transaction(() => {
       const now = this.timestamp();
-      const turn = this.session(sessionId).activeTurnId;
+      const current = this.session(sessionId);
+      const turn = current.activeTurnId;
+      if (usage && turn && current.runtime) this.recordUsage(sessionId, turn, current, usage, now);
       this.sql
         .prepare(
           `UPDATE agent_items SET status=CASE WHEN kind='approval' THEN 'expired' WHEN ?='failed' THEN 'failed' ELSE 'interrupted' END, updated_at=?
@@ -313,6 +324,81 @@ export class AgentStore {
       this.activity(`agent.turn.${outcome}`, { sessionId });
       return this.session(sessionId);
     });
+  }
+  /**
+   * Records one turn's usage. Thread-scoped usage is a cumulative total: the row is the total
+   * minus the thread's previous stored total, field by field and never below zero, and the total
+   * is kept for the next turn. A late update that missed its own turn is therefore counted in the
+   * next one. A thread with no earlier row (a new thread, or one that predates this table)
+   * counts its whole total, so the first turn after an upgrade on an old Codex thread over-counts.
+   */
+  private recordUsage(
+    sessionId: string,
+    turnId: string,
+    session: AgentSession,
+    usage: TokenUsage,
+    now: string,
+  ) {
+    const threadId = session.threadId;
+    let delta = {
+      input: usage.input,
+      output: usage.output,
+      cacheRead: usage.cacheRead,
+      cacheWrite: usage.cacheWrite,
+    };
+    if (usage.scope === 'thread') {
+      const before = threadId
+        ? (this.sql
+            .prepare(
+              `SELECT cum_input_tokens AS input, cum_output_tokens AS output, cum_cache_read_tokens AS cacheRead, cum_cache_write_tokens AS cacheWrite
+               FROM agent_token_usage WHERE thread_id=? AND cum_input_tokens IS NOT NULL ORDER BY rowid DESC LIMIT 1`,
+            )
+            .get(threadId) as typeof delta | undefined)
+        : undefined;
+      if (before)
+        delta = {
+          input: Math.max(0, usage.input - before.input),
+          output: Math.max(0, usage.output - before.output),
+          cacheRead: Math.max(0, usage.cacheRead - before.cacheRead),
+          cacheWrite: Math.max(0, usage.cacheWrite - before.cacheWrite),
+        };
+    }
+    const cumulative = usage.scope === 'thread';
+    this.sql
+      .prepare(
+        `INSERT INTO agent_token_usage (id, session_id, turn_id, thread_id, runtime, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+           cum_input_tokens, cum_output_tokens, cum_cache_read_tokens, cum_cache_write_tokens, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        randomUUID(),
+        sessionId,
+        turnId,
+        threadId,
+        session.runtime,
+        delta.input,
+        delta.output,
+        delta.cacheRead,
+        delta.cacheWrite,
+        cumulative ? usage.input : null,
+        cumulative ? usage.output : null,
+        cumulative ? usage.cacheRead : null,
+        cumulative ? usage.cacheWrite : null,
+        now,
+      );
+  }
+  /** Usage of the last 31 days, summed by UTC hour, session and runtime. */
+  tokenUsage(): TokenUsageBucket[] {
+    const since = new Date(this.now().getTime() - 31 * 24 * 3600_000).toISOString();
+    return this.sql
+      .prepare(
+        `SELECT session_id AS sessionId, runtime, strftime('%Y-%m-%dT%H:00:00.000Z', created_at) AS hour,
+           SUM(input_tokens) AS input, SUM(output_tokens) AS output,
+           SUM(cache_read_tokens) AS cacheRead, SUM(cache_write_tokens) AS cacheWrite
+         FROM agent_token_usage WHERE created_at >= ?
+         GROUP BY session_id, runtime, hour ORDER BY hour, session_id`,
+      )
+      .all(since) as TokenUsageBucket[];
   }
   /** Prepares a session's agent row before its first turn (role, config, worktree). */
   prepare(
@@ -355,7 +441,11 @@ export class AgentStore {
    * Records the agent a session runs and its assembled instructions. Taken when a session first
    * runs an agent or switches to another, so later edits to the agent change new sessions only.
    */
-  snapshotAgent(sessionId: string, agent: AgentSnapshot, instructions: string): AgentSession {
+  snapshotAgent(
+    sessionId: string,
+    agent: AgentSnapshot,
+    instructions: string | null,
+  ): AgentSession {
     this.sql
       .prepare(
         'UPDATE agent_sessions SET agent_snapshot=?, instructions_snapshot=?, updated_at=? WHERE session_id=?',
@@ -386,6 +476,13 @@ export class AgentStore {
       return this.session(sessionId);
     });
   }
+  /** Moves a worktree's base, after the engine merged the integration branch into it. */
+  rebaseWorktree(sessionId: string, baseRevision: string): AgentSession {
+    this.sql
+      .prepare('UPDATE agent_sessions SET base_revision=?, updated_at=? WHERE session_id=?')
+      .run(baseRevision, this.timestamp(), sessionId);
+    return this.session(sessionId);
+  }
   markWorktreeDiscarded(sessionId: string): AgentSession {
     this.sql
       .prepare(
@@ -415,15 +512,18 @@ export class AgentStore {
     ).map(row);
   }
   summaries(): AgentSummary[] {
-    return this.sql
-      .prepare(
-        `SELECT a.session_id AS sessionId, a.role, a.runtime, a.status, a.last_error AS lastError,
+    return (
+      this.sql
+        .prepare(
+          `SELECT a.session_id AS sessionId, a.role, a.runtime, NULLIF(json_extract(a.agent_snapshot,'$.name'),'') AS agentName, a.status, a.last_error AS lastError,
            (SELECT COUNT(*) FROM agent_items i WHERE i.session_id=a.session_id AND i.kind='approval' AND i.status='pending') AS pendingApprovals,
            (SELECT COUNT(*) FROM agent_items i WHERE i.session_id=a.session_id AND i.kind='user') AS turns,
-           (SELECT MAX(i.updated_at) FROM agent_items i WHERE i.session_id=a.session_id) AS lastActivityAt
+           (SELECT MAX(i.updated_at) FROM agent_items i WHERE i.session_id=a.session_id) AS lastActivityAt,
+           a.worktree_status='active' AS worktree
          FROM agent_sessions a ORDER BY a.rowid`,
-      )
-      .all() as AgentSummary[];
+        )
+        .all() as (Omit<AgentSummary, 'worktree'> & { worktree: number })[]
+    ).map((summary) => ({ ...summary, worktree: summary.worktree === 1 }));
   }
   /**
    * After an engine restart no in-engine runtime is attached, so in-flight turns become

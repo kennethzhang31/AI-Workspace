@@ -6,7 +6,9 @@ import { serve } from '@hono/node-server';
 import { createAgentHost } from './agent.js';
 import { createAgentLibrary } from './agents.js';
 import { chatProviderFromEnv } from './chat.js';
+import { createCoordinatorGuidance } from './coordinator-guidance.js';
 import { createApp } from './index.js';
+import { createMailEngine } from './mail.js';
 import { createOrchestrator } from './orchestrator.js';
 import { createWorktrees } from './worktrees.js';
 
@@ -42,7 +44,15 @@ const worktrees = createWorktrees(join(dataDirectory, 'worktrees'));
 // One Markdown file per agent, next to the database.
 const agentLibrary = createAgentLibrary({ store, directory: join(dirname(filename), 'agents') });
 agentLibrary.init();
-const orchestrator = createOrchestrator({ store, host: agentHost, worktrees });
+// One plain Markdown file of standing guidance for every coordinator, next to the agents folder.
+const coordinatorGuidance = createCoordinatorGuidance(join(dirname(filename), 'coordinator.md'));
+const orchestrator = createOrchestrator({
+  store,
+  host: agentHost,
+  worktrees,
+  coordinatorGuidance,
+});
+const mail = createMailEngine({ store, chatProvider });
 const app = createApp({
   supervisorToken: process.env.AI_WORKSPACE_SUPERVISOR_TOKEN,
   chatProvider,
@@ -51,16 +61,21 @@ const app = createApp({
   worktrees,
   agentLibrary,
   orchestrator,
+  coordinatorGuidance,
+  mail,
   origin: process.env.AI_WORKSPACE_ORIGIN ?? `http://127.0.0.1:${port}`,
   allowViteOrigins: process.env.NODE_ENV !== 'production',
 });
 const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port });
 // Workers in runner units may have finished while the engine was down.
 orchestrator.resume();
+// Linked mail accounts sync in the background and watch their inboxes.
+mail.start();
 for (const signal of ['SIGINT', 'SIGTERM'] as const)
   process.once(signal, () => {
     server.close(() => {
       agentLibrary.close();
+      mail.stop();
       void agentHost.close().finally(() => {
         store.close();
         process.exit(0);

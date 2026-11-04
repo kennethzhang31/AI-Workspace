@@ -3,8 +3,10 @@ import type {
   AgentRuntime,
   AgentSession,
   Approval,
+  ChatConversation,
   Project,
   Runtime,
+  Session,
   WorkspaceState,
 } from '@ai-workspace/shared';
 import {
@@ -15,19 +17,43 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import {
+  Activity,
+  ChevronRight,
+  Ellipsis,
+  Folder,
+  House,
+  Inbox,
+  LayoutGrid,
+  Mail,
+  MessageSquare,
+  PanelLeft,
+  Sparkles,
+  Trash2,
+  Users,
+} from 'lucide-react';
+import {
   type FormEvent,
+  Fragment,
   type ReactNode,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from 'react';
-import { SessionAgent } from './agent';
+import { runtimeLabel, SessionAgent } from './agent';
 import { ApiError, approvalBlockReason, type Command, createApi } from './api';
 import { AppearancePicker } from './appearance';
 import { Button } from './button';
 import { ChatLinks, ChatScreen, chatsKey, useChats } from './chat';
+import {
+  type ChatDeletion,
+  deleteChatWithConfirm,
+  deleteSessionWithConfirm,
+  type SessionDeletion,
+} from './delete';
 import { DirectoryField } from './directory-field';
+import { Landing } from './landing';
+import { MailView } from './mail';
 import { Modal } from './modal';
 import {
   AgentLibrary,
@@ -35,47 +61,57 @@ import {
   NeedsYou,
   ProjectAgentSettingsForm,
 } from './orchestration';
+import { FieldChatEmptyContext, PixelField } from './pixel-field';
 import { describeSessions, nestSessions, ProjectOverview } from './project';
-import { SessionTeamCard, snapshotSettings, TeamPage } from './team';
+import { SkillsView } from './skills';
+import { ApprovalsStage } from './stage';
+import { SessionTeamCard, snapshotSettings, TeamLibrary, TeamPage } from './team';
+import { useDismissDetails } from './use-dismiss';
 
 const stateKey = ['workspace'] as const;
 const message = (error: unknown) =>
   error instanceof Error ? error.message : 'Request failed. Try again.';
 const date = (value: string) => new Date(value).toLocaleString();
+/** One timestamp format for log rows: short date and 24-hour time. */
+const stamp = (value: string) =>
+  new Date(value).toLocaleString(undefined, {
+    year: new Date(value).getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
 
-function Icon({
-  name,
-}: {
-  name: 'build' | 'chat' | 'agents' | 'inbox' | 'activity' | 'panel' | 'folder' | 'chevron';
-}) {
-  const paths = {
-    agents:
-      'M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6 M16 5a3 3 0 0 1 0 6 M18 14c2 .7 3 3 3 6',
-    chat: 'M4 4h16v12H9l-5 4z',
-    build: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
-    inbox: 'M4 4h16v16H4z M4 14h5l2 3h2l2-3h5',
-    activity: 'M3 12h4l3-8 4 16 3-8h4',
-    panel: 'M3 4h18v16H3z M9 4v16',
-    folder: 'M3 6h7l2 3h9v11H3z',
-    chevron: 'm9 5 7 7-7 7',
-  };
-  return (
-    <svg
-      className="ui-icon"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d={paths[name]} />
-    </svg>
-  );
+const icons = {
+  home: House,
+  agents: Users,
+  skills: Sparkles,
+  chat: MessageSquare,
+  mail: Mail,
+  build: LayoutGrid,
+  inbox: Inbox,
+  activity: Activity,
+  panel: PanelLeft,
+  folder: Folder,
+  chevron: ChevronRight,
+  trash: Trash2,
+};
+function Icon({ name }: { name: keyof typeof icons }) {
+  const Glyph = icons[name];
+  return <Glyph className="ui-icon" size={16} strokeWidth={1.5} aria-hidden="true" />;
 }
 
-export type WorkspaceView = 'build' | 'chat' | 'agents' | 'inbox' | 'activity';
+export type WorkspaceView =
+  | 'home'
+  | 'build'
+  | 'chat'
+  | 'mail'
+  | 'agents'
+  | 'skills'
+  | 'inbox'
+  | 'activity';
 type Navigation = {
   view: WorkspaceView;
   projectId?: string;
@@ -84,28 +120,46 @@ type Navigation = {
   /** A project page other than the overview. */
   projectPage?: 'team';
   navigationRevision?: object;
-  navigate?: (view: WorkspaceView, projectId?: string, sessionId?: string, page?: 'team') => void;
+  navigate?: (
+    view: WorkspaceView,
+    projectId?: string,
+    sessionId?: string,
+    page?: 'team',
+    options?: { replace?: boolean },
+  ) => void;
 };
 const viewPath = (view: WorkspaceView) =>
-  view === 'build'
-    ? '/project'
-    : view === 'chat'
-      ? '/chat'
-      : view === 'agents'
-        ? '/agents'
-        : view === 'inbox'
-          ? '/approvals'
-          : '/activity';
+  view === 'home'
+    ? '/'
+    : view === 'build'
+      ? '/project'
+      : view === 'chat'
+        ? '/chat'
+        : view === 'mail'
+          ? '/mail'
+          : view === 'agents'
+            ? '/agents'
+            : view === 'skills'
+              ? '/skills'
+              : view === 'inbox'
+                ? '/approvals'
+                : '/activity';
 const viewLabel = (view: WorkspaceView) =>
-  view === 'build'
-    ? 'Projects'
-    : view === 'chat'
-      ? 'Chat'
-      : view === 'agents'
-        ? 'Agents'
-        : view === 'inbox'
-          ? 'Approvals'
-          : 'Activity';
+  view === 'home'
+    ? 'Home'
+    : view === 'build'
+      ? 'Projects'
+      : view === 'chat'
+        ? 'Chat'
+        : view === 'mail'
+          ? 'Mail'
+          : view === 'agents'
+            ? 'Agents'
+            : view === 'skills'
+              ? 'Skills'
+              : view === 'inbox'
+                ? 'Approvals'
+                : 'Activity';
 const humanize = (value: string) => {
   const text = value
     .replace(
@@ -173,20 +227,38 @@ export function WorkspaceShell({
   view,
   navigate,
   sidebar,
-  newProject,
-  newProjectDisabled = false,
-  newChat,
   chatSidebar,
+  prominent = false,
   children,
 }: Partial<Navigation> & {
   sidebar?: ReactNode;
-  newProject?: () => void;
-  newProjectDisabled?: boolean;
-  newChat?: () => void;
   chatSidebar?: ReactNode;
+  /** Full-strength pixel field on the home and empty chat views; dimmer elsewhere. */
+  prominent?: boolean;
   children: ReactNode;
 }) {
   const [collapsed, setCollapsed] = useState(false);
+  // The pixel field is prominent on home, and on a chat with no messages yet (chat reports it).
+  const [chatEmpty, setChatEmpty] = useState(false);
+  // Each group opens when you enter its view; the chevron can close or reopen it from anywhere.
+  const [open, setOpen] = useState({ chat: view === 'chat', build: view === 'build' });
+  useEffect(() => {
+    if (view === 'chat' || view === 'build') setOpen((current) => ({ ...current, [view]: true }));
+  }, [view]);
+  const toggle = (group: 'chat' | 'build', label: string, controls: string) => (
+    <button
+      type="button"
+      className="icon-button group-toggle"
+      aria-label={`${open[group] ? 'Hide' : 'Show'} ${label}`}
+      aria-expanded={open[group]}
+      aria-controls={controls}
+      onClick={() => setOpen((current) => ({ ...current, [group]: !current[group] }))}
+    >
+      <span className={open[group] ? 'chevron-open' : ''}>
+        <Icon name="chevron" />
+      </span>
+    </button>
+  );
   const sidebarRef = useRef<HTMLElement>(null);
   const [drawerOpen, setDrawerOpen] = useState(
     () => typeof window === 'undefined' || !window.matchMedia('(max-width: 720px)').matches,
@@ -252,6 +324,7 @@ export function WorkspaceShell({
   );
   return (
     <div className={`workspace-shell ${collapsed ? 'sidebar-collapsed' : ''}`}>
+      <PixelField prominent={prominent || (view === 'chat' && chatEmpty)} />
       <aside className="sidebar" aria-label="Workspace sidebar" ref={sidebarRef}>
         <button
           type="button"
@@ -265,11 +338,11 @@ export function WorkspaceShell({
         </button>
         <a
           className="brand"
-          href="/project"
+          href="/"
           onClick={(event) => {
             if (navigate && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
               event.preventDefault();
-              navigate('build');
+              navigate('home');
             }
           }}
         >
@@ -293,43 +366,31 @@ export function WorkspaceShell({
           <summary>Workspace navigation</summary>
           <div className="sidebar-body">
             <nav className="projects-nav" aria-label="Workspace">
+              <div className={`projects-nav-container ${view === 'home' ? 'selected' : ''}`}>
+                {destination('home')}
+              </div>
               <div className={`chat-nav-container ${view === 'chat' ? 'selected' : ''}`}>
                 {destination('chat')}
-                {view === 'chat' && (
-                  <button
-                    type="button"
-                    className="icon-button"
-                    aria-label="New chat"
-                    disabled={!newChat}
-                    onClick={newChat}
-                  >
-                    <span aria-hidden="true">+</span>
-                  </button>
-                )}
+                {chatSidebar && toggle('chat', 'chats', 'sidebar-chat-group')}
               </div>
-              {chatSidebar}
+              {open.chat && chatSidebar && <div id="sidebar-chat-group">{chatSidebar}</div>}
+              <div className={`chat-nav-container ${view === 'mail' ? 'selected' : ''}`}>
+                {destination('mail')}
+              </div>
               <div className={`projects-nav-container ${view === 'build' ? 'selected' : ''}`}>
                 {destination('build')}
-                {view === 'build' && (
-                  <button
-                    type="button"
-                    className="icon-button"
-                    aria-label="New project"
-                    disabled={!newProject || newProjectDisabled}
-                    onClick={newProject}
-                  >
-                    <span aria-hidden="true">+</span>
-                  </button>
-                )}
+                {toggle('build', 'projects', 'sidebar-project-group')}
               </div>
             </nav>
-            {sidebar ?? (
-              <div className="sidebar-projects">
-                <p className="fine">Loading local projects and sessions…</p>
-              </div>
-            )}
+            {open.build &&
+              (sidebar ?? (
+                <div className="sidebar-projects" id="sidebar-project-group">
+                  <p className="fine">Loading local projects and sessions…</p>
+                </div>
+              ))}
             <nav className="support-nav" aria-label="Workspace support">
               {destination('agents')}
+              {destination('skills')}
               {destination('inbox')}
               <details open={view === 'activity' ? true : undefined}>
                 <summary>More</summary>
@@ -337,11 +398,13 @@ export function WorkspaceShell({
               </details>
               <AppearancePicker />
             </nav>
-            <p className="sidebar-footer fine">Local engine · Loopback access only</p>
+            <p className="sidebar-footer fine">Local engine, loopback access only</p>
           </div>
         </details>
       </aside>
-      <div className="workspace-body">{children}</div>
+      <FieldChatEmptyContext.Provider value={setChatEmpty}>
+        <div className="workspace-body">{children}</div>
+      </FieldChatEmptyContext.Provider>
     </div>
   );
 }
@@ -353,14 +416,18 @@ function PageTitle({ view }: { view: WorkspaceView }) {
         <h1>{viewLabel(view)}</h1>
         <p className="muted">
           {view === 'build'
-            ? 'Your projects, with related sessions and shared context in one place.'
+            ? 'Your projects, with their sessions and shared context'
             : view === 'chat'
-              ? 'Saved conversations. Your choice of model. Tools disabled.'
-              : view === 'agents'
-                ? 'Reusable agent definitions. Each project picks its own team.'
-                : view === 'inbox'
-                  ? 'Exact requests. Informed decisions.'
-                  : 'A durable record of workspace changes.'}
+              ? 'Saved conversations with your choice of model, tools disabled'
+              : view === 'mail'
+                ? 'Your linked accounts in one inbox, replies drafted on request'
+                : view === 'agents'
+                  ? 'Reusable agent definitions that each project builds its team from'
+                  : view === 'skills'
+                    ? 'Read-only list of the skills your runtimes can run, from their folders'
+                    : view === 'inbox'
+                      ? 'Proposed writes wait here until you approve the exact operation'
+                      : 'A durable record of workspace changes'}
         </p>
       </div>
     </header>
@@ -397,6 +464,61 @@ function RuntimeNotice({
   );
 }
 
+/**
+ * Top-level sessions get a delete button beside their row; a worker is removed with its
+ * coordinator, so its row has none.
+ */
+export function SessionLinks({
+  rows,
+  selectedId,
+  states,
+  open,
+  remove,
+}: {
+  rows: { session: Session; depth: number }[];
+  selectedId?: string;
+  states: ReadonlyMap<string, { state: string; label: string }>;
+  open: (id: string) => void;
+  remove: (session: Session) => void;
+}) {
+  return (
+    <>
+      {rows.map(({ session: entry, depth }) => {
+        const dot = states.get(entry.id);
+        const row = (
+          <button
+            type="button"
+            className={`session-option ${depth ? 'nested' : ''} ${entry.id === selectedId ? 'selected' : ''}`}
+            aria-pressed={entry.id === selectedId}
+            onClick={() => open(entry.id)}
+          >
+            {depth > 0 && <span className="visually-hidden">Worker: </span>}
+            <span className="session-option-title">{entry.title}</span>
+            {(dot?.state === 'working' || dot?.state === 'approval') && (
+              <span className={`session-dot ${dot.state}`} aria-hidden="true" title={dot.label} />
+            )}
+          </button>
+        );
+        if (depth) return <Fragment key={entry.id}>{row}</Fragment>;
+        // The delete button is a sibling of the row button, never nested in it.
+        return (
+          <div className="session-row" key={entry.id}>
+            {row}
+            <button
+              type="button"
+              className="icon-button session-delete"
+              aria-label={`Delete session ${entry.title}`}
+              onClick={() => remove(entry)}
+            >
+              <Icon name="trash" />
+            </button>
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 function Dashboard({
   api,
   active,
@@ -413,6 +535,8 @@ function Dashboard({
   // biome-ignore lint/correctness/useExhaustiveDependencies: Each committed route, including browser history, invalidates pending creation navigation.
   useLayoutEffect(() => {
     navigation.current++;
+    // A message about an earlier delete does not follow the user to another page.
+    setDeleteError('');
   }, [navigationRevision, view, routeProjectId, routeSessionId, chatId, projectPage]);
   const navigate: Navigation['navigate'] = routeNavigate
     ? (...destination) => {
@@ -451,7 +575,11 @@ function Dashboard({
   const chats = chatPages.data?.pages.flatMap((page) => page.conversations) ?? [];
   const [chatCreating, setChatCreating] = useState(false);
   const [chatCreateError, setChatCreateError] = useState('');
-  const openChat = (id: string) => navigate?.('chat', id);
+  const [deleteError, setDeleteError] = useState('');
+  const openChat = (id: string) => {
+    setSessionId('');
+    navigate?.('chat', id);
+  };
   const newChat = async () => {
     const model = chatConfig.data?.models[0];
     if (!active.current || !model || chatCreating) return;
@@ -490,25 +618,7 @@ function Dashboard({
   const inspectorRef = useRef<HTMLElement>(null);
   const instructionsRef = useRef<HTMLElement>(null);
   const engineDetails = useRef<HTMLDetailsElement>(null);
-  useEffect(() => {
-    const dismiss = (event: PointerEvent | KeyboardEvent) => {
-      const details = engineDetails.current;
-      if (!details?.open) return;
-      if (event instanceof KeyboardEvent) {
-        if (event.key !== 'Escape') return;
-        details.open = false;
-        details.querySelector('summary')?.focus();
-      } else if (event.target instanceof Node && !details.contains(event.target)) {
-        details.open = false;
-      }
-    };
-    document.addEventListener('pointerdown', dismiss);
-    document.addEventListener('keydown', dismiss);
-    return () => {
-      document.removeEventListener('pointerdown', dismiss);
-      document.removeEventListener('keydown', dismiss);
-    };
-  }, []);
+  useDismissDetails(engineDetails);
   const mutation = useMutation({
     mutationFn: (command: Command) => api.execute(command),
     onSuccess: (result, command) => {
@@ -580,7 +690,7 @@ function Dashboard({
   };
   const startSession = async (
     prompt: string | null,
-    choice: { runtime: AgentRuntime; configId?: string },
+    choice: { runtime: AgentRuntime; model: string; effort: string },
     permission: AgentPermission,
   ) => {
     if (!project) return;
@@ -589,22 +699,74 @@ function Dashboard({
     // The first message names the session; a failed send still leaves the session to retry in.
     let sendError: unknown;
     if (prompt)
-      await api
-        .sendAgent(
-          result.id,
-          choice.configId
-            ? { text: prompt, configId: choice.configId, permission }
-            : { text: prompt, runtime: choice.runtime, permission },
-        )
-        .catch((error) => {
-          sendError = error;
-        });
+      await api.sendAgent(result.id, { text: prompt, ...choice, permission }).catch((error) => {
+        sendError = error;
+      });
     if (!active.current) return;
     void client.invalidateQueries({ queryKey: stateKey });
     // Like before, a created session is opened even if another project was selected meanwhile.
     setFocusSession(result.id);
     openProject(targetId, result.id);
     if (sendError) throw sendError;
+  };
+  // What the user is looking at now. A delete awaits, so reading the render's values would be stale.
+  const here = useRef({ view: view as WorkspaceView, session: '', chat: '' });
+  useLayoutEffect(() => {
+    here.current = { view, session: routeSessionId ?? sessionId, chat: chatId ?? '' };
+  });
+  // A cancelled confirm changes nothing and makes no request; a delete refreshes what it touched.
+  const removeSession = async (entry: Session) => {
+    if (!data) return;
+    setDeleteError('');
+    const origin = navigation.current;
+    const workers = data.sessions.filter((item) => item.parentSessionId === entry.id).length;
+    const worktree = !!data.agents?.some((item) => item.sessionId === entry.id && item.worktree);
+    let deletion: SessionDeletion;
+    try {
+      deletion = await deleteSessionWithConfirm(
+        api,
+        { id: entry.id, title: entry.title, workers, worktree },
+        (text) => window.confirm(text),
+      );
+    } catch (cause) {
+      // An error about a page the user has left is not shown on the page they are on now.
+      if (active.current) {
+        if (navigation.current === origin) setDeleteError(message(cause));
+        void client.invalidateQueries({ queryKey: stateKey });
+      }
+      return;
+    }
+    if (deletion.outcome === 'cancelled' || !active.current) return;
+    const { sessionIds } = deletion;
+    const shown = here.current;
+    // Only the open session, or a worker under a deleted coordinator, moves the user, to the project page.
+    if (shown.view === 'build' && sessionIds.includes(shown.session))
+      navigate?.('build', entry.projectId, '', undefined, { replace: true });
+    client.removeQueries({
+      predicate: (query) => sessionIds.some((id) => query.queryKey.includes(id)),
+    });
+    void client.invalidateQueries({ queryKey: stateKey });
+  };
+  const removeChat = async (chat: ChatConversation) => {
+    setDeleteError('');
+    const origin = navigation.current;
+    let deletion: ChatDeletion;
+    try {
+      deletion = await deleteChatWithConfirm(api, chat, (text) => window.confirm(text));
+    } catch (cause) {
+      if (active.current) {
+        if (navigation.current === origin) setDeleteError(message(cause));
+        void client.invalidateQueries({ queryKey: chatsKey });
+      }
+      return;
+    }
+    if (deletion.outcome === 'cancelled' || !active.current) return;
+    client.removeQueries({ queryKey: ['chat', chat.id], exact: true });
+    const shown = here.current;
+    // Only an open chat leaves the screen; the chat home is where it goes.
+    if (shown.view === 'chat' && shown.chat === chat.id)
+      navigate?.('chat', undefined, undefined, undefined, { replace: true });
+    void client.invalidateQueries({ queryKey: chatsKey });
   };
   const newProjectChat = async () => {
     const model = chatConfig.data?.models[0];
@@ -627,6 +789,7 @@ function Dashboard({
   return (
     <WorkspaceShell
       view={view}
+      prominent={view === 'home'}
       navigate={
         navigate &&
         ((destination) => {
@@ -637,15 +800,13 @@ function Dashboard({
           navigate(destination);
         })
       }
-      newProject={() => setCreatingProject(true)}
-      newProjectDisabled={locked}
-      newChat={chatConfig.data?.available && !chatCreating ? () => void newChat() : undefined}
       chatSidebar={
         <section className="sidebar-chats" aria-label="Chat history">
           <ChatLinks
             chats={chats}
             open={openChat}
             selectedId={view === 'chat' ? chatId : undefined}
+            remove={(chat) => void removeChat(chat)}
           />
           {chatPages.hasNextPage && (
             <button
@@ -661,12 +822,23 @@ function Dashboard({
         </section>
       }
       sidebar={
-        data && (
-          <div className="sidebar-projects">
+        data ? (
+          <div className="sidebar-projects" id="sidebar-project-group">
             <section className="project-list" aria-label="Projects">
               {data.projects.map((item) => (
                 <div key={item.id}>
                   <div className="project-row">
+                    <button
+                      type="button"
+                      className={`project-option ${view === 'build' && item.id === project?.id ? 'selected' : ''}`}
+                      aria-pressed={view === 'build' && item.id === project?.id}
+                      onClick={() => {
+                        openProject(item.id);
+                      }}
+                    >
+                      <Icon name="folder" />
+                      <strong>{item.name}</strong>
+                    </button>
                     <button
                       type="button"
                       className="expand-project"
@@ -685,17 +857,6 @@ function Dashboard({
                         <Icon name="chevron" />
                       </span>
                     </button>
-                    <button
-                      type="button"
-                      className={`project-option ${view === 'build' && item.id === project?.id ? 'selected' : ''}`}
-                      aria-pressed={view === 'build' && item.id === project?.id}
-                      onClick={() => {
-                        openProject(item.id);
-                      }}
-                    >
-                      <Icon name="folder" />
-                      <strong>{item.name}</strong>
-                    </button>
                   </div>
                   <section
                     id={`sessions-${item.id}`}
@@ -703,30 +864,15 @@ function Dashboard({
                     hidden={!expanded.includes(item.id)}
                     aria-label={`${item.name} sessions`}
                   >
-                    {nestSessions(data.sessions.filter((entry) => entry.projectId === item.id)).map(
-                      ({ session: entry, depth }) => (
-                        <button
-                          type="button"
-                          key={entry.id}
-                          className={`session-option ${depth ? 'nested' : ''} ${view === 'build' && entry.id === session?.id ? 'selected' : ''}`}
-                          aria-pressed={view === 'build' && entry.id === session?.id}
-                          onClick={() => {
-                            openProject(item.id, entry.id);
-                          }}
-                        >
-                          {depth > 0 && <span className="visually-hidden">Worker: </span>}
-                          <span className="session-option-title">{entry.title}</span>
-                          {(sessionStates.get(entry.id)?.state === 'working' ||
-                            sessionStates.get(entry.id)?.state === 'approval') && (
-                            <span
-                              className={`session-dot ${sessionStates.get(entry.id)?.state}`}
-                              aria-hidden="true"
-                              title={sessionStates.get(entry.id)?.label}
-                            />
-                          )}
-                        </button>
-                      ),
-                    )}
+                    <SessionLinks
+                      rows={nestSessions(
+                        data.sessions.filter((entry) => entry.projectId === item.id),
+                      )}
+                      selectedId={view === 'build' ? session?.id : undefined}
+                      states={sessionStates}
+                      open={(id) => openProject(item.id, id)}
+                      remove={(entry) => void removeSession(entry)}
+                    />
                     {!data.sessions.some((entry) => entry.projectId === item.id) && (
                       <p className="fine">No sessions yet</p>
                     )}
@@ -736,6 +882,7 @@ function Dashboard({
                         <ChatLinks
                           chats={chats.filter((chat) => chat.projectId === item.id)}
                           open={openChat}
+                          remove={(chat) => void removeChat(chat)}
                         />
                       </>
                     )}
@@ -743,11 +890,15 @@ function Dashboard({
                 </div>
               ))}
             </section>
-            {view === 'build' && !data.projects.length && (
+            {!data.projects.length && (
               <p className="empty">No projects yet. Create a project to get started.</p>
             )}
           </div>
-        )
+        ) : state.isError ? (
+          <div className="sidebar-projects" id="sidebar-project-group">
+            <p className="fine">Projects unavailable. Retry the connection.</p>
+          </div>
+        ) : undefined
       }
     >
       <div className="connection-bar">
@@ -772,9 +923,24 @@ function Dashboard({
               {project.name}
             </a>
             {session && <span aria-current="page">/ {session.title}</span>}
+            {session && (
+              <span className="toolbar-path mono">{project.path ?? 'Private scratch folder'}</span>
+            )}
           </nav>
         ) : (
           <span className="toolbar-context">{viewLabel(view)}</span>
+        )}
+        {session && view === 'build' && (
+          <button
+            type="button"
+            className="icon-button details-toggle"
+            aria-label="Session details"
+            aria-expanded={detailsOpen}
+            aria-controls="session-details"
+            onClick={() => setDetailsOpen(!detailsOpen)}
+          >
+            <Icon name="panel" />
+          </button>
         )}
         <div className="connection-status">
           <output>
@@ -789,7 +955,7 @@ function Dashboard({
         <details className="engine-details" ref={engineDetails}>
           <summary>Engine details</summary>
           <div className="engine-popover">
-            <p className="fine">Local engine · Loopback access only</p>
+            <p className="fine">Local engine, loopback access only</p>
             {state.isSuccess && (
               <span className="muted">
                 {' '}
@@ -821,7 +987,23 @@ function Dashboard({
             {chatCreateError}
           </p>
         )}
-        {(view !== 'build' || !data || (!routeProjectId && !project)) && <PageTitle view={view} />}
+        {deleteError && (
+          <p role="alert" className="error">
+            {deleteError}
+          </p>
+        )}
+        {view !== 'home' && (view !== 'build' || !data || (!routeProjectId && !project)) && (
+          <PageTitle view={view} />
+        )}
+        {view === 'home' && (
+          <Landing
+            projects={data?.projects}
+            sessions={data?.sessions.length}
+            approvals={actionableApprovals?.length}
+            navigate={navigate}
+          />
+        )}
+        {view === 'mail' && <MailView api={api} />}
         {view === 'chat' && (
           <ChatScreen
             key={chatId || 'new'}
@@ -934,11 +1116,15 @@ function Dashboard({
                 openSettings={() => setSettingsProjectId(project.id)}
                 openApprovals={() => navigate?.('inbox')}
                 openActivity={() => navigate?.('activity')}
-                startCoordinated={async (text, workerConfigIds, permission) => {
+                api={api}
+                startCoordinated={async (text, workerConfigIds, permission, coordinator) => {
                   const result = await api.startCoordinated(project.id, {
                     text,
                     workerConfigIds,
                     permission,
+                    runtime: coordinator.runtime,
+                    ...(coordinator.model ? { model: coordinator.model } : {}),
+                    ...(coordinator.effort ? { effort: coordinator.effort } : {}),
                   });
                   void client.invalidateQueries({ queryKey: stateKey });
                   setFocusSession(result.session.id);
@@ -960,25 +1146,11 @@ function Dashboard({
             {(routeProjectId || routeSessionId || project) &&
               !(project && !session && !routeSessionId) && (
                 <section className="session-heading" aria-labelledby="session-heading">
-                  <h1 id="session-heading">
+                  <h1 id="session-heading" className={session ? 'visually-hidden' : undefined}>
                     {routeSessionId && !session
                       ? 'Session not found'
                       : (session?.title ?? project?.name ?? 'Project not found')}
                   </h1>
-                  {session && (
-                    <div className="session-toolbar">
-                      <p className="fine mono">{project?.path ?? 'Private scratch folder'}</p>
-                      <Button
-                        variant="secondary"
-                        aria-expanded={detailsOpen}
-                        aria-controls="session-details"
-                        onClick={() => setDetailsOpen(!detailsOpen)}
-                      >
-                        <Icon name="panel" />
-                        Session details
-                      </Button>
-                    </div>
-                  )}
                   {sessionApprovals > 0 && (
                     <a
                       className="session-approvals"
@@ -1190,7 +1362,7 @@ function Dashboard({
                     ))}
                   </div>
                   <details className="diagnostics panel" key={session.id}>
-                    <summary>Diagnostics · Record an unavailable attempt</summary>
+                    <summary>Diagnostics: record an unavailable attempt</summary>
                     <p className="muted">
                       Records a terminal runtime unavailable outcome. No process will start, and the
                       session remains available for another attempt.
@@ -1208,8 +1380,8 @@ function Dashboard({
                     >
                       <label htmlFor="runtime">Runtime</label>
                       <select id="runtime" name="runtime">
-                        <option value="claude">Claude · unavailable</option>
-                        <option value="codex">Codex · unavailable</option>
+                        <option value="claude">Claude (unavailable)</option>
+                        <option value="codex">Codex (unavailable)</option>
                       </select>
                     </ActionForm>
                   </details>
@@ -1218,10 +1390,11 @@ function Dashboard({
             )}
           </div>
         )}
+        {view === 'skills' && <SkillsView api={api} projects={data?.projects ?? []} />}
         {data && view === 'agents' && (
-          <AgentLibrary
+          <AgentsView
             api={api}
-            agents={data.agentConfigs ?? []}
+            state={data}
             onChange={() => void client.invalidateQueries({ queryKey: stateKey })}
           />
         )}
@@ -1233,24 +1406,24 @@ function Dashboard({
               count={actionableApprovals?.length ?? 0}
               countLabel={`${actionableApprovals?.length ?? 0} actionable requests`}
             />
-            <p className="muted">
-              Workspace-wide. Decisions bind to the exact request and runner incarnation.
-            </p>
+            <p className="fine">Decisions bind to the exact request and runner incarnation</p>
             <ApprovalInbox state={data} now={now} disabled={locked} execute={execute} />
           </section>
         )}
         {data && view === 'activity' && (
           <section className="activity-view" aria-labelledby="activity-heading">
-            <SectionTitle id="activity-heading" title="Activity" count={data.activity.length} />
+            <SectionTitle id="activity-heading" title="Events" count={data.activity.length} />
             {data.activity.length ? (
               <ol className="activity-list">
                 {[...data.activity].reverse().map((item) => (
                   <li key={item.id}>
+                    <time dateTime={item.createdAt} title={date(item.createdAt)}>
+                      {stamp(item.createdAt)}
+                    </time>
                     <strong>{humanize(item.type)}</strong>
-                    <time dateTime={item.createdAt}>{date(item.createdAt)}</time>
-                    <p className="fine">{activityContext(data, item.runId)}</p>
+                    {item.runId && <p className="fine">{activityContext(data, item.runId)}</p>}
                     <details>
-                      <summary>Event details</summary>
+                      <summary>Details</summary>
                       <dl>
                         <dt>Event type</dt>
                         <dd>{item.type}</dd>
@@ -1377,11 +1550,13 @@ function SectionTitle({
 }
 
 function ProjectActions({ onOpen }: { onOpen: () => void }) {
+  const menu = useRef<HTMLDetailsElement>(null);
+  useDismissDetails(menu);
   return (
     <div className="project-actions">
-      <details>
+      <details ref={menu}>
         <summary aria-label="Project actions" className="icon-button">
-          ⋯
+          <Ellipsis className="ui-icon" size={16} strokeWidth={1.5} aria-hidden="true" />
         </summary>
         <Button
           variant="secondary"
@@ -1398,6 +1573,42 @@ function ProjectActions({ onOpen }: { onOpen: () => void }) {
         </Button>
       </details>
     </div>
+  );
+}
+
+/** The Agents view: the agent library, and the teams built from it. */
+function AgentsView({
+  api,
+  state,
+  onChange,
+}: {
+  api: Api;
+  state: WorkspaceState;
+  onChange: () => void;
+}) {
+  const [tab, setTab] = useState<'agents' | 'teams'>('agents');
+  return (
+    <>
+      <div className="pt-segmented agents-tabs" role="tablist" aria-label="Agents view">
+        {(['agents', 'teams'] as const).map((value) => (
+          <button
+            key={value}
+            type="button"
+            role="tab"
+            aria-selected={tab === value}
+            className={tab === value ? 'on' : ''}
+            onClick={() => setTab(value)}
+          >
+            {value === 'agents' ? 'Agents' : 'Teams'}
+          </button>
+        ))}
+      </div>
+      {tab === 'agents' ? (
+        <AgentLibrary api={api} agents={state.agentConfigs ?? []} onChange={onChange} />
+      ) : (
+        <TeamLibrary api={api} state={state} onChange={onChange} />
+      )}
+    </>
   );
 }
 
@@ -1943,10 +2154,15 @@ function ApprovalInbox({
       ))}
     </div>
   ) : (
-    <p className="empty">
-      No approval requests. Repository reads run within project scope; proposed writes will appear
-      here for an exact decision.
-    </p>
+    <div className="empty-stage">
+      <div className="empty-stage-copy">
+        <p className="empty">
+          No approval requests. Repository reads run within project scope; proposed writes will
+          appear here for an exact decision.
+        </p>
+      </div>
+      <ApprovalsStage />
+    </div>
   );
 }
 
@@ -2110,14 +2326,21 @@ function SessionAgentDetails({
   return (
     <div className="inspector-section">
       <h3>Agent</h3>
-      {session.agent ? (
+      {session.agent || session.runtime ? (
         <p>
-          <span className={`runtime-mark ${session.agent.runtime}`} aria-hidden="true" />
-          <strong>{session.agent.name}</strong>
+          <span
+            className="runtime-mark"
+            data-runtime={session.agent?.runtime ?? session.runtime ?? undefined}
+            aria-hidden="true"
+          />
+          <strong>
+            {session.agent?.name ||
+              runtimeLabel(session.agent?.runtime ?? session.runtime ?? 'codex')}
+          </strong>
           <span className="fine">
             {' '}
             ·{' '}
-            {[session.agent.model || 'default model', session.agent.effort]
+            {[session.agent?.model || 'default model', session.agent?.effort]
               .filter(Boolean)
               .join(' · ')}
           </span>

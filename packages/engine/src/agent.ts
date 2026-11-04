@@ -12,6 +12,7 @@ import {
   type LiveModelList,
   type LiveRestrictions,
   type LiveRuntimeStatus,
+  type LiveTokenUsage,
   type LiveTool,
   type LiveToolResult,
   listClaudeModels,
@@ -28,10 +29,13 @@ import {
   agentDecisionInput,
   agentEffortSchema,
   agentSendInput,
+  effectiveRole,
   liveToolCallInput,
   type RuntimeModels,
+  type SkillSelectionInput,
   WorkspaceError,
 } from '@ai-workspace/shared';
+import { defaultSkillEnvironment, resolveSkillSelection, type SkillEnvironment } from './skills.js';
 
 /** Tools safe to run again, or to resume from saved state, after an engine restart. */
 const RESUMABLE_TOOLS = new Set([
@@ -65,29 +69,49 @@ const listRuntimeModels = (runtime: AgentRuntime, cwd: string) =>
   runtime === 'codex' ? listCodexModels({ cwd }) : listClaudeModels({ cwd });
 const storableEffort = (effort: string) => agentEffortSchema.safeParse(effort).success;
 
+/** The reason recorded when the person stops a runner turn before its unit started. */
+export const STOPPED_BEFORE_START = 'Stopped before the runner unit started.';
+
 /** How the orchestrator joins a session's turns; ordinary sessions use none of it. */
 export interface AgentHooks {
   tools: (sessionId: string) => LiveTool[] | undefined;
   /** Role guidance, placed last so the coordination rules follow anything the agent prompt says. */
   instructions: (sessionId: string) => string | undefined;
-  /** The project team's note for this session's agent and role. */
+  /** The repository's instructions as a section for a worker's prompt, when it should have one. */
+  repository?: (sessionId: string) => Promise<string | undefined>;
+  /** The team's coordinator instructions, or a worker's team note. */
   note: (sessionId: string) => string | undefined;
   /** Longest a blocking workspace tool call waits, so a runner builds the same tool inputs. */
   maxWaitSec: number;
   statusChanged: (sessionId: string, status: AgentStatus) => void;
+  /**
+   * For a coordinator whose native thread is gone (a runtime switch, or a thread that was
+   * lost), the engine's record of the session, put before the next message so it can go on.
+   */
+  handover?: (sessionId: string) => string | undefined;
+  /** A turn was accepted, before it runs; `origin` says who sent it. */
+  turnStarted?: (sessionId: string, origin: TurnOrigin) => void;
   turnEnded: (
     sessionId: string,
-    outcome: 'completed' | 'interrupted' | 'failed',
+    outcome: 'completed' | 'interrupted' | 'failed' | 'refused',
     error: string | null,
   ) => void;
 }
 export type TurnOrigin = 'human' | 'coordinator' | 'engine';
+
+/** A picked skill for one turn: the runtime is told the name and the scanned SKILL.md path. */
+interface SkillTurn {
+  name: string;
+  path: string;
+}
 
 export interface AgentHostOptions {
   store: Store;
   /** Directory for sessions whose project has no attached directory. */
   scratchRoot: string;
   createAgent?: (runtime: AgentRuntime) => LiveAgent;
+  /** Where skills are scanned from; the real home directory when omitted. */
+  skills?: SkillEnvironment;
   probe?: () => Promise<LiveRuntimeStatus[]>;
   /** Asks a runtime which models it offers; never starts a turn. */
   listModels?: (runtime: AgentRuntime, cwd: string) => Promise<LiveModelList>;
@@ -110,11 +134,14 @@ interface Live {
 
 export function createAgentHost(options: AgentHostOptions) {
   const { store } = options;
+  const skillEnvironment = options.skills ?? defaultSkillEnvironment();
   const create =
     options.createAgent ??
     ((runtime: AgentRuntime) =>
       runtime === 'codex' ? createCodexLiveAgent() : createClaudeLiveAgent());
   const live = new Map<string, Live>();
+  /** Coordinators whose native thread was dropped; their next turn starts from the record. */
+  const rebuilds = new Set<string>();
   let hooks: AgentHooks | undefined;
   const hook = (fn: (hooks: AgentHooks) => void) => {
     if (!hooks) return;
@@ -125,6 +152,8 @@ export function createAgentHost(options: AgentHostOptions) {
     }
   };
   const listeners = new Map<string, Set<(event: AgentEvent) => void>>();
+  /** Sessions a delete has claimed: no turn may start in them until the delete finishes. */
+  const deleting = new Set<string>();
   let probed: { at: number; value: Promise<LiveRuntimeStatus[]> } | undefined;
 
   const emit = (sessionId: string, event: AgentEvent) => {
@@ -189,20 +218,48 @@ export function createAgentHost(options: AgentHostOptions) {
     return value;
   };
 
+  /**
+   * The folder project skills come from: the worktree copy when the session has one, else the
+   * attached directory. Reads only, so a read never creates the scratch folder.
+   */
+  function skillRootOf(sessionId: string): string | null {
+    const session = store.agent.session(sessionId);
+    if (session.worktree?.status === 'active') return session.worktree.path;
+    return store.agent.context(sessionId).directory ?? null;
+  }
+  /** Checks a picked skill against a fresh scan of the session's folder. Changes nothing. */
+  function resolvePick(sessionId: string, runtime: AgentRuntime, selection: SkillSelectionInput) {
+    return resolveSkillSelection({
+      environment: skillEnvironment,
+      projectDirectory: skillRootOf(sessionId),
+      runtime,
+      restricted: store.agent.session(sessionId).role !== 'single',
+      selection,
+    });
+  }
+
   /** What a turn runs with, the same in this engine and in a runner unit. */
   async function turnSettings(sessionId: string, runtime: AgentRuntime) {
     const context = store.agent.context(sessionId);
     const session = store.agent.session(sessionId);
     // The agent as it was snapshotted; sessions from before snapshots read the index.
     const saved = session.configId ? store.orchestration.config(session.configId) : null;
+    // The built-in coordinator has no agent file: its snapshot is all there is.
     const config =
-      session.agent && session.agent.configId === session.configId
+      session.agent && (session.agent.configId || null) === session.configId
         ? session.agent
         : saved?.runtime === runtime
           ? saved
           : null;
+    // Coordinators, explorers and reviewers are read-only; only implementers write.
     const restrictions: LiveRestrictions | null =
-      session.role === 'single' ? null : { readOnly: session.role === 'coordinator' };
+      session.role === 'single'
+        ? null
+        : {
+            readOnly:
+              session.role === 'coordinator' ||
+              effectiveRole(config ?? saved ?? {}) !== 'implementer',
+          };
     const worktree = session.worktree?.status === 'active' ? session.worktree.path : null;
     const cwd = worktree ?? context.directory ?? join(options.scratchRoot, sessionId);
     if (!worktree && !context.directory) await mkdir(cwd, { recursive: true, mode: 0o700 });
@@ -220,7 +277,13 @@ export function createAgentHost(options: AgentHostOptions) {
     };
   }
 
-  async function runTurn(sessionId: string, entry: Live, turnId: string, text: string) {
+  async function runTurn(
+    sessionId: string,
+    entry: Live,
+    turnId: string,
+    text: string,
+    skill: SkillTurn | null,
+  ) {
     const controller = new AbortController();
     entry.controller = controller;
     const setStatus = (status: AgentStatus) => {
@@ -286,8 +349,9 @@ export function createAgentHost(options: AgentHostOptions) {
       items.set(update.key, item);
       emit(sessionId, { type: 'item', item });
     };
-    let outcome: 'completed' | 'interrupted' | 'failed' = 'failed';
+    let outcome: 'completed' | 'interrupted' | 'failed' | 'refused' = 'failed';
     let error: string | null = null;
+    let usage: LiveTokenUsage | undefined;
     let restrictions: LiveRestrictions | null = null;
     try {
       const settings = await turnSettings(sessionId, entry.runtime);
@@ -302,6 +366,7 @@ export function createAgentHost(options: AgentHostOptions) {
         restrictions,
         threadId: settings.session.threadId,
         instructions: settings.instructions,
+        ...(skill ? { skill: { name: skill.name, path: skill.path } } : {}),
         signal: controller.signal,
         handlers: {
           thread: (threadId, model) => {
@@ -327,7 +392,7 @@ export function createAgentHost(options: AgentHostOptions) {
           },
           approval: (request: LiveApproval, signal) =>
             new Promise<LiveDecision>((resolve) => {
-              // Nobody approves for a coordinator; it delegates changes to workers instead.
+              // Nobody approves for a read-only session; changes go to an implementer instead.
               if (restrictions?.readOnly) {
                 resolve('deny');
                 return;
@@ -364,6 +429,7 @@ export function createAgentHost(options: AgentHostOptions) {
       });
       outcome = result.status;
       error = result.error;
+      usage = result.usage;
     } catch (failure) {
       error = failure instanceof Error ? failure.message : 'The runtime failed';
     } finally {
@@ -376,9 +442,10 @@ export function createAgentHost(options: AgentHostOptions) {
       } catch {
         /* finishTurn below closes anything left open. */
       }
-      if (error && outcome === 'failed')
+      if (error && (outcome === 'failed' || outcome === 'refused'))
         store.agent.addItem(sessionId, turnId, { kind: 'notice', status: 'failed', text: error });
-      store.agent.finishTurn(sessionId, outcome, error);
+      store.agent.finishTurn(sessionId, outcome, error, usage);
+      restoreHandover(sessionId, outcome);
       emit(sessionId, snapshot(sessionId));
       hook((h) => h.turnEnded(sessionId, outcome, error));
       clearTimeout(entry.idle);
@@ -416,13 +483,39 @@ export function createAgentHost(options: AgentHostOptions) {
       hook((h) => h.statusChanged(sessionId, status));
     }
     const ended = effect.turnEnded;
-    if (ended) hook((h) => h.turnEnded(sessionId, ended.outcome, ended.error));
+    if (ended) {
+      restoreHandover(sessionId, ended.outcome);
+      hook((h) => h.turnEnded(sessionId, ended.outcome, ended.error));
+    }
   });
 
+  /**
+   * A refused turn never reached the runtime, so a coordinator still without a native thread keeps
+   * the handover it was owed; the next turn rebuilds from the record, as before this one.
+   */
+  function restoreHandover(
+    sessionId: string,
+    outcome: 'completed' | 'interrupted' | 'failed' | 'refused',
+  ) {
+    if (outcome === 'refused' && !store.agent.session(sessionId).threadId) rebuilds.add(sessionId);
+  }
+
   /** Queues a turn for the session's runner unit, asking the supervisor for one if needed. */
-  async function dispatch(sessionId: string, runtime: AgentRuntime, turnId: string, text: string) {
+  async function dispatch(
+    sessionId: string,
+    runtime: AgentRuntime,
+    turnId: string,
+    text: string,
+    skill: SkillTurn | null,
+  ) {
     const settings = await turnSettings(sessionId, runtime);
     let run = store.activeLiveRun(sessionId);
+    // A unit that has been told to exit takes no more turns; the person sends again once it stops.
+    if (run && store.hasLiveShutdown(run.runId))
+      throw new WorkspaceError(
+        409,
+        "This session's runner is shutting down. Send the message again once it has stopped.",
+      );
     if (run && (run.runtime !== runtime || run.cwd !== settings.cwd))
       throw new WorkspaceError(
         409,
@@ -445,6 +538,12 @@ export function createAgentHost(options: AgentHostOptions) {
         hooks && session.role !== 'single' && hooks.tools(sessionId)
           ? { role: session.role, maxWaitSec: hooks.maxWaitSec }
           : null,
+      // Accepted window: the skill was checked when this turn was sent. If its folder changes
+      // while the command waits in the runner's queue, the runner's gate refuses a missing or
+      // changed skill, so nothing is sent under a different one. Not worth a revocation channel.
+      // Omitted for ordinary turns. A runner that predates skills cannot parse a turn that carries
+      // one, and its command poll then stalls for the whole batch (see shared/live.ts).
+      ...(skill ? { skill: { name: skill.name, path: skill.path } } : {}),
     });
     notify(run.runId);
   }
@@ -455,13 +554,14 @@ export function createAgentHost(options: AgentHostOptions) {
       text: string;
       origin: TurnOrigin;
       runtime?: AgentRuntime;
-      configId?: string | null;
       permission?: AgentPermission;
+      skill?: SkillSelectionInput;
     },
   ): Promise<{ session: AgentSession; item: AgentItem; title: string | null }> {
+    if (deleting.has(sessionId)) throw new WorkspaceError(409, 'This session is being deleted');
     const current = store.agent.session(sessionId);
     const coordinated = current.role !== 'single';
-    const configId = coordinated ? current.configId : (input.configId ?? current.configId);
+    const configId = current.configId;
     const runtime: AgentRuntime =
       (coordinated ? current.runtime : input.runtime) ??
       (configId ? store.orchestration.config(configId).runtime : null) ??
@@ -477,12 +577,21 @@ export function createAgentHost(options: AgentHostOptions) {
     const hosted = store.activeLiveRun(sessionId) ? 'runner' : (options.liveHost ?? 'engine');
     if (current.status === 'idle' && store.agent.host(sessionId) !== hosted)
       store.agent.setHost(sessionId, hosted);
+    // The engine owns a coordinator's memory: without a native thread to resume, it is rebuilt
+    // from the session record rather than starting blank.
+    const rebuild = rebuilds.has(sessionId) && !current.threadId;
     const status = (await runtimes().catch(() => [])).find((item) => item.runtime === runtime);
     if (status && !status.available)
       throw new WorkspaceError(
         503,
         `${runtime === 'codex' ? 'Codex' : 'Claude Code'} is unavailable: ${status.detail}`,
       );
+    // The probe above awaits, and a delete may have claimed the session meanwhile.
+    if (deleting.has(sessionId)) throw new WorkspaceError(409, 'This session is being deleted');
+    // The final skill check: the last await before beginTurn, so no change can land between them.
+    const picked = input.skill ? await resolvePick(sessionId, runtime, input.skill) : null;
+    if (deleting.has(sessionId)) throw new WorkspaceError(409, 'This session is being deleted');
+    const skill: SkillTurn | null = picked ? { name: picked.name, path: picked.path } : null;
     const started = store.agent.beginTurn(sessionId, {
       text: input.text,
       runtime,
@@ -491,7 +600,27 @@ export function createAgentHost(options: AgentHostOptions) {
         configId && store.orchestration.config(configId).runtime === runtime ? configId : null,
       permission: coordinated ? current.permission : (input.permission ?? current.permission),
       origin: input.origin,
+      ...(picked
+        ? { skill: { id: picked.id, name: picked.name, contentHash: picked.contentHash } }
+        : {}),
     });
+    hook((h) => h.turnStarted?.(sessionId, input.origin));
+    let text = input.text;
+    if (rebuild) {
+      let handover: string | undefined;
+      hook((h) => {
+        handover = h.handover?.(sessionId);
+      });
+      rebuilds.delete(sessionId);
+      if (handover) {
+        text = `${handover}\n\n${input.text}`;
+        store.agent.addItem(sessionId, started.item.turnId, {
+          kind: 'notice',
+          status: 'complete',
+          text: `Rebuilt the coordinator on ${runtime === 'codex' ? 'Codex' : 'Claude Code'} from the session record.`,
+        });
+      }
+    }
     if (agent && agent.runtime === runtime) {
       const context = store.agent.context(sessionId);
       let note: string | undefined;
@@ -500,6 +629,12 @@ export function createAgentHost(options: AgentHostOptions) {
         note = h.note(sessionId);
         guide = h.instructions(sessionId);
       });
+      let repository: string | undefined;
+      try {
+        repository = await hooks?.repository?.(sessionId);
+      } catch {
+        /* Instructions are a convenience; a failure here never blocks the turn. */
+      }
       started.session = store.agent.snapshotAgent(
         sessionId,
         {
@@ -509,16 +644,17 @@ export function createAgentHost(options: AgentHostOptions) {
           runtime: agent.runtime,
           model: agent.model,
           effort: agent.effort,
+          role: agent.role,
         },
-        // Agent prompt, project instructions, team note, then the role guide.
-        [agent.prompt, context.instructions, note, guide]
+        // Agent prompt, project instructions, the repository's, team note, then the role guide.
+        [agent.prompt, context.instructions, repository, note, guide]
           .filter((part) => part?.trim())
           .join('\n\n'),
       );
     }
     if (store.agent.host(sessionId) === 'runner') {
       try {
-        await dispatch(sessionId, runtime, started.item.turnId, input.text);
+        await dispatch(sessionId, runtime, started.item.turnId, text, skill);
       } catch (failure) {
         const reason = failure instanceof Error ? failure.message : 'The runner was unavailable';
         store.agent.addItem(sessionId, started.item.turnId, {
@@ -551,14 +687,38 @@ export function createAgentHost(options: AgentHostOptions) {
     clearTimeout(entry.idle);
     emit(sessionId, { type: 'session', session: started.session });
     emit(sessionId, { type: 'item', item: started.item });
-    void runTurn(sessionId, entry, started.item.turnId, input.text);
+    void runTurn(sessionId, entry, started.item.turnId, text, skill);
     return { session: started.session, item: started.item, title: started.title };
   }
 
   return {
+    /** Where sessions without a project directory work; deleting a session removes its folder here. */
+    scratchRoot: options.scratchRoot,
+    /** The folder a session's project skills come from; the list route reads it, never a path. */
+    skillRoot: skillRootOf,
     runtimes,
     models,
     snapshot,
+    /**
+     * Claims sessions for a delete, synchronously: until the returned release runs, no turn
+     * starts in them. A second claim of any of them is refused.
+     */
+    reserve(sessionIds: string[]): () => void {
+      if (sessionIds.some((id) => deleting.has(id)))
+        throw new WorkspaceError(409, 'This session is already being deleted');
+      for (const id of sessionIds) deleting.add(id);
+      return () => {
+        for (const id of sessionIds) deleting.delete(id);
+      };
+    },
+    reserved(sessionId: string): boolean {
+      return deleting.has(sessionId);
+    },
+    /** Asks an idle runner unit to exit, and wakes its poll so it does not wait for the next one. */
+    stopUnit(runId: string) {
+      store.enqueueLiveCommand(runId, { type: 'shutdown' });
+      notify(runId);
+    },
     /** Whether a session has a turn running, in this engine or in its runner unit. */
     running(sessionId: string) {
       if (live.get(sessionId)?.controller) return true;
@@ -582,27 +742,101 @@ export function createAgentHost(options: AgentHostOptions) {
     /** A message from the person, through the HTTP API. */
     async send(sessionId: string, input: unknown) {
       const values = agentSendInput.parse(input);
-      const current = store.agent.session(sessionId);
-      // Coordinated sessions keep the config and permission they were started with.
-      if (current.role !== 'single')
-        return start(sessionId, { text: values.text, origin: 'human' });
-      let configId = values.configId ?? null;
-      let runtime = values.runtime;
-      if (configId) runtime = store.orchestration.config(configId).runtime;
-      else if (!runtime && !current.runtime) {
-        // A fresh session uses the project's default worker config when one is set.
-        const { projectId } = store.agent.context(sessionId);
-        configId = store.orchestration.projectSettings(projectId).defaultWorkerConfigId;
-        if (configId && store.orchestration.config(configId).status !== 'ok') configId = null;
-        if (configId) runtime = store.orchestration.config(configId).runtime;
+      const first = store.agent.session(sessionId);
+      // A picked skill is checked first, against the runtime this send will use, so a refusal
+      // leaves the built-in coordinator's runtime, model and native thread as they were. The scan
+      // awaits, so everything after it reads the session again.
+      if (
+        values.skill &&
+        (first.role === 'single' ||
+          (first.role === 'coordinator' && first.agent && !first.configId))
+      ) {
+        await resolvePick(sessionId, values.runtime ?? first.runtime ?? 'codex', values.skill);
+        if (deleting.has(sessionId)) throw new WorkspaceError(409, 'This session is being deleted');
       }
+      const current = store.agent.session(sessionId);
+      // Coordinated sessions keep the config and permission they were started with. The
+      // built-in coordinator may change model and effort; a runtime change would lose its thread.
+      if (current.role === 'coordinator' && current.agent && !current.configId) {
+        // A runtime switch drops the native thread; the next turn rebuilds from the record.
+        if (values.runtime && values.runtime !== current.runtime) {
+          if (current.status !== 'idle' || live.get(sessionId)?.controller)
+            throw new WorkspaceError(
+              409,
+              'Wait for the coordinator to finish its turn before switching runtime',
+            );
+          store.agent.prepare(sessionId, { runtime: values.runtime });
+          store.agent.updateSession(sessionId, { threadId: null, model: null });
+          if (store.agent.items(sessionId).some((item) => item.kind === 'user'))
+            rebuilds.add(sessionId);
+          store.agent.snapshotAgent(
+            sessionId,
+            {
+              ...current.agent,
+              runtime: values.runtime,
+              // Models belong to a runtime; keep one only when the person picked it now.
+              model: values.model ?? '',
+              effort: values.effort ?? current.agent.effort,
+            },
+            store.agent.instructions(sessionId) ?? '',
+          );
+        }
+        // Only between turns, so a refused send never changes the model.
+        else if (
+          current.status === 'idle' &&
+          (values.model !== undefined || values.effort !== undefined)
+        )
+          store.agent.snapshotAgent(
+            sessionId,
+            {
+              ...current.agent,
+              model: values.model ?? current.agent.model,
+              effort: values.effort ?? current.agent.effort,
+            },
+            store.agent.instructions(sessionId) ?? '',
+          );
+      }
+      if (current.role !== 'single')
+        return start(sessionId, { text: values.text, origin: 'human', skill: values.skill });
+      // Only between turns, so a refused send never changes the model. Instructions stay as they
+      // were: null keeps reading the project's. Unnamed, the choice stays out of "by agent" views.
+      const nextModel = values.model ?? current.agent?.model ?? '';
+      const nextEffort = values.effort ?? current.agent?.effort ?? '';
+      if (
+        current.status === 'idle' &&
+        (nextModel !== (current.agent?.model ?? '') || nextEffort !== (current.agent?.effort ?? ''))
+      ) {
+        // The first message comes before the session has an agent row.
+        store.agent.prepare(sessionId, {});
+        store.agent.snapshotAgent(
+          sessionId,
+          {
+            configId: current.configId ?? '',
+            name: '',
+            sha256: null,
+            role: null,
+            ...current.agent,
+            runtime: values.runtime ?? current.runtime ?? 'codex',
+            model: nextModel,
+            effort: nextEffort,
+          },
+          store.agent.instructions(sessionId),
+        );
+      }
+      // A single-agent session is the runtime itself: the agent library is only for workers.
       return start(sessionId, {
         text: values.text,
-        runtime,
-        configId,
+        runtime: values.runtime,
         permission: values.permission,
         origin: 'human',
+        skill: values.skill,
       });
+    },
+    /** Where a new turn for this session would run; the runner limits message sizes, the engine does not. */
+    hosted(sessionId = ''): 'engine' | 'runner' {
+      return sessionId && store.activeLiveRun(sessionId)
+        ? 'runner'
+        : (options.liveHost ?? 'engine');
     },
     /** A message written by the orchestrator: a delegated spec, a relayed instruction or a wake. */
     deliver(sessionId: string, text: string, origin: Exclude<TurnOrigin, 'human'>) {
@@ -616,7 +850,7 @@ export function createAgentHost(options: AgentHostOptions) {
         const run = store.activeLiveRun(sessionId);
         // A unit that never started has nothing to interrupt; the turn ends here.
         if (!run || run.status === 'created')
-          store.abandonLiveRun(run?.runId ?? '', 'Stopped before the runner unit started.');
+          store.abandonLiveRun(run?.runId ?? '', STOPPED_BEFORE_START);
         else {
           store.enqueueLiveCommand(run.runId, { type: 'stop', turnId: session.activeTurnId });
           notify(run.runId);
@@ -717,6 +951,22 @@ export function createAgentHost(options: AgentHostOptions) {
         });
       toolCalls.set(key, promise);
       return promise;
+    },
+    /**
+     * Drops in-memory state for deleted sessions: an idle runtime is closed and its timer cleared,
+     * and a pending rebuild or subscriber list is forgotten. A running turn is never deleted.
+     */
+    forget(sessionIds: string[]) {
+      for (const sessionId of sessionIds) {
+        const entry = live.get(sessionId);
+        if (entry && !entry.controller) {
+          clearTimeout(entry.idle);
+          live.delete(sessionId);
+          void entry.agent.close().catch(() => {});
+        }
+        rebuilds.delete(sessionId);
+        listeners.delete(sessionId);
+      }
     },
     async close() {
       unsubscribe();

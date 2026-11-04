@@ -60,7 +60,7 @@ describe('durable coordination', () => {
     expect(store.state()).toEqual(state);
     expect(store.ingestEvent(event)).toEqual({ duplicate: true });
     expect(store.sqlite.prepare('SELECT count(*) AS n FROM __drizzle_migrations').get()).toEqual({
-      n: 14,
+      n: 30,
     });
   });
   it.each([1, 2, 3, 4, 5])(
@@ -208,7 +208,7 @@ describe('durable coordination', () => {
         expect(upgraded.state().projects[0]?.name).toBe('Preserved');
         expect(
           upgraded.sqlite.prepare('SELECT count(*) AS n FROM __drizzle_migrations').get(),
-        ).toEqual({ n: 14 });
+        ).toEqual({ n: 30 });
         expect(upgraded.state().projects[0]).toMatchObject({
           path: count >= 4 ? null : directory,
           instructions: '',
@@ -227,7 +227,7 @@ describe('durable coordination', () => {
           expect(
             upgraded.sqlite
               .prepare(
-                "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE type IN ('index','trigger') AND tbl_name NOT IN ('chat_conversations','chat_messages','managed_runs','agent_sessions','agent_items','agent_tasks','agent_messages','agent_configs','project_agent_settings','project_agent_members','live_runs','live_commands','live_tool_calls','app_settings') AND name!='one_active_run_per_project' ORDER BY name",
+                "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE type IN ('index','trigger') AND tbl_name NOT IN ('chat_conversations','chat_messages','managed_runs','agent_sessions','agent_items','agent_tasks','agent_task_attempts','agent_messages','agent_configs','project_agent_settings','project_agent_members','agent_teams','agent_team_members','agent_plans','project_memories','agent_summaries','live_runs','live_commands','live_tool_calls','app_settings','mail_accounts','mail_messages','mail_uploads','agent_token_usage') AND name!='one_active_run_per_project' ORDER BY name",
               )
               .all(),
             // 0013 narrows the managed-run slot to managed runs; checked separately below.
@@ -767,7 +767,7 @@ describe('durable coordination', () => {
     },
   );
   it('defaults appearance and persists a validated choice across reopen', () => {
-    expect(store.appearance()).toEqual({ theme: 'warm', mode: 'system' });
+    expect(store.appearance()).toEqual({ theme: 'zen', mode: 'system' });
     expect(store.setAppearance({ theme: 'space', mode: 'dark' })).toEqual({
       theme: 'space',
       mode: 'dark',
@@ -776,5 +776,19 @@ describe('durable coordination', () => {
     store.close();
     store = new Store(join(directory, 'state.sqlite'), () => clock);
     expect(store.appearance()).toEqual({ theme: 'space', mode: 'dark' });
+  });
+  it('reads a stored legacy warm theme as zen and keeps the saved mode', () => {
+    store.sqlite
+      .prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES ('appearance', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+      )
+      .run(JSON.stringify({ theme: 'warm', mode: 'dark' }), '2026-10-01T00:00:00.000Z');
+    expect(store.appearance()).toEqual({ theme: 'zen', mode: 'dark' });
+    // An older open tab that still posts warm is saved as zen.
+    expect(store.setAppearance({ theme: 'warm', mode: 'light' })).toEqual({
+      theme: 'zen',
+      mode: 'light',
+    });
   });
 });

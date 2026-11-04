@@ -1,3 +1,4 @@
+import { X } from 'lucide-react';
 import { type ReactNode, useEffect, useRef } from 'react';
 
 export function Modal({
@@ -69,7 +70,7 @@ export function Modal({
           disabled={pending}
           onClick={onClose}
         >
-          <span aria-hidden="true">×</span>
+          <X size={16} strokeWidth={1.5} aria-hidden="true" />
         </button>
       </header>
       {children}

@@ -1,4 +1,5 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { z } from 'zod';
 import {
   LIVE_EFFORTS,
@@ -8,11 +9,16 @@ import {
   type LiveItemStatus,
   type LiveItemUpdate,
   type LiveModelList,
+  type LiveSkill,
+  type LiveTokenUsage,
   type LiveTool,
   type LiveTurnOptions,
   type LiveTurnResult,
   liveEnvironment,
+  SkillRefusedError,
+  tokenCount,
   truncate,
+  untilAborted,
   withTimeout,
 } from './live.js';
 
@@ -20,12 +26,83 @@ type Json = Record<string, unknown>;
 const MAX_LINE_BYTES = 16 * 1024 * 1024;
 const DETAIL_BYTES = 64 * 1024;
 
+/**
+ * Normalizes Codex's cumulative `tokenUsage.total` for a thread. Codex documents cached tokens as
+ * part of `inputTokens`, so fresh input is input minus cached and cache-write tokens. UNVERIFIED:
+ * a local probe only ever reported cached 0. Reasoning tokens are already inside `outputTokens`,
+ * so they are not added.
+ */
+export function codexTokenUsage(total: unknown): LiveTokenUsage | undefined {
+  if (!total || typeof total !== 'object') return undefined;
+  const t = total as Record<string, unknown>;
+  const cacheRead = tokenCount(t.cachedInputTokens);
+  const cacheWrite = tokenCount(t.cacheWriteInputTokens);
+  return {
+    scope: 'thread',
+    input: Math.max(0, tokenCount(t.inputTokens) - cacheRead - cacheWrite),
+    output: tokenCount(t.outputTokens),
+    cacheRead,
+    cacheWrite,
+  };
+}
 function record(value: unknown): Json {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : {};
 }
 function str(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
+const SKILL_GATE_MS = 15_000;
+const realpathOr = (path: string) => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+};
+
+/**
+ * Codex loads a picked skill only when its own listing has the same file under the same name,
+ * enabled and not from a plugin. Returns the path Codex reports for it. A same-named skill at
+ * another path is never a substitute. Every refusal, timeout included, is a SkillRefusedError.
+ */
+export async function requireCodexSkill(
+  connection: { request(method: string, params: Json): Promise<Json> },
+  cwd: string,
+  skill: LiveSkill,
+  signal?: AbortSignal,
+  timeoutMs = SKILL_GATE_MS,
+): Promise<string> {
+  let listed: Json;
+  try {
+    const request = connection.request('skills/list', { cwds: [cwd], forceReload: true });
+    listed = await withTimeout(
+      signal ? untilAborted(request, signal) : request,
+      timeoutMs,
+      'Codex did not list its skills in time',
+    );
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new SkillRefusedError(
+      `Could not confirm the skill ${skill.name}: ${error instanceof Error ? error.message : 'Codex failed'}. Nothing was sent.`,
+    );
+  }
+  const wanted = realpathOr(skill.path);
+  const found = (Array.isArray(listed.data) ? listed.data.map(record) : [])
+    .flatMap((entry) => (Array.isArray(entry.skills) ? entry.skills.map(record) : []))
+    .find((entry) => realpathOr(str(entry.path)) === wanted);
+  if (!found || str(found.name) !== skill.name)
+    throw new SkillRefusedError(
+      `Codex does not load the skill ${skill.name} from this folder. Nothing was sent.`,
+    );
+  if (found.pluginId)
+    throw new SkillRefusedError(
+      `Codex loads the skill ${skill.name} from a plugin, which this workspace does not pick. Nothing was sent.`,
+    );
+  if (found.enabled !== true)
+    throw new SkillRefusedError(`Codex has the skill ${skill.name} turned off. Nothing was sent.`);
+  return str(found.path);
+}
+
 function status(value: unknown): LiveItemStatus {
   if (value === 'completed') return 'complete';
   if (value === 'failed') return 'failed';
@@ -341,7 +418,16 @@ export function createCodexLiveAgent(executable = 'codex'): LiveAgent {
   let loadedThread: string | null = null;
   let active: ActiveTurn | null = null;
 
+  // Latest cumulative usage per thread. It can arrive after `turn/completed`, so it is kept even
+  // with no turn active; the next turn's delta then includes it. Keyed so that a child thread's
+  // update cannot replace the session thread's total.
+  const latestUsage = new Map<string, LiveTokenUsage>();
   const notification = (method: string, params: Json) => {
+    if (method === 'thread/tokenUsage/updated') {
+      const usage = codexTokenUsage(record(params.tokenUsage).total);
+      const threadId = str(params.threadId);
+      if (usage && threadId) latestUsage.set(threadId, usage);
+    }
     const turn = active;
     if (!turn) return;
     if (loadedThread && params.threadId !== undefined && params.threadId !== loadedThread) return;
@@ -499,7 +585,8 @@ export function createCodexLiveAgent(executable = 'codex'): LiveAgent {
         diffs: new Map(),
         finish: (result) => {
           if (active === turn) active = null;
-          finish(result);
+          const usage = loadedThread ? latestUsage.get(loadedThread) : undefined;
+          finish(usage ? { ...result, usage } : result);
         },
       };
       active = turn;
@@ -533,6 +620,10 @@ export function createCodexLiveAgent(executable = 'codex'): LiveAgent {
       options.signal.addEventListener('abort', interrupt, { once: true });
       try {
         const connection = await ensure(options.cwd, turn.tools.length > 0);
+        // Checked before any thread or turn request, so a refused skill starts nothing.
+        const skillPath = options.skill
+          ? await requireCodexSkill(connection, options.cwd, options.skill, options.signal)
+          : null;
         if (!loadedThread || loadedThread !== options.threadId) {
           const params = {
             cwd: options.cwd,
@@ -542,8 +633,9 @@ export function createCodexLiveAgent(executable = 'codex'): LiveAgent {
             developerInstructions: options.instructions.trim() || null,
             serviceName: 'ai_workspace',
             ...(options.model ? { model: options.model } : {}),
-            // `features.multi_agent*` cannot remove subagent tools the model enables; this can.
-            ...(options.restrictions ? { config: { agents: { enabled: false } } } : {}),
+            // No session delegates through the runtime. `features.multi_agent*` cannot remove
+            // subagent tools the model enables; this can.
+            config: { agents: { enabled: false } },
           };
           // Dynamic tools are fixed at thread start and persist across thread/resume.
           const started = options.threadId
@@ -563,7 +655,12 @@ export function createCodexLiveAgent(executable = 'codex'): LiveAgent {
         if (options.signal.aborted) return { status: 'interrupted', error: null };
         const started = await connection.request('turn/start', {
           threadId: loadedThread,
-          input: [{ type: 'text', text: options.text, text_elements: [] }],
+          input: [
+            { type: 'text', text: options.text, text_elements: [] },
+            ...(options.skill && skillPath
+              ? [{ type: 'skill', name: options.skill.name, path: skillPath }]
+              : []),
+          ],
           cwd: options.cwd,
           approvalPolicy,
           sandboxPolicy,
@@ -576,7 +673,9 @@ export function createCodexLiveAgent(executable = 'codex'): LiveAgent {
       } catch (error) {
         const result: LiveTurnResult = options.signal.aborted
           ? { status: 'interrupted', error: null }
-          : { status: 'failed', error: error instanceof Error ? error.message : 'Codex failed' };
+          : error instanceof SkillRefusedError
+            ? { status: 'refused', error: error.message }
+            : { status: 'failed', error: error instanceof Error ? error.message : 'Codex failed' };
         turn.finish(result);
         return result;
       } finally {

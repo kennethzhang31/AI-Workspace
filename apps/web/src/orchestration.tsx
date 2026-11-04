@@ -6,26 +6,302 @@ import type {
   AgentRuntimeStatus,
   AgentSession,
   AgentTask,
+  CoordinatorGuidanceState,
   NeedsYouItem,
   Project,
   ProjectAgentSettings,
+  ProjectMemory,
   RuntimeModel,
   Session,
   TaskOverlap,
   TeamMember,
+  WorkerRole,
+} from '@ai-workspace/shared';
+import {
+  COORDINATOR_GUIDANCE_BYTES,
+  ORCHESTRATION_LIMITS,
+  utf8Length,
+  WORKER_ROLES,
 } from '@ai-workspace/shared';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
-import { AgentGlyph, ApprovalCard, Diff, permissionLabel, runtimeLabel } from './agent';
+import { Plus, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  AgentGlyph,
+  ApprovalCard,
+  Diff,
+  displayCommand,
+  permissionLabel,
+  relativePath,
+  runtimeLabel,
+} from './agent';
 import type { createApi } from './api';
 import { Button } from './button';
 import { Modal } from './modal';
+import { useDismissDetails } from './use-dismiss';
 
 type Api = ReturnType<typeof createApi>;
+/** Line icons beside text, at the text's colour. */
+const ICON = { size: 16, strokeWidth: 1.5, className: 'ui-icon', 'aria-hidden': true } as const;
+
+export const ROLE_LABEL: Record<WorkerRole, string> = {
+  explorer: 'Explorer',
+  implementer: 'Implementer',
+  reviewer: 'Reviewer',
+};
+const ROLE_HELP: Record<WorkerRole, string> = {
+  explorer:
+    'Explorers read and report; they cannot edit files or run commands that change anything.',
+  implementer: 'Implementers make changes in their own worktree.',
+  reviewer:
+    'Reviewers judge work against its acceptance criteria; they cannot edit files or run commands that change anything.',
+};
+export interface ModelChoice {
+  runtime: AgentRuntime;
+  model: string;
+  effort: string;
+}
+const COORDINATOR_KEY = 'ai-workspace.coordinator';
+/** The last runtime, model and effort picked for a coordinator; Claude Code defaults otherwise. */
+export function rememberedCoordinator(): ModelChoice {
+  try {
+    const saved = JSON.parse(localStorage.getItem(COORDINATOR_KEY) ?? 'null') as ModelChoice;
+    if (saved && (saved.runtime === 'claude' || saved.runtime === 'codex'))
+      return { runtime: saved.runtime, model: saved.model ?? '', effort: saved.effort ?? '' };
+  } catch {
+    /* Storage can be unavailable or hold something else; fall back to the defaults. */
+  }
+  return { runtime: 'claude', model: '', effort: '' };
+}
+const SINGLE_KEY = 'ai-workspace.single-agent';
+/** The last runtime, model and effort picked for a single-agent session, if any. */
+export function rememberedSingle(): ModelChoice | null {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SINGLE_KEY) ?? 'null') as ModelChoice;
+    if (saved && (saved.runtime === 'claude' || saved.runtime === 'codex'))
+      return { runtime: saved.runtime, model: saved.model ?? '', effort: saved.effort ?? '' };
+  } catch {
+    /* Storage can be unavailable or hold something else; fall back to the defaults. */
+  }
+  return null;
+}
+export function rememberSingle(choice: ModelChoice) {
+  try {
+    localStorage.setItem(SINGLE_KEY, JSON.stringify(choice));
+  } catch {}
+}
+export function rememberCoordinator(choice: ModelChoice) {
+  try {
+    localStorage.setItem(COORDINATOR_KEY, JSON.stringify(choice));
+  } catch {}
+}
+
+/**
+ * A runtime, model and effort as a composer chip, for single-agent sessions and the built-in
+ * coordinator. A running session keeps its runtime, so `runtimeLocked` leaves only model and effort.
+ */
+export function ModelChip({
+  name,
+  lockedReason = 'Switch runtime once the coordinator finishes its turn',
+  unlockedHint = 'Switching mid-session rebuilds the coordinator from the session record',
+  api,
+  value,
+  onChange,
+  runtimes,
+  runtimeLocked = false,
+  disabled = false,
+}: {
+  /** What the chip is for, shown in front of a chosen model; the runtime's name when left out. */
+  name?: string;
+  lockedReason?: string;
+  unlockedHint?: string;
+  api: Api;
+  value: ModelChoice;
+  onChange: (value: ModelChoice) => void;
+  runtimes?: AgentRuntimeStatus[];
+  runtimeLocked?: boolean;
+  disabled?: boolean;
+}) {
+  const summary = [
+    runtimeLabel(value.runtime),
+    value.model || 'default model',
+    value.effort || null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const title = name ?? runtimeLabel(value.runtime);
+  const label = value.model ? `${title} · ${value.model}` : title;
+  const popover = useRef<HTMLDetailsElement>(null);
+  useDismissDetails(popover);
+  return (
+    <details
+      className="composer-chip composer-popover model-chip"
+      name="composer-popover"
+      ref={popover}
+    >
+      <summary aria-label={`${label}. ${summary}`} title={summary}>
+        <span className="runtime-mark" data-runtime={value.runtime} aria-hidden="true" />
+        <span className="composer-popover-label">{label}</span>
+      </summary>
+      <div className="composer-popover-panel model-chip-fields">
+        <label>
+          Runtime
+          <select
+            value={value.runtime}
+            disabled={disabled || runtimeLocked}
+            title={runtimeLocked ? lockedReason : unlockedHint}
+            onChange={(event) =>
+              onChange({ runtime: event.target.value as AgentRuntime, model: '', effort: '' })
+            }
+          >
+            {(['claude', 'codex'] as const).map((runtime) => {
+              const status = runtimes?.find((item) => item.runtime === runtime);
+              return (
+                <option key={runtime} value={runtime} disabled={status ? !status.available : false}>
+                  {runtimeLabel(runtime)}
+                  {status && !status.available ? ' (unavailable)' : ''}
+                </option>
+              );
+            })}
+          </select>
+        </label>
+        <ModelFields
+          api={api}
+          draft={value}
+          disabled={disabled}
+          onChange={(values) => onChange({ ...value, ...values })}
+        />
+      </div>
+    </details>
+  );
+}
+
+/** A first guess at an unconfirmed agent's role, from its name and description. */
+export function guessRole(agent: Pick<AgentListing, 'id' | 'name' | 'description'>): WorkerRole {
+  const text = `${agent.id} ${agent.name} ${agent.description}`.toLowerCase();
+  if (/review|evaluat|audit|critic/.test(text)) return 'reviewer';
+  if (/explor|research|investigat|search|scout/.test(text)) return 'explorer';
+  return 'implementer';
+}
+// Shown once per app load, so dismissing it does not bring it back on every page.
+let roleSetupDismissed = false;
+
+/** One-time role setup for agents from before roles: confirm or change a guessed role each. */
+export function RoleSetup({
+  api,
+  agents,
+  onChange,
+}: {
+  api: Api;
+  agents: AgentListing[];
+  onChange: () => void;
+}) {
+  const unset = agents.filter((agent) => agent.status === 'ok' && agent.role === null);
+  const [open, setOpen] = useState(!roleSetupDismissed && unset.length > 0);
+  const [roles, setRoles] = useState<Record<string, WorkerRole>>({});
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  if (!unset.length) return null;
+  const roleOf = (agent: AgentListing) => roles[agent.id] ?? guessRole(agent);
+  const close = () => {
+    roleSetupDismissed = true;
+    setOpen(false);
+  };
+  return (
+    <>
+      <p className="notice block role-setup-banner">
+        {unset.length} {unset.length === 1 ? 'agent has' : 'agents have'} no role yet and{' '}
+        {unset.length === 1 ? 'runs' : 'run'} as{' '}
+        {unset.length === 1 ? 'an implementer' : 'implementers'}.{' '}
+        <button type="button" className="link-button" onClick={() => setOpen(true)}>
+          Set roles
+        </button>
+      </p>
+      <Modal title="Set agent roles" id="role-setup" open={open} pending={pending} onClose={close}>
+        <form
+          className="role-setup"
+          onSubmit={async (event) => {
+            event.preventDefault();
+            setPending(true);
+            setError('');
+            try {
+              for (const agent of unset)
+                await api.updateAgent(agent.id, {
+                  role: roleOf(agent),
+                  sha256: agent.sha256 ?? '',
+                });
+              close();
+            } catch (cause) {
+              setError(message(cause));
+            } finally {
+              setPending(false);
+              onChange();
+            }
+          }}
+        >
+          <p className="muted">
+            Roles decide what each agent may do as a worker. Each role is guessed from the agent's
+            name and description; change any that are wrong.
+          </p>
+          <ul className="role-setup-list">
+            {unset.map((agent) => (
+              <li key={agent.id}>
+                <label>
+                  <span>
+                    <strong>{agent.name}</strong>
+                    {agent.description && <span className="fine block">{agent.description}</span>}
+                  </span>
+                  <select
+                    value={roleOf(agent)}
+                    onChange={(event) =>
+                      setRoles({ ...roles, [agent.id]: event.target.value as WorkerRole })
+                    }
+                  >
+                    {WORKER_ROLES.map((role) => (
+                      <option key={role} value={role}>
+                        {ROLE_LABEL[role]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </li>
+            ))}
+          </ul>
+          {error && (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          )}
+          <div className="actions">
+            <Button type="submit" disabled={pending}>
+              {pending ? 'Saving…' : 'Save roles'}
+            </Button>
+            <Button variant="secondary" disabled={pending} onClick={close}>
+              Later
+            </Button>
+          </div>
+        </form>
+      </Modal>
+    </>
+  );
+}
 const message = (error: unknown) => (error instanceof Error ? error.message : 'Request failed.');
 const EFFORTS = ['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
-export const DEFAULT_CAPS = { maxActiveWorkers: 3, maxTasks: 8, maxTurnsPerTask: 20 };
-const CAP_LIMITS = { maxActiveWorkers: 6, maxTasks: 64, maxTurnsPerTask: 200 };
+export const DEFAULT_CAPS = {
+  maxActiveWorkers: 3,
+  maxTasks: 8,
+  maxTurnsPerTask: 20,
+  maxRevisions: 3,
+  maxStalls: 3,
+};
+const CAP_LIMITS = {
+  maxActiveWorkers: 6,
+  maxTasks: 64,
+  maxTurnsPerTask: 200,
+  maxRevisions: 10,
+  maxStalls: 10,
+};
+type Caps = typeof CAP_LIMITS;
 
 /** Settings for a project that never saved any; mirrors the engine's defaults. */
 export function agentSettingsFor(
@@ -35,7 +311,9 @@ export function agentSettingsFor(
   return (
     saved?.find((item) => item.projectId === project.id) ?? {
       projectId: project.id,
-      coordinator: null,
+      teamId: null,
+      setupCommand: '',
+      instructions: '',
       workers: [],
       defaultWorkerConfigId: null,
       permission: 'ask',
@@ -43,11 +321,6 @@ export function agentSettingsFor(
       updatedAt: null,
     }
   );
-}
-export function describeConfig(config: Pick<AgentListing, 'runtime' | 'model' | 'effort'>) {
-  return [runtimeLabel(config.runtime), config.model || 'default model', config.effort || null]
-    .filter(Boolean)
-    .join(' · ');
 }
 /** Agents that can be selected or started. */
 export const usableAgents = (configs: AgentListing[]) =>
@@ -70,11 +343,13 @@ export function defaultConfig(
 
 type AgentDraft = Pick<
   AgentConfig,
-  'name' | 'description' | 'runtime' | 'model' | 'effort' | 'prompt'
+  'name' | 'description' | 'role' | 'useFor' | 'runtime' | 'model' | 'effort' | 'prompt'
 > & { id?: string; sha256?: string | null };
 const blankAgent: AgentDraft = {
   name: '',
   description: '',
+  role: 'implementer',
+  useFor: '',
   runtime: 'claude',
   model: '',
   effort: '',
@@ -102,7 +377,9 @@ export function AgentLibrary({
         One shared library. Each project picks its team in project settings. Agents are Markdown
         files you can also edit directly.
       </p>
+      <RoleSetup api={api} agents={agents} onChange={onChange} />
       <ul className="agent-cards">
+        <CoordinatorCard api={api} />
         {agents.map((agent) => (
           <li key={agent.id} className={`agent-card ${agent.status}`}>
             <button
@@ -112,22 +389,34 @@ export function AgentLibrary({
               aria-label={`Edit ${agent.name}`}
             >
               <strong>{agent.name}</strong>
-              <span className="fine block">
-                {agent.status === 'ok'
-                  ? describeConfig(agent)
-                  : agent.status === 'missing'
-                    ? 'File removed'
-                    : 'Invalid file'}
-              </span>
-              {agent.status === 'invalid' ? (
-                <span className="agent-card-error block">{agent.error}</span>
+              {agent.status === 'ok' ? (
+                <>
+                  <span className="runtime-mark" data-runtime={agent.runtime}>
+                    {[
+                      agent.runtime === 'claude' ? 'Claude' : 'Codex',
+                      agent.model || 'default model',
+                      agent.effort || null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                  <span className={`agent-card-role ${agent.role ? '' : 'unset'}`}>
+                    {agent.role ? ROLE_LABEL[agent.role] : 'No role yet'}
+                  </span>
+                  {agent.description && (
+                    <span className="agent-card-description">{agent.description}</span>
+                  )}
+                </>
               ) : (
-                agent.description && (
-                  <span className="agent-card-description block">{agent.description}</span>
-                )
+                <span className="fine">
+                  {agent.status === 'missing' ? 'File removed' : 'Invalid file'}
+                </span>
               )}
-              <span className="fine block mono">{agent.id}.md</span>
-              <span className="fine block">
+              {agent.status === 'invalid' && (
+                <span className="agent-card-error">{agent.error}</span>
+              )}
+              <span className="agent-card-file">{agent.id}.md</span>
+              <span className="agent-card-usage">
                 {agent.usedBy
                   ? `Used by ${agent.usedBy} ${agent.usedBy === 1 ? 'project' : 'projects'}`
                   : 'Not on a team'}
@@ -142,9 +431,7 @@ export function AgentLibrary({
             onClick={() => setEditing('new')}
             aria-label="Add agent"
           >
-            <span aria-hidden="true" className="agent-card-plus">
-              +
-            </span>
+            <Plus {...ICON} />
             <span>Add agent</span>
           </button>
         </li>
@@ -174,6 +461,147 @@ export function AgentLibrary({
   );
 }
 
+/**
+ * The one card that is not an agent file: the standing guidance every coordinator starts with.
+ * It can be edited but not removed, and has no runtime or model (those are picked per session).
+ */
+export function CoordinatorCard({ api }: { api: Api }) {
+  const [editing, setEditing] = useState(false);
+  const guidance = useQuery({
+    queryKey: ['coordinator-guidance'],
+    queryFn: ({ signal }) => api.coordinatorGuidance(signal),
+  });
+  const body = guidance.data?.body ?? '';
+  const problem = guidance.data?.problem ?? null;
+  // Editing waits for the saved text, so a save can never replace it with a blank form.
+  const ready = guidance.data !== undefined;
+  return (
+    <li className="agent-card coordinator-card">
+      <button
+        type="button"
+        className="agent-card-button"
+        onClick={() => setEditing(true)}
+        disabled={!ready}
+        aria-label="Edit coordinator guidance"
+      >
+        <strong>Coordinator</strong>
+        <span className="agent-card-role">Built in · every coordinator</span>
+        {guidance.isError ? (
+          <span className="agent-card-error">
+            Could not load the guidance: {message(guidance.error)}
+          </span>
+        ) : guidance.isPending ? (
+          <span className="agent-card-description">Loading…</span>
+        ) : (
+          <>
+            <span className="agent-card-description">
+              {body.trim()
+                ? body.trim().split('\n')[0]
+                : 'No standing guidance yet. What you write here is added to the built-in coordinator rules for every new session.'}
+            </span>
+            {problem && <span className="agent-card-error">{problem}</span>}
+          </>
+        )}
+        <span className="agent-card-file">coordinator.md</span>
+        <span className="agent-card-usage">{guidanceSize(body)}</span>
+      </button>
+      {guidance.isError && (
+        <button type="button" className="quiet-action" onClick={() => void guidance.refetch()}>
+          Try again
+        </button>
+      )}
+      <Modal
+        title="Coordinator guidance"
+        id="coordinator-guidance-form"
+        open={editing}
+        pending={false}
+        onClose={() => setEditing(false)}
+      >
+        {editing && ready && (
+          <CoordinatorGuidanceForm
+            api={api}
+            current={guidance.data}
+            onDone={() => setEditing(false)}
+          />
+        )}
+      </Modal>
+    </li>
+  );
+}
+
+/** Exact bytes, so just over the limit never reads as "8 of 8 KB". */
+function guidanceSize(text: string) {
+  const used = utf8Length(text);
+  const count = (n: number) => n.toLocaleString('en-US');
+  if (used > COORDINATOR_GUIDANCE_BYTES)
+    return `${count(used)} bytes: ${count(used - COORDINATOR_GUIDANCE_BYTES)} over the ${count(COORDINATOR_GUIDANCE_BYTES)} byte limit`;
+  return `${count(used)} of ${count(COORDINATOR_GUIDANCE_BYTES)} bytes`;
+}
+
+export function CoordinatorGuidanceForm({
+  api,
+  current,
+  onDone,
+}: {
+  api: Api;
+  current: CoordinatorGuidanceState | undefined;
+  onDone: () => void;
+}) {
+  const client = useQueryClient();
+  const [text, setText] = useState(current?.body ?? '');
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const used = utf8Length(text);
+  const over = used > COORDINATOR_GUIDANCE_BYTES;
+  return (
+    <form
+      className="agent-form"
+      aria-label="Coordinator guidance"
+      onSubmit={async (event) => {
+        event.preventDefault();
+        setPending(true);
+        setError('');
+        try {
+          const saved = await api.saveCoordinatorGuidance(text);
+          client.setQueryData(['coordinator-guidance'], saved);
+          onDone();
+        } catch (cause) {
+          setError(message(cause));
+        } finally {
+          setPending(false);
+        }
+      }}
+    >
+      <p className="fine">
+        Standing guidance for every coordinator, saved as{' '}
+        <span className="mono">coordinator.md</span> next to your agents. It adds to the built-in
+        coordinator rules and cannot change them or grant permissions. It applies to sessions you
+        start after saving, and has no runtime or model: those are chosen per session.
+      </p>
+      {current?.problem && <p className="error">{current.problem}</p>}
+      <label>
+        Guidance
+        <textarea
+          rows={12}
+          value={text}
+          placeholder="For example: prefer small tasks, always ask for tests, answer in short paragraphs."
+          onChange={(event) => setText(event.target.value)}
+        />
+      </label>
+      <p className={`fine ${over ? 'error' : ''}`}>
+        {guidanceSize(text)}
+        {over ? ': too long to save' : used === COORDINATOR_GUIDANCE_BYTES ? ' (at the limit)' : ''}
+      </p>
+      {error && <p className="error">{error}</p>}
+      <div className="form-actions">
+        <Button type="submit" disabled={pending || over}>
+          Save
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 const CUSTOM_MODEL = '\u0000custom';
 const modelOption = (model: RuntimeModel) => (
   <option key={model.id} value={model.id} title={model.description || undefined}>
@@ -185,14 +613,14 @@ const modelOption = (model: RuntimeModel) => (
  * Model and effort, offered from the runtime's own model list. Any model ID can still be typed,
  * and a saved ID the runtime no longer lists stays valid, with a warning.
  */
-function ModelFields({
+export function ModelFields({
   api,
   draft,
   disabled,
   onChange,
 }: {
   api: Api;
-  draft: AgentDraft;
+  draft: Pick<AgentDraft, 'runtime' | 'model' | 'effort'>;
   disabled: boolean;
   onChange: (values: Pick<AgentDraft, 'model' | 'effort'>) => void;
 }) {
@@ -364,6 +792,8 @@ function AgentForm({
         sha256: agent.sha256,
         name: agent.status === 'ok' ? agent.name : agent.name || agent.id,
         description: agent.description,
+        role: agent.role,
+        useFor: agent.useFor,
         runtime: agent.runtime,
         model: agent.model,
         effort: agent.effort,
@@ -431,10 +861,44 @@ function AgentForm({
           maxLength={500}
           value={draft.description}
           disabled={missing}
-          placeholder="What it is for. Coordinators pick workers by this."
+          placeholder="What it is for, shown on its card."
           onChange={(event) => setDraft({ ...draft, description: event.target.value })}
         />
       </label>
+      <div className="agent-form-row">
+        <label>
+          Role
+          <select
+            value={draft.role ?? ''}
+            disabled={missing}
+            aria-describedby="agent-role-help"
+            onChange={(event) =>
+              setDraft({ ...draft, role: (event.target.value || null) as AgentDraft['role'] })
+            }
+          >
+            {draft.role === null && <option value="">Not set (runs as implementer)</option>}
+            {WORKER_ROLES.map((role) => (
+              <option key={role} value={role}>
+                {ROLE_LABEL[role]}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Use for
+          <input
+            value={draft.useFor}
+            maxLength={300}
+            disabled={missing}
+            placeholder="React UI work, SQL migrations…"
+            onChange={(event) => setDraft({ ...draft, useFor: event.target.value })}
+          />
+        </label>
+      </div>
+      <p id="agent-role-help" className="fine">
+        {ROLE_HELP[draft.role ?? 'implementer']} The coordinator routes tasks by "Use for", or by
+        the description when it is empty.
+      </p>
       <div className="agent-form-row">
         <label>
           Runtime
@@ -474,8 +938,7 @@ function AgentForm({
         />
       </label>
       <p className="fine">
-        Role, tools and permission are not part of an agent: the project's team decides the role,
-        and the project's settings decide permission.
+        Write permission for implementers comes from each project's team settings.
       </p>
       {notice && <output className="notice block">{notice}</output>}
       {error && (
@@ -521,25 +984,26 @@ function CapFields({
   limits,
   onChange,
 }: {
-  values: { maxActiveWorkers: number; maxTasks: number; maxTurnsPerTask: number };
-  limits: { maxActiveWorkers: number; maxTasks: number; maxTurnsPerTask: number };
-  onChange: (values: {
-    maxActiveWorkers: number;
-    maxTasks: number;
-    maxTurnsPerTask: number;
-  }) => void;
+  values: Omit<Caps, 'maxRevisions' | 'maxStalls'> & { maxRevisions?: number; maxStalls?: number };
+  limits: Caps;
+  onChange: (values: Caps) => void;
 }) {
-  const field = (key: keyof typeof values, label: string) => (
+  const current: Caps = {
+    ...values,
+    maxRevisions: values.maxRevisions ?? DEFAULT_CAPS.maxRevisions,
+    maxStalls: values.maxStalls ?? DEFAULT_CAPS.maxStalls,
+  };
+  const field = (key: keyof Caps, label: string) => (
     <label>
       {label}
       <input
         type="number"
         min={1}
         max={limits[key]}
-        value={values[key]}
+        value={current[key]}
         onChange={(event) =>
           onChange({
-            ...values,
+            ...current,
             [key]: Math.max(1, Math.min(limits[key], Number(event.target.value) || 1)),
           })
         }
@@ -551,6 +1015,8 @@ function CapFields({
       {field('maxActiveWorkers', 'Active workers')}
       {field('maxTasks', 'Tasks per coordinator')}
       {field('maxTurnsPerTask', 'Turns per task')}
+      {field('maxRevisions', 'Fix rounds before it comes to you')}
+      {field('maxStalls', 'Wakes without progress before pausing')}
     </div>
   );
 }
@@ -622,9 +1088,8 @@ export function ProjectAgentSettingsForm({
     >
       <h3>Default team</h3>
       <p className="fine">
-        Pick agents from the shared library. New sessions start with the default worker; each
-        multi-agent session copies this team when it starts and delegates to its workers, each in
-        its own Git worktree.
+        Pick agents from the shared library. Each multi-agent session copies this team when it
+        starts and delegates to its workers, each in its own Git worktree.
         {onEditTeam && (
           <>
             {' '}
@@ -643,49 +1108,30 @@ export function ProjectAgentSettingsForm({
         )}
       </p>
       <label>
-        Coordinator
-        <select
-          value={draft.coordinator?.configId ?? ''}
-          onChange={(event) =>
-            setDraft({
-              ...draft,
-              coordinator: event.target.value
-                ? { configId: event.target.value, note: draft.coordinator?.note ?? '' }
-                : null,
-            })
-          }
-        >
-          <option value="">First Claude Code agent</option>
-          {draft.coordinator && !usable.some((c) => c.id === draft.coordinator?.configId) && (
-            <option value={draft.coordinator.configId}>{label(draft.coordinator.configId)}</option>
-          )}
-          {usable.map((config) => (
-            <option key={config.id} value={config.id}>
-              {config.name}
-            </option>
-          ))}
-        </select>
+        Coordinator instructions
+        <textarea
+          rows={3}
+          maxLength={4000}
+          value={draft.instructions}
+          placeholder="How the coordinator should plan, delegate and review"
+          onChange={(event) => setDraft({ ...draft, instructions: event.target.value })}
+        />
       </label>
-      {draft.coordinator && (
-        <label>
-          Note for the coordinator
-          <textarea
-            rows={2}
-            maxLength={2000}
-            value={draft.coordinator.note}
-            placeholder="Project-specific additions to its prompt"
-            onChange={(event) =>
-              setDraft({
-                ...draft,
-                coordinator: draft.coordinator && {
-                  ...draft.coordinator,
-                  note: event.target.value,
-                },
-              })
-            }
-          />
-        </label>
-      )}
+      <label>
+        Setup command for each new implementer worktree
+        <input
+          type="text"
+          maxLength={1000}
+          value={draft.setupCommand}
+          placeholder="pnpm install --offline"
+          onChange={(event) => setDraft({ ...draft, setupCommand: event.target.value })}
+        />
+        <span className="fine">
+          Runs once in every new worktree an implementer gets, before it starts (not for explorers
+          or reviewers, and not on retries). Leave empty to run nothing. It runs with your
+          permissions and executes project scripts, so set it only for repositories you trust.
+        </span>
+      </label>
       <fieldset className="team-workers">
         <legend>Workers</legend>
         {!workers.length && (
@@ -716,7 +1162,7 @@ export function ProjectAgentSettingsForm({
                     aria-label={`Remove ${label(member.configId)} from the team`}
                     onClick={() => setWorkers(workers.filter((_, i) => i !== index))}
                   >
-                    <span aria-hidden="true">×</span>
+                    <X size={16} strokeWidth={1.5} aria-hidden="true" />
                   </button>
                 </div>
                 <label>
@@ -799,24 +1245,118 @@ export function ProjectAgentSettingsForm({
   );
 }
 
-const taskStatusLabel: Record<AgentTask['status'], string> = {
+export const taskStatusLabel: Record<AgentTask['status'], string> = {
   queued: 'Starting',
   running: 'Working',
   awaiting: 'Waiting for your approval',
+  reported: 'In review',
   completed: 'Completed',
   failed: 'Failed',
   cancelled: 'Cancelled',
   interrupted: 'Interrupted',
 };
-const taskDot: Record<AgentTask['status'], string> = {
+export const taskDot: Record<AgentTask['status'], string> = {
   queued: 'working',
   running: 'working',
   awaiting: 'approval',
+  reported: 'working',
   completed: 'idle-ok',
   failed: 'error',
   cancelled: 'new',
   interrupted: 'error',
 };
+
+function elapsed(since: string, now: number) {
+  const seconds = Math.max(0, Math.floor((now - Date.parse(since)) / 1000));
+  if (Number.isNaN(seconds)) return '';
+  const minutes = Math.floor(seconds / 60);
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  return minutes ? `${minutes}m ${String(seconds % 60).padStart(2, '0')}s` : `${seconds}s`;
+}
+
+/** The latest step as a short phrase, in the words the work list uses. */
+function stepLabel(step: NonNullable<AgentTask['latestActivity']>, root: string | null) {
+  const text =
+    step.kind === 'command'
+      ? displayCommand(step.text)
+      : step.kind === 'fileChange'
+        ? step.text
+            .split(', ')
+            .map((path) => relativePath(path, root))
+            .join(', ')
+        : step.kind === 'reasoning'
+          ? 'Thinking'
+          : step.kind === 'assistant'
+            ? 'Writing'
+            : root
+              ? step.text.replaceAll(`${root}/`, '')
+              : step.text;
+  const one = text.replace(/\s+/g, ' ').trim();
+  return one.length > 80 ? `${one.slice(0, 79)}…` : one;
+}
+
+/** The latest step, or an honest note that nothing new has appeared for a while. */
+function quietOrStep(task: AgentTask, now: number, root: string | null) {
+  const step = task.latestActivity;
+  if (!step) return null;
+  const quiet = Math.floor((now - Date.parse(step.at)) / 1000);
+  if (quiet > 20) return `No new steps for ${elapsed(step.at, now)}`;
+  return stepLabel(step, root);
+}
+
+/** Which worker runs which task, one compact row each; the parent's poll keeps it current. */
+export function AgentActivity({
+  tasks,
+  configs,
+  openSession,
+  root = null,
+  now = Date.now(),
+}: {
+  tasks: AgentTask[];
+  configs: AgentListing[];
+  openSession: (sessionId: string) => void;
+  root?: string | null;
+  now?: number;
+}) {
+  return (
+    <ul className="agent-activity" aria-label="Running agents">
+      {tasks.map((task) => {
+        const blocker = task.blockedBy && tasks.find((other) => other.id === task.blockedBy);
+        const status = task.blockedBy
+          ? `Waiting for ${blocker ? blocker.title : 'another task'}`
+          : taskStatusLabel[task.status];
+        return (
+          <li key={task.id}>
+            <span className={`session-dot ${taskDot[task.status]}`} aria-hidden="true" />
+            <strong className="activity-agent">
+              {configs.find((item) => item.id === task.configId)?.name ?? task.configId}
+            </strong>
+            <span className="activity-title">{task.title}</span>
+            <span className="activity-meta">
+              {[
+                status,
+                task.status === 'running' ? quietOrStep(task, now, root) : null,
+                task.status === 'running' || task.status === 'awaiting'
+                  ? elapsed(task.createdAt, now)
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
+            <button
+              type="button"
+              className="quiet-action"
+              onClick={() => openSession(task.workerSessionId)}
+              aria-label={`Open worker session for ${task.title}`}
+            >
+              Open
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
 
 /** Task cards for a coordinator: one per delegated task. */
 export function TaskBoard({
@@ -860,8 +1400,12 @@ export function TaskBoard({
               </header>
               <p className="fine">
                 {[
-                  taskStatusLabel[task.status] +
-                    (task.outcome && task.outcome !== 'succeeded' ? ` · ${task.outcome}` : ''),
+                  task.blockedBy
+                    ? `Waiting for ${tasks.find((other) => other.id === task.blockedBy)?.title ?? 'another task'}`
+                    : taskStatusLabel[task.status] +
+                      (task.outcome && task.outcome !== 'succeeded' ? ` · ${task.outcome}` : ''),
+                  task.contract ? 'contract' : null,
+                  task.reviewOf ? 'review' : null,
                   config?.name ?? null,
                   `${task.turns} ${task.turns === 1 ? 'turn' : 'turns'}`,
                   task.baseRevision ? `from ${task.baseRevision.slice(0, 7)}` : null,
@@ -949,7 +1493,17 @@ export function NeedsYou({
       </header>
       <ul>
         {items.map((item) => (
-          <li key={item.kind === 'approval' ? item.item.id : item.messageId}>
+          <li
+            key={
+              item.kind === 'approval'
+                ? item.item.id
+                : item.kind === 'question'
+                  ? item.messageId
+                  : item.kind === 'memory'
+                    ? item.memory.id
+                    : `stalled-${item.sessionId}`
+            }
+          >
             <p className="fine">
               <button
                 type="button"
@@ -970,6 +1524,29 @@ export function NeedsYou({
                   void client.invalidateQueries({ queryKey: ['workspace'] });
                 }}
               />
+            ) : item.kind === 'memory' ? (
+              <MemoryProposal
+                api={api}
+                memory={item.memory}
+                onDone={async () => {
+                  await needs.refetch();
+                  void client.invalidateQueries({ queryKey: ['workspace'] });
+                }}
+              />
+            ) : item.kind === 'stalled' ? (
+              <div className="needs-question">
+                <AgentGlyph name="alert" />
+                <div>
+                  <strong>The coordinator is stuck and paused</strong>
+                  <p>
+                    {item.wakes} wakes in a row without progress.
+                    {item.next ? ` It would try next: ${item.next}` : ''}
+                  </p>
+                  <p className="fine">
+                    Send it a message in its session to resume, with a new direction or a decision.
+                  </p>
+                </div>
+              </div>
             ) : (
               <div className="needs-question">
                 <AgentGlyph name="alert" />
@@ -986,6 +1563,70 @@ export function NeedsYou({
         ))}
       </ul>
     </section>
+  );
+}
+
+/** A note a coordinator proposed for project memory: approve as is or edited, or reject. */
+function MemoryProposal({
+  api,
+  memory,
+  onDone,
+}: {
+  api: Api;
+  memory: ProjectMemory;
+  onDone: () => Promise<void>;
+}) {
+  const [draft, setDraft] = useState(memory.body);
+  const [error, setError] = useState('');
+  const [pending, setPending] = useState(false);
+  const act = async (action: () => Promise<unknown>) => {
+    setPending(true);
+    setError('');
+    try {
+      await action();
+      await onDone();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Request failed.');
+    } finally {
+      setPending(false);
+    }
+  };
+  return (
+    <div className="needs-question">
+      <AgentGlyph name="alert" />
+      <div>
+        <strong>The coordinator proposes a project memory note</strong>
+        <label className="fine">
+          New coordinators on this project will read it. Edit before approving if needed.
+          <textarea
+            value={draft}
+            rows={3}
+            maxLength={ORCHESTRATION_LIMITS.memoryNoteChars}
+            onChange={(event) => setDraft(event.target.value)}
+          />
+        </label>
+        <div className="approval-actions">
+          <Button
+            disabled={pending || !draft.trim()}
+            onClick={() => void act(() => api.saveMemory(memory.projectId, memory.id, draft))}
+          >
+            Approve
+          </Button>
+          <Button
+            variant="secondary"
+            disabled={pending}
+            onClick={() => void act(() => api.deleteMemory(memory.projectId, memory.id))}
+          >
+            Reject
+          </Button>
+        </div>
+        {error && (
+          <p className="fine error" role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+    </div>
   );
 }
 

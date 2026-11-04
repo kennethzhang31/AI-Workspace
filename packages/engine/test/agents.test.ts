@@ -21,6 +21,8 @@ describe('agent files', () => {
       fields: {
         name: 'Codex implementer',
         description: 'Implements one change.',
+        role: null,
+        useFor: '',
         runtime: 'codex',
         model: '',
         effort: 'high',
@@ -30,6 +32,8 @@ describe('agent files', () => {
     const values = {
       name: 'Odd: "name" # here',
       description: 'Line one\nline two',
+      role: 'reviewer' as const,
+      useFor: 'Diff review: security',
       runtime: 'claude' as const,
       model: 'claude-opus-5-5',
       effort: '' as const,
@@ -107,7 +111,6 @@ describe('agent library', () => {
       )
       .run(legacy);
     store.orchestration.saveProjectSettings(project.id, {
-      coordinator: { configId: legacy, note: 'Lead' },
       workers: [{ configId: '00000000-0000-4000-8000-000000000001', note: '' }],
       defaultWorkerConfigId: '00000000-0000-4000-8000-000000000001',
       permission: 'ask',
@@ -138,6 +141,7 @@ describe('agent library', () => {
       permission: 'ask',
       title: 'T',
       spec: 'S',
+      criteria: ['C'],
       caps: snapshot,
     });
 
@@ -157,7 +161,6 @@ describe('agent library', () => {
       ['codex', 'ok'],
     ]);
     expect(store.orchestration.projectSettings(project.id)).toMatchObject({
-      coordinator: { configId: 'claude-opus-high', note: 'Lead' },
       workers: [{ configId: 'codex', note: '' }],
       defaultWorkerConfigId: 'codex',
     });
@@ -284,8 +287,7 @@ describe('agent library', () => {
     library.init();
     const project = await store.createProject({ name: 'Repo', path: directory });
     store.orchestration.saveProjectSettings(project.id, {
-      coordinator: { configId: 'claude-code', note: '' },
-      workers: [],
+      workers: [{ configId: 'claude-code', note: '' }],
       defaultWorkerConfigId: null,
       permission: 'ask',
       maxActiveWorkers: 1,
@@ -310,21 +312,20 @@ describe('agent library', () => {
     await writeFile(join(agents, 'claude-code.md'), file('name: x\nruntime: nope'));
     library.scan();
     const keep = {
-      coordinator: { configId: 'claude-code', note: 'still here' },
-      workers: [],
+      workers: [{ configId: 'claude-code', note: 'still here' }],
       defaultWorkerConfigId: null,
       permission: 'ask' as const,
       maxActiveWorkers: 1,
       maxTasks: 8,
       maxTurnsPerTask: 20,
     };
-    expect(store.orchestration.saveProjectSettings(project.id, keep).coordinator?.note).toBe(
+    expect(store.orchestration.saveProjectSettings(project.id, keep).workers[0]?.note).toBe(
       'still here',
     );
     expect(() =>
       store.orchestration.saveProjectSettings(project.id, {
         ...keep,
-        workers: [{ configId: 'codex', note: '' }],
+        workers: [...keep.workers, { configId: 'codex', note: '' }],
       }),
     ).toThrow('removed');
   });

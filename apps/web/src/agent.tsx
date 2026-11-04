@@ -1,18 +1,51 @@
 import type {
   AgentEvent,
   AgentItem,
-  AgentListing,
   AgentPermission,
   AgentRuntime,
   AgentRuntimeStatus,
   AgentSession,
   WorkspaceState,
 } from '@ai-workspace/shared';
+import { SKILL_ERROR_CODE } from '@ai-workspace/shared';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  Brain,
+  Check,
+  Copy,
+  FileText,
+  Folder,
+  Plus,
+  Send,
+  Square,
+  SquareTerminal,
+  TriangleAlert,
+  Wrench,
+} from 'lucide-react';
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import { ApiError, type createApi } from './api';
-import { agentSettingsFor, defaultConfig, NeedsYou, WorktreePanel } from './orchestration';
+import { MessageMarkdown } from './markdown';
+import {
+  AgentActivity,
+  ModelChip,
+  type ModelChoice,
+  NeedsYou,
+  rememberedSingle,
+  rememberSingle,
+  WorktreePanel,
+} from './orchestration';
+import {
+  closedPicker,
+  itemSkill,
+  matchingSkills,
+  type PickedSkill,
+  type PickerState,
+  pickableSkills,
+  pickerInput,
+  pickerKey,
+  skillSendBody,
+  staleSkill,
+} from './skill-picker';
 
 type Api = ReturnType<typeof createApi>;
 export const runtimeLabel = (runtime: AgentRuntime | null) =>
@@ -23,50 +56,25 @@ const message = (error: unknown) => (error instanceof Error ? error.message : 'R
 
 /** Drafts outlive navigation between sessions for the lifetime of the page. */
 const drafts = new Map<string, string>();
+/** A picked skill waits with its session's draft, so navigation does not drop the chip. */
+const pickedSkills = new Map<string, PickedSkill>();
 
-export function AgentGlyph({
-  name,
-}: {
-  name:
-    | 'send'
-    | 'stop'
-    | 'terminal'
-    | 'file'
-    | 'tool'
-    | 'thought'
-    | 'alert'
-    | 'check'
-    | 'copy'
-    | 'folder'
-    | 'plus';
-}) {
-  const paths = {
-    send: 'M4 12 20 4l-6 16-3-7z M11 13l9-9',
-    stop: 'M7 7h10v10H7z',
-    terminal: 'M4 5h16v14H4z M7.5 9.5 10 12l-2.5 2.5 M12 15h4',
-    file: 'M6 3h8l4 4v14H6z M14 3v4h4',
-    tool: 'M14.5 5.5a4 4 0 0 0-5 5L4 16l4 4 5.5-5.5a4 4 0 0 0 5-5L16 12l-4-4z',
-    thought: 'M12 4a7 7 0 0 0-4 12.7V20h8v-3.3A7 7 0 0 0 12 4z M10 20v1h4v-1',
-    alert: 'M12 4 21 20H3z M12 10v4 M12 17v.5',
-    check: 'm5 12 4.5 4.5L19 7',
-    copy: 'M8 8h11v11H8z M5 16V5h11',
-    folder: 'M3 6h6l2 2h10v11H3z',
-    plus: 'M12 5v14 M5 12h14',
-  };
-  return (
-    <svg
-      className="ui-icon"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d={paths[name]} />
-    </svg>
-  );
+const glyphs = {
+  send: Send,
+  stop: Square,
+  terminal: SquareTerminal,
+  file: FileText,
+  tool: Wrench,
+  thought: Brain,
+  alert: TriangleAlert,
+  check: Check,
+  copy: Copy,
+  folder: Folder,
+  plus: Plus,
+} as const;
+export function AgentGlyph({ name }: { name: keyof typeof glyphs }) {
+  const Icon = glyphs[name];
+  return <Icon className="ui-icon" size={16} strokeWidth={1.5} aria-hidden="true" />;
 }
 
 function apply(state: { session: AgentSession; items: AgentItem[] } | null, event: AgentEvent) {
@@ -158,21 +166,32 @@ export function AgentComposer({
   placeholder,
   inputRef,
   label,
-  configs,
   configId,
-  onConfig,
   lockedLabel,
   agentChip,
   autoUnavailable,
+  api,
+  skillScope,
+  settled = true,
+  repickRequest,
+  picked,
+  onPicked,
 }: {
+  /** The skill picker needs the API and a way to hold the chip; without them there is no `/`. */
+  api?: Api;
+  skillScope?: { sessionId: string; restricted: boolean };
+  /** False until the session has loaded: a chip is judged against the real runtime, not a default. */
+  settled?: boolean;
+  /** Each change asks the composer to reopen the list over the kept draft. */
+  repickRequest?: number;
+  picked?: PickedSkill | null;
+  onPicked?: (skill: PickedSkill | null) => void;
   /** Replaces the agent or runtime choice, as the multi-agent worker picker does. */
   agentChip?: ReactNode;
   /** Why Auto-edit cannot be chosen here; it stays listed but disabled. */
   autoUnavailable?: string;
-  /** Library agents to choose from; replaces the runtime choice when present. */
-  configs?: AgentListing[];
+  /** The agent file a coordinated or older session runs under; skill picks are scoped to it. */
   configId?: string;
-  onConfig?: (configId: string) => void;
   /** Coordinated sessions keep their config and permission; shown instead of the selects. */
   lockedLabel?: string;
   id: string;
@@ -195,6 +214,75 @@ export function AgentComposer({
   const status = runtimes?.find((item) => item.runtime === runtime);
   const unavailable = status && !status.available;
   const canSend = !disabled && !running && !unavailable && value.trim().length > 0;
+  const picking = !!api && !!onPicked;
+  const configKey = configId ?? null;
+  const [picker, setPicker] = useState<PickerState>(closedPicker);
+  const [note, setNote] = useState('');
+  // True while the list is open over a kept draft (after a refused pick): choosing keeps the text.
+  const [repicking, setRepicking] = useState(false);
+  const repickSeen = useRef(repickRequest ?? 0);
+  useEffect(() => {
+    if ((repickRequest ?? 0) === repickSeen.current) return;
+    repickSeen.current = repickRequest ?? 0;
+    setRepicking(true);
+    setPicker({ open: true, query: '', active: 0 });
+    inputRef?.current?.focus();
+  }, [repickRequest, inputRef]);
+  const skills = useQuery({
+    queryKey: ['skills', 'session', skillScope?.sessionId ?? null],
+    queryFn: ({ signal }) =>
+      api && skillScope ? api.sessionSkills(skillScope.sessionId, signal) : Promise.resolve([]),
+    enabled: picking && picker.open,
+    staleTime: 30_000,
+  });
+  const choices = picking
+    ? matchingSkills(
+        pickableSkills(skills.data ?? [], {
+          runtime,
+          restricted: skillScope?.restricted ?? false,
+        }),
+        picker.query,
+      )
+    : [];
+  const listOpen = picker.open && choices.length > 0;
+  const active = Math.min(picker.active, Math.max(choices.length - 1, 0));
+  const choose = (skill: {
+    id: string;
+    name: string;
+    runtime: AgentRuntime;
+    contentHash: string;
+  }) => {
+    onPicked?.({
+      id: skill.id,
+      name: skill.name,
+      runtime: skill.runtime,
+      contentHash: skill.contentHash,
+      configId: configKey,
+    });
+    setNote('');
+    setPicker(closedPicker);
+    setRepicking(false);
+    // A kept draft after a refused pick is not a /query, so it stays as written.
+    if (!repicking) onChange('');
+  };
+  // A runtime or agent change ends the chip: it no longer runs in this session.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Only a runtime or agent change is checked.
+  useEffect(() => {
+    if (!settled) return;
+    const reason = staleSkill(picked ?? null, { runtime, configId: configKey });
+    if (!reason || !picked) return;
+    setNote(
+      reason === 'runtime'
+        ? `Removed /${picked.name}: it runs only in ${runtimeLabel(picked.runtime)}.`
+        : `Removed /${picked.name}: the agent changed.`,
+    );
+    onPicked?.(null);
+  }, [runtime, configKey, settled]);
+  // Keeps the highlighted option in view while the arrow keys move it.
+  useEffect(() => {
+    if (listOpen)
+      document.getElementById(`${id}-skill-${active}`)?.scrollIntoView?.({ block: 'nearest' });
+  }, [id, active, listOpen]);
   return (
     <form
       className="agent-composer"
@@ -207,6 +295,69 @@ export function AgentComposer({
       <label className="visually-hidden" htmlFor={id}>
         {label}
       </label>
+      {picking && (picked || note) && (
+        <div className="composer-skill">
+          {picked && (
+            <span className="skill-chip">
+              /{picked.name}
+              <button
+                type="button"
+                aria-label={`Remove skill ${picked.name}`}
+                onClick={() => {
+                  onPicked?.(null);
+                  setNote('');
+                }}
+              >
+                ×
+              </button>
+            </span>
+          )}
+          {note && <output className="composer-skill-note">{note}</output>}
+          {picked && !value.trim() && (
+            <output className="composer-skill-note">Type your message after /{picked.name}.</output>
+          )}
+        </div>
+      )}
+      {picking && picker.open && skills.isPending && (
+        <output className="composer-skill-note">Loading skills…</output>
+      )}
+      {picking && picker.open && skills.isError && (
+        <output className="composer-skill-note">
+          Skills could not load, so this sends as typed.
+        </output>
+      )}
+      {picking && picker.open && skills.isSuccess && choices.length === 0 && (
+        <output className="composer-skill-note">
+          {picker.query
+            ? `No skill matches /${picker.query}; it sends as plain text.`
+            : 'No skills can be picked in this session.'}
+        </output>
+      )}
+      {listOpen && (
+        // Focus stays in the textarea; aria-activedescendant points at the highlighted option.
+        <div id={`${id}-skills`} role="listbox" aria-label="Skills" className="skill-picker">
+          {choices.map((skill, index) => (
+            // biome-ignore lint/a11y/useFocusableInteractive: Options are chosen through the focused textarea (aria-activedescendant), so they are never focused.
+            <div
+              key={skill.id}
+              id={`${id}-skill-${index}`}
+              role="option"
+              aria-selected={index === active}
+              className="skill-option"
+              onMouseDown={(event) => {
+                // Keeps focus in the composer.
+                event.preventDefault();
+                choose(skill);
+              }}
+            >
+              <span className="skill-option-name">/{skill.name}</span>
+              {skill.description && (
+                <span className="skill-option-description">{skill.description}</span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
       <textarea
         id={id}
         ref={inputRef}
@@ -215,8 +366,48 @@ export function AgentComposer({
         maxLength={16000}
         placeholder={placeholder}
         disabled={disabled}
-        onChange={(event) => onChange(event.target.value)}
+        // A textarea takes the combobox role only while it can offer skills.
+        {...(picking
+          ? {
+              role: 'combobox',
+              'aria-autocomplete': 'list',
+              'aria-haspopup': 'listbox',
+              'aria-expanded': listOpen,
+              'aria-controls': listOpen ? `${id}-skills` : undefined,
+              'aria-activedescendant': listOpen ? `${id}-skill-${active}` : undefined,
+            }
+          : {})}
+        onChange={(event) => {
+          if (picking) {
+            const next = pickerInput(picker, value, event.target.value);
+            setPicker(next);
+            if (!next.open) setRepicking(false);
+          }
+          onChange(event.target.value);
+        }}
         onKeyDown={(event) => {
+          // While the list loads, Enter must not send a skill-looking draft as plain text.
+          if (
+            picker.open &&
+            skills.isPending &&
+            event.key === 'Enter' &&
+            !event.shiftKey &&
+            !event.nativeEvent.isComposing
+          ) {
+            event.preventDefault();
+            return;
+          }
+          if (listOpen && !event.nativeEvent.isComposing) {
+            const result = pickerKey(picker, event.key, choices.length);
+            if (result.handled) {
+              event.preventDefault();
+              setPicker(result.state);
+              if (!result.state.open) setRepicking(false);
+              const chosen = result.choose === null ? undefined : choices[result.choose];
+              if (chosen) choose(chosen);
+              return;
+            }
+          }
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
             event.preventDefault();
             if (canSend) onSubmit();
@@ -228,35 +419,25 @@ export function AgentComposer({
           {agentChip ? (
             agentChip
           ) : lockedLabel ? (
-            <span className="composer-chip" title="Set when this coordinated session started">
+            <span
+              className="composer-chip runtime-mark"
+              data-runtime={runtime}
+              title="Set when this coordinated session started"
+            >
               {lockedLabel}
             </span>
-          ) : configs?.length && onConfig ? (
-            <label className="composer-chip">
-              <span className="visually-hidden">Agent</span>
-              <select
-                value={configId}
-                disabled={disabled || running}
-                onChange={(event) => onConfig(event.target.value)}
-              >
-                {configs.map((item) => {
-                  const known = runtimes?.find((entry) => entry.runtime === item.runtime);
-                  return (
-                    <option key={item.id} value={item.id}>
-                      {item.name}
-                      {known && !known.available ? ' · unavailable' : ''}
-                    </option>
-                  );
-                })}
-              </select>
-            </label>
           ) : runtimeLocked ? (
-            <span className="composer-chip" title="This session continues its native thread">
+            <span
+              className="composer-chip runtime-mark"
+              data-runtime={runtime}
+              title="This session continues its native thread"
+            >
               {runtimeLabel(runtime)}
             </span>
           ) : (
             <label className="composer-chip">
               <span className="visually-hidden">Runtime</span>
+              <span className="runtime-mark" data-runtime={runtime} aria-hidden="true" />
               <select
                 value={runtime}
                 disabled={disabled || running}
@@ -410,7 +591,7 @@ function WorkItem({ item, root }: { item: AgentItem; root: string | null }) {
           <Diff text={detail} />
         ) : item.kind === 'reasoning' ? (
           <div className="agent-reasoning">
-            <Markdown remarkPlugins={[remarkGfm]}>{detail}</Markdown>
+            <MessageMarkdown>{detail}</MessageMarkdown>
           </div>
         ) : (
           <pre className="agent-output">{detail}</pre>
@@ -420,12 +601,20 @@ function WorkItem({ item, root }: { item: AgentItem; root: string | null }) {
   );
 }
 
-function groupSummary(items: AgentItem[]) {
+const isWorkspaceTool = (item: AgentItem) => item.data.workspace === true;
+const isDelegateCall = (item: AgentItem) =>
+  item.kind === 'tool' && isWorkspaceTool(item) && item.data.tool === 'task_delegate';
+// A failed call delegated nothing, so it stays an ordinary tool call in the summary.
+const isDelegation = (item: AgentItem) => isDelegateCall(item) && item.status !== 'failed';
+
+export function groupSummary(items: AgentItem[]) {
   const count = (kind: AgentItem['kind']) => items.filter((item) => item.kind === kind).length;
+  const delegated = items.filter(isDelegation).length;
   const parts = [
+    [delegated, 'task', 'tasks', 'Delegated'],
     [count('command'), 'command', 'commands', 'Ran'],
     [count('fileChange'), 'file change', 'file changes', 'Made'],
-    [count('tool'), 'tool call', 'tool calls', 'Used'],
+    [count('tool') - delegated, 'tool call', 'tool calls', 'Used'],
   ] as const;
   const text = parts
     .filter(([n]) => n > 0)
@@ -434,7 +623,7 @@ function groupSummary(items: AgentItem[]) {
   return text || (count('reasoning') ? 'Thought it through' : 'Worked');
 }
 
-function WorkGroup({
+export function WorkGroup({
   items,
   live,
   root,
@@ -444,8 +633,10 @@ function WorkGroup({
   root: string | null;
 }) {
   const failed = items.some((item) => item.status === 'failed');
+  // Delegation plumbing stays collapsed while it runs; anything else opens as before.
+  const open = live && !items.every(isWorkspaceTool) && !items.some(isDelegateCall);
   return (
-    <details className={`work-group ${failed ? 'has-failure' : ''}`} open={live || undefined}>
+    <details className={`work-group ${failed ? 'has-failure' : ''}`} open={open || undefined}>
       <summary>
         <AgentGlyph name="terminal" />
         <span>{live ? 'Working…' : groupSummary(items)}</span>
@@ -459,7 +650,7 @@ function WorkGroup({
   );
 }
 
-function Turn({
+export function Turn({
   items,
   session,
   live,
@@ -471,6 +662,8 @@ function Turn({
   root: string | null;
 }) {
   const [user, ...rest] = items;
+  const userSkill = itemSkill(user?.data);
+  const origin = user?.data.origin;
   const segments: ReactNode[] = [];
   let work: AgentItem[] = [];
   const flushWork = (last: boolean) => {
@@ -486,16 +679,7 @@ function Turn({
           key={item.id}
           className={`agent-message ${item.status === 'running' ? 'streaming' : ''}`}
         >
-          <Markdown
-            remarkPlugins={[remarkGfm]}
-            components={{
-              a: ({ node: _node, ...props }) => (
-                <a {...props} target="_blank" rel="noreferrer noopener" />
-              ),
-            }}
-          >
-            {item.text}
-          </Markdown>
+          <MessageMarkdown>{item.text}</MessageMarkdown>
         </div>,
       );
     } else if (item.kind === 'notice') {
@@ -517,16 +701,25 @@ function Turn({
     .join('\n\n');
   return (
     <li className="agent-turn">
-      {user && (
+      {user && (origin === 'engine' || origin === 'coordinator') && (
+        <details className="delegation-note">
+          <summary>{origin === 'engine' ? 'Task update' : 'Task from coordinator'}</summary>
+          <div className="delegation-note-text">{user.text}</div>
+        </details>
+      )}
+      {user && origin !== 'engine' && origin !== 'coordinator' && (
         <div className="user-message">
+          {userSkill && <span className="skill-mark">/{userSkill.name}</span>}
           <p>{user.text}</p>
           <CopyButton text={user.text} />
         </div>
       )}
       {rest.length > 0 && (
         <p className="turn-meta">
-          {runtimeLabel(session.runtime)}
-          {session.model ? ` · ${session.model}` : ''}
+          <span className="runtime-mark" data-runtime={session.runtime ?? undefined}>
+            {runtimeLabel(session.runtime)}
+            {session.model ? ` · ${session.model}` : ''}
+          </span>
         </p>
       )}
       {segments}
@@ -683,8 +876,22 @@ export function SessionAgent({
     drafts.set(sessionId, value);
     setDraftState(value);
   };
+  const queryClient = useQueryClient();
+  // A refused pick keeps the draft; "Pick again" reopens the list over it.
+  const [repickable, setRepickable] = useState(false);
+  const [repickRequest, setRepickRequest] = useState(0);
+  const [picked, setPickedState] = useState<PickedSkill | null>(
+    () => pickedSkills.get(sessionId) ?? null,
+  );
+  const setPicked = (value: PickedSkill | null) => {
+    if (value) pickedSkills.set(sessionId, value);
+    else pickedSkills.delete(sessionId);
+    setPickedState(value);
+  };
   const [runtimeChoice, setRuntime] = useState<AgentRuntime | null>(null);
-  const [configChoice, setConfig] = useState<string | null>(null);
+  // The built-in coordinator's model and effort for the next turn; null keeps the session's.
+  const [pickedChoice, setModelChoice] = useState<ModelChoice | null>(null);
+  const [startingChoice] = useState(rememberedSingle);
   const [permissionChoice, setPermission] = useState<AgentPermission | null>(null);
   const [diffOpen, setDiffOpen] = useState(initialView === 'diff');
   const [stopping, setStopping] = useState(false);
@@ -700,29 +907,12 @@ export function SessionAgent({
   const role = session?.role ?? 'single';
   const allConfigs = workspace?.agentConfigs ?? [];
   const project = workspace?.projects.find((item) => item.id === projectId);
-  // Once a native thread exists, only agents for the same runtime can continue it. Invalid and
-  // missing agents cannot be picked; the session's own agent stays listed by its snapshot.
-  const configs = allConfigs.filter(
-    (item) =>
-      (item.status === 'ok' || item.id === session?.configId) &&
-      (!locked || !session?.runtime || item.runtime === session.runtime),
-  );
-  const config =
-    configs.find((item) => item.id === configChoice) ??
-    configs.find((item) => item.id === session?.configId) ??
-    (locked
-      ? configs[0]
-      : defaultConfig(
-          configs,
-          project && agentSettingsFor(project, workspace?.projectAgentSettings),
-          runtimes,
-        ));
   // The name the session ran under, even if the agent was renamed or removed since.
   const lockedConfig = session?.agent ?? allConfigs.find((item) => item.id === session?.configId);
   const runtime =
     locked && session?.runtime
       ? session.runtime
-      : (config?.runtime ?? runtimeChoice ?? session?.runtime ?? defaultRuntime);
+      : (runtimeChoice ?? session?.runtime ?? defaultRuntime);
   const tasks = (workspace?.tasks ?? []).filter((task) => task.coordinatorSessionId === sessionId);
   const ownTask = workspace?.tasks?.find((task) => task.workerSessionId === sessionId);
   const coordinatorTitle = workspace?.sessions.find(
@@ -732,6 +922,21 @@ export function SessionAgent({
     (task) => !['completed', 'failed', 'cancelled'].includes(task.status),
   );
   const permission = permissionChoice ?? session?.permission ?? 'ask';
+  // A coordinator with no agent file is the built-in one: its model and effort can change per turn.
+  const builtIn = role === 'coordinator' && !session?.configId && !!session?.agent;
+  // A session that has not run yet starts from the last single-agent choice.
+  const remembered =
+    role === 'single' && !session?.runtime && !session?.agent ? startingChoice : null;
+  const modelChoice: ModelChoice = pickedChoice ??
+    (remembered &&
+    runtimes?.find((item) => item.runtime === remembered.runtime)?.available !== false
+      ? remembered
+      : null) ?? {
+      runtime: (role === 'single' ? null : session?.agent?.runtime) ?? runtime,
+      model: session?.agent?.model ?? '',
+      effort: session?.agent?.effort ?? '',
+    };
+  const chosenRuntime = builtIn || (role === 'single' && !locked) ? modelChoice.runtime : runtime;
   const running = session?.status === 'running' || session?.status === 'awaiting';
 
   useEffect(() => {
@@ -770,19 +975,42 @@ export function SessionAgent({
     setSending(true);
     setError('');
     try {
-      await api.sendAgent(
-        sessionId,
-        role !== 'single'
-          ? { text }
-          : config
-            ? { text, configId: config.id, permission }
-            : { text, runtime, permission },
-      );
+      await api.sendAgent(sessionId, {
+        ...(role !== 'single'
+          ? pickedChoice && builtIn
+            ? {
+                text,
+                model: pickedChoice.model,
+                effort: pickedChoice.effort,
+                // Switching runtime rebuilds the coordinator from the session record.
+                ...(pickedChoice.runtime !== session?.runtime
+                  ? { runtime: pickedChoice.runtime }
+                  : {}),
+              }
+            : { text }
+          : {
+              text,
+              runtime: chosenRuntime,
+              permission,
+              model: modelChoice.model,
+              effort: modelChoice.effort,
+            }),
+        ...skillSendBody(picked),
+      });
       setDraft('');
+      setPicked(null);
       following.current = true;
       onActivity();
     } catch (cause) {
-      setError(message(cause));
+      // A pick the engine refused (changed, missing, invalid, or not in this folder) drops the chip
+      // and refetches the list. The draft stays, so "Pick again" can send the same text. A busy
+      // session is not a pick problem: the chip stays as it is.
+      if (cause instanceof ApiError && cause.code === SKILL_ERROR_CODE) {
+        setPicked(null);
+        void queryClient.invalidateQueries({ queryKey: ['skills'] });
+        setError(message(cause));
+        setRepickable(true);
+      } else setError(message(cause));
     } finally {
       setSending(false);
     }
@@ -866,14 +1094,16 @@ export function SessionAgent({
             <AgentGlyph name="plus" />
             Work in a separate worktree
           </button>
-          A new branch from the current commit, so the checkout stays untouched.
+          A new branch from the current commit, so the checkout stays untouched
         </p>
       )}
       {!state && !missing ? (
         <p className="agent-loading fine">Loading conversation…</p>
       ) : !state || turns.length === 0 ? (
         <div className="agent-empty">
-          <h2>Where shall we begin?</h2>
+          <h2>
+            Ask {runtimeLabel(runtime)} about {projectName}
+          </h2>
           {missing && (
             <p className="agent-notice failed">
               <AgentGlyph name="alert" />
@@ -882,13 +1112,12 @@ export function SessionAgent({
             </p>
           )}
           <p className="muted">
-            Ask {runtimeLabel(runtime)} about {projectName}.{' '}
             {root ? (
               <>
-                It works in <span className="mono">{root}</span>.
+                It works in <span className="mono">{root}</span>
               </>
             ) : (
-              'This project has no directory, so it works in a private scratch folder.'
+              'This project has no directory, so it works in a private scratch folder'
             )}
           </p>
           <button type="button" className="quiet-action" onClick={onShowContext}>
@@ -905,9 +1134,9 @@ export function SessionAgent({
                     inputRef.current?.focus();
                   }}
                 >
-                  <span>
+                  <span className="suggestion-text">
                     <strong>{item.title}</strong>
-                    <span className="fine">{item.detail}</span>
+                    <span>{item.detail}</span>
                   </span>
                   <AgentGlyph name="plus" />
                 </button>
@@ -931,11 +1160,23 @@ export function SessionAgent({
       {running && (
         <p className="agent-status">
           <span className="pulse" aria-hidden="true" />
-          {session?.status === 'awaiting' ? 'Waiting for your approval' : 'Working…'}
+          {session?.status === 'awaiting'
+            ? 'Waiting for your approval'
+            : role === 'coordinator'
+              ? 'Coordinator is working…'
+              : 'Working…'}
         </p>
       )}
       <div ref={endRef} />
       <div className="agent-dock">
+        {role === 'coordinator' && liveTasks.length > 0 && (
+          <AgentActivity
+            tasks={liveTasks}
+            configs={allConfigs}
+            root={root}
+            openSession={(id) => openSession?.(id)}
+          />
+        )}
         {pending.map((item) => (
           <ApprovalCard
             key={item.id}
@@ -953,22 +1194,53 @@ export function SessionAgent({
           value={draft}
           onChange={setDraft}
           onSubmit={() => void send(draft.trim())}
+          api={api}
+          skillScope={{ sessionId, restricted: role !== 'single' }}
+          settled={!!session}
+          repickRequest={repickRequest}
+          picked={picked}
+          onPicked={setPicked}
+          agentChip={
+            builtIn || role === 'single' ? (
+              <ModelChip
+                name={builtIn ? 'Coordinator' : undefined}
+                {...(builtIn
+                  ? {}
+                  : {
+                      lockedReason: 'This session continues its native thread on this runtime',
+                      unlockedHint: 'The next message runs on this runtime',
+                    })}
+                api={api}
+                value={modelChoice}
+                onChange={(choice) => {
+                  setModelChoice(choice);
+                  if (role === 'single') rememberSingle(choice);
+                }}
+                runtimes={runtimes}
+                runtimeLocked={builtIn ? running : locked}
+                disabled={!state || missing || sending}
+              />
+            ) : undefined
+          }
           onStop={() => {
             if (role === 'coordinator' && liveTasks.length) setStopping(true);
             else void api.stopAgent(sessionId).catch((cause) => setError(message(cause)));
           }}
           running={running}
           disabled={!state || missing || sending}
-          runtime={runtime}
+          // The chip's runtime is the one the next send runs on.
+          runtime={chosenRuntime}
           onRuntime={setRuntime}
           runtimeLocked={locked}
           permission={permission}
           onPermission={setPermission}
           runtimes={runtimes}
-          placeholder={running ? `${runtimeLabel(runtime)} is working…` : 'Ask anything…'}
-          configs={configs}
-          configId={config?.id}
-          onConfig={setConfig}
+          placeholder={
+            running
+              ? `${runtimeLabel(chosenRuntime)} is working…`
+              : `Message ${runtimeLabel(chosenRuntime)}`
+          }
+          configId={session?.configId ?? undefined}
           lockedLabel={
             role === 'coordinator'
               ? `Coordinator · ${lockedConfig?.name ?? runtimeLabel(runtime)}`
@@ -1014,6 +1286,22 @@ export function SessionAgent({
         {error && (
           <p className="error" role="alert">
             {error}
+            {repickable && (
+              <>
+                {' '}
+                <button
+                  type="button"
+                  className="link-button"
+                  onClick={() => {
+                    setError('');
+                    setRepickable(false);
+                    setRepickRequest((count) => count + 1);
+                  }}
+                >
+                  Pick again
+                </button>
+              </>
+            )}
           </p>
         )}
         {!live && state && <p className="composer-note">Reconnecting to the engine…</p>}

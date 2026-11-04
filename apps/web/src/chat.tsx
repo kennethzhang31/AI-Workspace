@@ -2,13 +2,19 @@ import {
   CHAT_LIMITS,
   type ChatConfig,
   type ChatConversation,
+  type ChatMessage,
   type ChatTranscript,
   type Project,
 } from '@ai-workspace/shared';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { Trash2 } from 'lucide-react';
+import { Fragment, useContext, useEffect, useRef, useState } from 'react';
 import type { createApi } from './api';
 import { Button } from './button';
+import { MessageMarkdown } from './markdown';
+import { FieldChatEmptyContext } from './pixel-field';
+import { ChatStage } from './stage';
+import { useEntryBalance } from './use-entry-balance';
 
 type Api = ReturnType<typeof createApi>;
 export const chatsKey = ['chats'];
@@ -20,28 +26,76 @@ export function useChats(api: Api) {
     getNextPageParam: (last) => last.nextCursor ?? undefined,
   });
 }
+/** Model thinking sits above the answer; the answer is never built from it. */
+export function ChatReply({ message }: { message: ChatMessage }) {
+  const reasoning = message.thinking.trimStart();
+  const answer = message.content.trimStart();
+  return (
+    <>
+      {reasoning && (
+        <details className="chat-thinking">
+          <summary>
+            {message.status === 'streaming' && !answer ? 'Thinking…' : 'Thought process'}
+          </summary>
+          <div className="chat-thinking-text">{reasoning}</div>
+        </details>
+      )}
+      {answer ? (
+        message.role === 'assistant' ? (
+          <div className="agent-message">
+            <MessageMarkdown>{answer}</MessageMarkdown>
+          </div>
+        ) : (
+          <p>{answer}</p>
+        )
+      ) : message.status === 'streaming' ? (
+        !reasoning && <p>Waiting for reply…</p>
+      ) : (
+        <p>No reply content</p>
+      )}
+    </>
+  );
+}
 export function ChatLinks({
   chats,
   open,
   selectedId,
+  remove,
 }: {
   chats: ChatConversation[];
   open: (id: string) => void;
   selectedId?: string;
+  remove?: (chat: ChatConversation) => void;
 }) {
   return (
     <>
-      {chats.map((chat) => (
-        <button
-          className={`session-option ${chat.id === selectedId ? 'selected' : ''}`}
-          aria-pressed={chat.id === selectedId}
-          type="button"
-          key={chat.id}
-          onClick={() => open(chat.id)}
-        >
-          {chat.title}
-        </button>
-      ))}
+      {chats.map((chat) => {
+        const row = (
+          <button
+            className={`session-option ${chat.id === selectedId ? 'selected' : ''}`}
+            aria-pressed={chat.id === selectedId}
+            type="button"
+            onClick={() => open(chat.id)}
+          >
+            {chat.title}
+          </button>
+        );
+        if (!remove) return <Fragment key={chat.id}>{row}</Fragment>;
+        // The delete button is a sibling of the row button, never nested in it.
+        return (
+          <div className="session-row" key={chat.id}>
+            {row}
+            <button
+              type="button"
+              className="icon-button session-delete"
+              aria-label={`Delete chat ${chat.title}`}
+              onClick={() => remove(chat)}
+            >
+              <Trash2 className="ui-icon" size={16} strokeWidth={1.5} aria-hidden="true" />
+            </button>
+          </div>
+        );
+      })}
     </>
   );
 }
@@ -93,6 +147,13 @@ export function ChatScreen({
     },
     [],
   );
+  // An empty chat (new, or with no messages yet) keeps the field at full strength.
+  const setFieldEmpty = useContext(FieldChatEmptyContext);
+  const empty = !transcript.data || transcript.data.messages.length === 0;
+  useEffect(() => {
+    setFieldEmpty(empty);
+  }, [empty, setFieldEmpty]);
+  useEffect(() => () => setFieldEmpty(false), [setFieldEmpty]);
   const conversation = transcript.data?.conversation;
   const selectedModel = model || conversation?.modelId || config?.models[0] || '';
   const busy = sending || !!conversation?.activeResponseId;
@@ -110,8 +171,10 @@ export function ChatScreen({
       );
     },
   });
+  const canSend =
+    !busy && !!config?.available && !!draft.trim() && config.models.includes(selectedModel);
   const send = async () => {
-    if (!id || busy || controller.current || !config?.available || !draft.trim()) return;
+    if (!id || !canSend || controller.current) return;
     const text = draft;
     const abort = new AbortController();
     controller.current = abort;
@@ -137,7 +200,8 @@ export function ChatScreen({
             ],
           }));
           void client.invalidateQueries({ queryKey: chatsKey });
-        } else if (event.event === 'response.delta') {
+        } else if (event.event === 'response.delta' || event.event === 'response.thinking') {
+          const field = event.event === 'response.delta' ? 'content' : 'thinking';
           client.setQueryData<ChatTranscript>(
             ['chat', id],
             (current) =>
@@ -145,7 +209,7 @@ export function ChatScreen({
                 ...current,
                 messages: current.messages.map((item) =>
                   item.id === event.responseId
-                    ? { ...item, content: item.content + event.text }
+                    ? { ...item, [field]: item[field] + event.text }
                     : item,
                 ),
               },
@@ -189,8 +253,18 @@ export function ChatScreen({
     }
   };
   const project = projects.find((item) => item.id === conversation?.projectId);
+  // The entry views, with no chat selected or a chat with no messages yet, centre their content.
+  // Once there are messages the normal transcript layout returns, with the composer at the bottom.
+  const entry = !id || (!!conversation && (transcript.data?.messages.length ?? 0) === 0);
+  const workspace = useRef<HTMLElement>(null);
+  useEntryBalance(workspace, entry);
   return (
-    <section className="chat-workspace" aria-label="Chat workspace">
+    <section
+      ref={workspace}
+      className="chat-workspace"
+      aria-label="Chat workspace"
+      data-entry={entry ? 'true' : undefined}
+    >
       <output className="fine" aria-live="polite" aria-atomic="true" aria-label="Response status">
         {progress}
       </output>
@@ -226,22 +300,25 @@ export function ChatScreen({
         </aside>
       )}
       {!id ? (
-        <div className="panel chat-welcome">
-          <h2>A place to think things through</h2>
-          <p className="muted">
-            Saved conversations with your configured models. Chat has no shell, repository access,
-            or agent tools.
-          </p>
-          <Button disabled={!config?.available || creating} onClick={newChat}>
-            {creating ? 'Creating…' : 'New chat'}
-          </Button>
+        <div className="empty-stage">
+          <div className="empty-stage-copy">
+            <h2>Start a conversation</h2>
+            <p>
+              Saved conversations with your configured models. Chat has no shell, repository access
+              or agent tools.
+            </p>
+            <Button disabled={!config?.available || creating} onClick={newChat}>
+              {creating ? 'Creating…' : 'New chat'}
+            </Button>
+          </div>
+          <ChatStage />
         </div>
       ) : (
         <>
           {transcript.isPending && <output>Loading conversation…</output>}
           {transcript.isError && (
             <p role="alert" className="error">
-              Could not load this conversation.
+              Could not load this conversation
             </p>
           )}
           {conversation && (
@@ -312,23 +389,23 @@ export function ChatScreen({
                         {item.errorCode ? ` · ${item.errorCode}` : ''}
                       </span>
                     </header>
-                    <p>
-                      {item.content ||
-                        (item.status === 'streaming' ? 'Waiting for reply…' : 'No reply content')}
-                    </p>
+                    <ChatReply message={item} />
                   </li>
                 ))}
               </ol>
               <form
-                className="chat-composer panel"
+                className="chat-composer"
                 onSubmit={(event) => {
                   event.preventDefault();
                   void send();
                 }}
               >
-                <label htmlFor="chat-model">Model for next message</label>
+                <label htmlFor="chat-model" className="visually-hidden">
+                  Model for next message
+                </label>
                 <select
                   id="chat-model"
+                  className="model-chip"
                   value={selectedModel}
                   onChange={(event) => setModel(event.target.value)}
                   disabled={busy || !config?.available}
@@ -342,26 +419,30 @@ export function ChatScreen({
                     </option>
                   ))}
                 </select>
-                <label htmlFor="chat-message">Message</label>
+                <label htmlFor="chat-message" className="visually-hidden">
+                  Message
+                </label>
                 <textarea
                   id="chat-message"
                   rows={4}
                   maxLength={CHAT_LIMITS.userChars}
                   value={draft}
                   onChange={(event) => setDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === 'Enter' &&
+                      !event.shiftKey &&
+                      !event.nativeEvent.isComposing
+                    ) {
+                      event.preventDefault();
+                      void send();
+                    }
+                  }}
                   disabled={!config?.available || busy}
-                  placeholder="Ask a question…"
+                  placeholder={selectedModel ? `Message ${selectedModel}` : 'Message'}
                 />
                 <div className="actions">
-                  <Button
-                    type="submit"
-                    disabled={
-                      !config?.available ||
-                      busy ||
-                      !draft.trim() ||
-                      !config.models.includes(selectedModel)
-                    }
-                  >
+                  <Button type="submit" disabled={!canSend}>
                     Send
                   </Button>
                   {busy && (
@@ -383,7 +464,9 @@ export function ChatScreen({
                     </Button>
                   )}
                   <span className="fine">
-                    {sending ? 'Receiving reply…' : 'Plain text · No automatic resend'}
+                    {sending
+                      ? 'Receiving reply…'
+                      : 'Enter to send · Shift+Enter for new line · No automatic resend'}
                   </span>
                 </div>
                 {error && (

@@ -481,12 +481,18 @@ test('resets inspector scroll per session and instruction scroll per project', a
     }
   };
   await scrollContext();
-  await page.locator('.session-list').getByRole('button', { name: 'Second A session' }).click();
+  await page
+    .locator('.session-list')
+    .getByRole('button', { name: 'Second A session', exact: true })
+    .click();
   await expect(page).toHaveURL('/project/a/sessions/a2');
   await expect.poll(() => inspector.evaluate((element) => element.scrollTop)).toBe(0);
   await scrollContext();
   await page.getByRole('button', { name: 'Toggle Project b sessions', exact: true }).click();
-  await page.locator('.session-list').getByRole('button', { name: 'First B session' }).click();
+  await page
+    .locator('.session-list')
+    .getByRole('button', { name: 'First B session', exact: true })
+    .click();
   await expect(page).toHaveURL('/project/b/sessions/b1');
   await expect(instructions).toHaveText('b context\n'.repeat(300));
   for (const container of [inspector, instructions]) {

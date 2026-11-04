@@ -2,11 +2,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '@ai-workspace/db';
-import { type ChatEvent, readSSE } from '@ai-workspace/shared';
+import { CHAT_LIMITS, type ChatEvent, readSSE } from '@ai-workspace/shared';
 import { serve } from '@hono/node-server';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
   type ChatProvider,
+  type ChatReplyPart,
   chatProviderFromEnv,
   createChatEngine,
   providerReply,
@@ -37,16 +38,22 @@ function response(text: string, fragmented = false) {
     { headers: { 'Content-Type': 'text/event-stream' } },
   );
 }
-async function collect(config: ChatProvider) {
-  let output = '';
-  for await (const text of providerReply(
+async function parts(config: ChatProvider) {
+  const output: ChatReplyPart[] = [];
+  for await (const part of providerReply(
     config,
     'fake-model',
     [{ role: 'user', content: 'Hello' }],
     new AbortController(),
   ))
-    output += text;
+    output.push(part);
   return output;
+}
+async function collect(config: ChatProvider) {
+  return (await parts(config))
+    .filter((part) => part.kind === 'text')
+    .map((part) => part.text)
+    .join('');
 }
 it('configuration is unavailable only when all unset; rejects partial/malformed and unsafe URLs without exposing values', () => {
   expect(chatProviderFromEnv({})).toBeUndefined();
@@ -92,7 +99,59 @@ it('streams fragmented UTF8/CRLF and sends only configured model, history and st
     stream: true,
   });
 });
+it.each(['reasoning_content', 'reasoning'])(
+  'tags %s thinking deltas apart from the answer',
+  async (field) => {
+    const stream = `${chunk({ role: 'assistant', content: '' })}${chunk({ [field]: 'Thinking' })}${chunk('Answer')}${end}`;
+    expect(
+      await parts(provider(vi.fn<typeof fetch>().mockResolvedValue(response(stream)))),
+    ).toEqual([
+      { kind: 'thinking', text: 'Thinking' },
+      { kind: 'text', text: 'Answer' },
+    ]);
+  },
+);
+it('counts one thinking field per delta when both are present, preferring reasoning_content', async () => {
+  const stream = `${chunk({ reasoning_content: 'Same', reasoning: 'Same' })}${chunk({ reasoning_content: '', reasoning: 'Fallback' })}${chunk('Answer')}${end}`;
+  expect(await parts(provider(vi.fn<typeof fetch>().mockResolvedValue(response(stream))))).toEqual([
+    { kind: 'thinking', text: 'Same' },
+    { kind: 'thinking', text: 'Fallback' },
+    { kind: 'text', text: 'Answer' },
+  ]);
+});
+it('accepts empty refusals and ignores unknown delta fields', async () => {
+  const stream = `${chunk({ refusal: null, unknown_field: { deep: [1, 2] }, annotations: [] })}${chunk({ refusal: '' })}${chunk('Answer')}${end}`;
+  expect(await parts(provider(vi.fn<typeof fetch>().mockResolvedValue(response(stream))))).toEqual([
+    { kind: 'text', text: 'Answer' },
+  ]);
+});
+it('ignores non-string thinking fields without failing the reply', async () => {
+  const stream = `${chunk({ reasoning_content: 42, reasoning: { text: 'x' } })}${chunk({ reasoning_content: null, reasoning: ['x'] })}${chunk({ reasoning_content: 7, reasoning: 'Kept' })}${chunk('Answer')}${end}`;
+  expect(await parts(provider(vi.fn<typeof fetch>().mockResolvedValue(response(stream))))).toEqual([
+    { kind: 'thinking', text: 'Kept' },
+    { kind: 'text', text: 'Answer' },
+  ]);
+});
+it('does not check a dropped thinking delta for surrogates', async () => {
+  const large = 'x'.repeat(60 * 1024);
+  const stream = `${[1, 2, 3, 4, 5].map(() => chunk({ reasoning_content: large })).join('')}${chunk({ reasoning_content: '\uD800' })}${chunk('Answer')}${end}`;
+  const output = await parts(provider(vi.fn<typeof fetch>().mockResolvedValue(response(stream))));
+  expect(output.filter((part) => part.kind === 'thinking')).toHaveLength(4);
+  expect(output.at(-1)).toEqual({ kind: 'text', text: 'Answer' });
+});
+it('drops over-limit thinking while the answer still completes', async () => {
+  const large = 'x'.repeat(60 * 1024);
+  const stream = `${[1, 2, 3, 4, 5].map(() => chunk({ reasoning_content: large })).join('')}${chunk({ reasoning_content: 'tail' })}${chunk('Answer')}${end}`;
+  const output = await parts(provider(vi.fn<typeof fetch>().mockResolvedValue(response(stream))));
+  expect(output.filter((part) => part.kind === 'thinking')).toEqual(
+    Array.from({ length: 4 }, () => ({ kind: 'thinking', text: large })),
+  );
+  expect(output.at(-1)).toEqual({ kind: 'text', text: 'Answer' });
+});
 it.each([
+  chunk({ reasoning_content: 'Thinking', tool_calls: [{ function: { name: 'shell' } }] }) + end,
+  chunk({ reasoning: 'Thinking', tool_calls: [{ function: { name: 'shell' } }] }) + end,
+  chunk({ reasoning_content: '\uD800' }) + end,
   chunk({ tool_calls: [{ function: { name: 'shell' } }] }) + end,
   chunk({ function_call: { name: 'shell' } }) + end,
   `data: ${JSON.stringify({ tool_calls: [], choices: [{ index: 0, delta: { content: 'No tools' }, finish_reason: null }] })}\n\n${end}`,
@@ -102,7 +161,11 @@ it.each([
   chunk('partial'),
   'data: [DONE]\n\n',
   chunk({ content: 42 }) + end,
-  `data: ${'x'.repeat(65536)}\n\n`,
+  // A frame over the provider limit still fails; the limit is no longer the 64 KiB answer frame.
+  `data: ${'x'.repeat(CHAT_LIMITS.streamFrameBytes)}\n\n`,
+  chunk({ tool_call: { name: 'shell' } }) + end,
+  chunk({ refusal: 'I cannot help' }) + end,
+  chunk({ refusal: {} }) + end,
   chunk('x'.repeat(40000)) + chunk('x'.repeat(30000)) + end,
 ])(
   'rejects malformed, tool, incomplete, oversized and unsupported provider streams',
@@ -571,3 +634,213 @@ it.each(['stop', 'disconnect'])(
     }
   },
 );
+it('streams and persists thinking as its own event, separate from the answer', async () => {
+  const engine = createChatEngine(
+    store,
+    provider(
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          response(
+            chunk({ reasoning_content: 'Plan\n' }) +
+              chunk({ reasoning: 'Check' }) +
+              chunk('Answer') +
+              end,
+          ),
+        ),
+    ),
+  );
+  const chat = engine.create({ modelId: 'fake-model' });
+  const events: ChatEvent[] = [];
+  await engine.begin(chat.id, { content: 'Hi', modelId: 'fake-model' }).run(async (event) => {
+    events.push(event);
+  });
+  const responseId = store.chat.get(chat.id).messages[1]?.id;
+  expect(events.filter((event) => event.event === 'response.thinking')).toEqual([
+    { event: 'response.thinking', responseId, text: 'Plan\n' },
+    { event: 'response.thinking', responseId, text: 'Check' },
+  ]);
+  expect(events.filter((event) => event.event === 'response.delta')).toEqual([
+    { event: 'response.delta', responseId, text: 'Answer' },
+  ]);
+  expect(store.chat.get(chat.id).messages[1]).toMatchObject({
+    status: 'complete',
+    content: 'Answer',
+    thinking: 'Plan\nCheck',
+  });
+});
+it('keeps thinking on a failed timeout terminal', async () => {
+  const fetcher: typeof fetch = async (_url, init) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(chunk({ reasoning_content: 'T'.repeat(2048) })),
+          );
+          init?.signal?.addEventListener('abort', () => controller.error(new Error('Aborted')), {
+            once: true,
+          });
+        },
+      }),
+      { headers: { 'Content-Type': 'text/event-stream' } },
+    );
+  const engine = createChatEngine(store, { ...provider(fetcher), totalMs: 50 });
+  const chat = engine.create({ modelId: 'fake-model' });
+  await engine.begin(chat.id, { content: 'Hi', modelId: 'fake-model' }).run(async () => {});
+  expect(store.chat.get(chat.id).messages[1]).toMatchObject({
+    status: 'failed',
+    content: '',
+    thinking: 'T'.repeat(2048),
+    errorCode: 'provider_timeout',
+  });
+});
+it('never sends thinking back to the provider in later history', async () => {
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(
+      response(chunk({ reasoning_content: 'SECRET-THOUGHT' }) + chunk('Answer') + end),
+    )
+    .mockResolvedValueOnce(response(chunk('Second') + end));
+  const engine = createChatEngine(store, provider(fetcher));
+  const chat = engine.create({ modelId: 'fake-model' });
+  await engine.begin(chat.id, { content: 'First', modelId: 'fake-model' }).run(async () => {});
+  await engine.begin(chat.id, { content: 'Next', modelId: 'fake-model' }).run(async () => {});
+  const body = String(fetcher.mock.calls[1]?.[1]?.body);
+  expect(body).not.toContain('SECRET-THOUGHT');
+  expect(JSON.parse(body).messages).toEqual([
+    { role: 'user', content: 'First' },
+    { role: 'assistant', content: 'Answer' },
+    { role: 'user', content: 'Next' },
+  ]);
+});
+it('saves thinking mid-stream, before the terminal', async () => {
+  const engine = createChatEngine(
+    store,
+    provider(
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          response(chunk({ reasoning_content: 'T'.repeat(2048) }) + chunk('Answer') + end),
+        ),
+    ),
+  );
+  const chat = engine.create({ modelId: 'fake-model' });
+  const snapshots: unknown[] = [];
+  await engine.begin(chat.id, { content: 'Hi', modelId: 'fake-model' }).run(async (event) => {
+    if (event.event === 'response.thinking') snapshots.push(store.chat.get(chat.id).messages[1]);
+  });
+  expect(snapshots).toEqual([
+    expect.objectContaining({ status: 'streaming', content: '', thinking: 'T'.repeat(2048) }),
+  ]);
+  expect(store.chat.get(chat.id).messages[1]).toMatchObject({
+    status: 'complete',
+    content: 'Answer',
+    thinking: 'T'.repeat(2048),
+  });
+});
+it('keeps thinking on a stopped response with status interrupted', async () => {
+  const fetcher: typeof fetch = async (_url, init) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(chunk({ reasoning_content: 'Stopped thought' })),
+          );
+          init?.signal?.addEventListener('abort', () => controller.error(new Error('Aborted')), {
+            once: true,
+          });
+        },
+      }),
+      { headers: { 'Content-Type': 'text/event-stream' } },
+    );
+  const engine = createChatEngine(store, provider(fetcher));
+  const chat = engine.create({ modelId: 'fake-model' });
+  const attempt = engine.begin(chat.id, { content: 'Hi', modelId: 'fake-model' });
+  let seen: () => void = () => {};
+  const reached = new Promise<void>((resolve) => {
+    seen = resolve;
+  });
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const running = attempt.run(async (event) => {
+    if (event.event === 'response.thinking') {
+      seen();
+      await gate;
+    }
+  });
+  try {
+    await reached;
+    engine.stop(chat.id, { responseId: store.chat.conversation(chat.id).activeResponseId });
+    await vi.waitFor(() => expect(store.chat.conversation(chat.id).activeResponseId).toBeNull(), {
+      timeout: 200,
+    });
+    expect(store.chat.get(chat.id).messages[1]).toMatchObject({
+      status: 'interrupted',
+      errorCode: null,
+      content: '',
+      thinking: 'Stopped thought',
+    });
+  } finally {
+    release();
+    await running;
+  }
+});
+it('completes with thinking capped when the thinking budget is exceeded', async () => {
+  const large = 'x'.repeat(60 * 1024);
+  const engine = createChatEngine(
+    store,
+    provider(
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          response(
+            `${[1, 2, 3, 4, 5].map(() => chunk({ reasoning_content: large })).join('')}${chunk({ reasoning_content: 'tail' })}${chunk('Answer')}${end}`,
+          ),
+        ),
+    ),
+  );
+  const chat = engine.create({ modelId: 'fake-model' });
+  await engine.begin(chat.id, { content: 'Hi', modelId: 'fake-model' }).run(async () => {});
+  expect(store.chat.get(chat.id).messages[1]).toMatchObject({
+    status: 'complete',
+    errorCode: null,
+    content: 'Answer',
+    thinking: large.repeat(4),
+  });
+});
+it('completes an answer that follows a single 70 KiB thinking frame', async () => {
+  const large = 'x'.repeat(70 * 1024);
+  const engine = createChatEngine(
+    store,
+    provider(
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(response(chunk({ reasoning_content: large }) + chunk('Answer') + end)),
+    ),
+  );
+  const chat = engine.create({ modelId: 'fake-model' });
+  await engine.begin(chat.id, { content: 'Hi', modelId: 'fake-model' }).run(async () => {});
+  expect(store.chat.get(chat.id).messages[1]).toMatchObject({
+    status: 'complete',
+    content: 'Answer',
+    thinking: large,
+  });
+});
+it('deletes a Chat over HTTP without a provider, refuses while a response is active and reports unknown Chats', async () => {
+  const app = createApp({ store });
+  const chat = store.chat.create({ modelId: 'fake-model' }, ['fake-model']);
+  const attempt = store.chat.begin(chat.id, { content: 'Hi', modelId: 'fake-model' }, [
+    'fake-model',
+  ]);
+  const busy = await request(app, `conversations/${chat.id}/delete`, {});
+  expect(busy.status).toBe(409);
+  expect(await busy.json()).toEqual({ error: 'Chat response active' });
+  store.chat.checkpoint(chat.id, attempt.assistantMessage.id, 'Hello', 'complete');
+  const deleted = await request(app, `conversations/${chat.id}/delete`, {});
+  expect(deleted.status).toBe(200);
+  expect(await deleted.json()).toEqual({ deleted: true });
+  expect((await request(app, `conversations/${chat.id}`)).status).toBe(404);
+  expect((await request(app, `conversations/${chat.id}/delete`, {})).status).toBe(404);
+});

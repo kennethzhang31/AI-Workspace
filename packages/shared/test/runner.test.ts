@@ -4,6 +4,7 @@ import {
   approvalConsumptionInput,
   approvalConsumptionReceiptInput,
   approvalObservationInput,
+  liveEventInput,
   runnerAckInput,
   runnerMessageInput,
   runnerRecordInput,
@@ -109,5 +110,17 @@ describe('runner wire schemas', () => {
     expect(approvalObservationInput.safeParse({ ...identity, status: 'decided' }).success).toBe(
       false,
     );
+  });
+});
+
+describe('turnEnded usage', () => {
+  const turnId = '00000000-0000-4000-8000-000000000009';
+  it('parses an old turnEnded without usage, and one with usage', () => {
+    const base = { type: 'turnEnded', turnId, outcome: 'completed', error: null };
+    expect(liveEventInput.parse(base)).toEqual(base);
+    const usage = { scope: 'thread', input: 1, output: 2, cacheRead: 3, cacheWrite: 4 };
+    expect(liveEventInput.parse({ ...base, usage })).toEqual({ ...base, usage });
+    expect(() => liveEventInput.parse({ ...base, usage: { ...usage, input: -1 } })).toThrow();
+    expect(() => liveEventInput.parse({ ...base, usage: { ...usage, extra: 1 } })).toThrow();
   });
 });

@@ -10,9 +10,26 @@ import type {
   Session,
   WorkspaceState,
 } from '@ai-workspace/shared';
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useRef, useState } from 'react';
 import { AgentComposer, AgentGlyph, permissionLabel, runtimeLabel } from './agent';
-import { agentSettingsFor, defaultConfig } from './orchestration';
+import {
+  agentSettingsFor,
+  ModelChip,
+  type ModelChoice,
+  rememberCoordinator,
+  rememberedCoordinator,
+  rememberedSingle,
+  rememberSingle,
+} from './orchestration';
+import {
+  AgentUsageRows,
+  agentNamer,
+  projectUsage,
+  type UsageRange,
+  UsageSection,
+  usageByAgent,
+} from './usage';
+import { useDismissDetails } from './use-dismiss';
 
 function roleLabel(state: WorkspaceState, sessionId: string) {
   const role = state.agents?.find((item) => item.sessionId === sessionId)?.role;
@@ -190,13 +207,8 @@ export function groupSessions(state: WorkspaceState, overview: SessionOverview[]
 /** Why multi-agent work cannot start here, or null when it can. */
 export function multiAgentBlockReason(project: Project, state: WorkspaceState): string | null {
   if (!project.path) return 'Multi-agent needs a Git repository directory.';
-  // Like the engine: without a chosen coordinator, the first usable Claude agent coordinates.
-  const chosen = agentSettingsFor(project, state.projectAgentSettings).coordinator;
-  const configs = state.agentConfigs ?? [];
-  if (chosen) {
-    if (configs.find((item) => item.id === chosen.configId)?.status !== 'ok')
-      return "This project's coordinator agent is missing or invalid; pick another in settings.";
-  } else if (!configs.some((item) => item.status === 'ok'))
+  // The coordinator is built in; it needs at least one usable worker to delegate to.
+  if (!(state.agentConfigs ?? []).some((item) => item.status === 'ok'))
     return 'Add an agent to the library first.';
   return null;
 }
@@ -261,24 +273,28 @@ function SessionRow({
   openSession: (id: string) => void;
   meta?: string;
 }) {
+  const detail =
+    meta ??
+    [
+      item.label,
+      roleLabel(state, item.session.id),
+      item.turns ? `${item.turns} ${item.turns === 1 ? 'turn' : 'turns'}` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
   return (
     <button type="button" onClick={() => openSession(item.session.id)}>
       <StatusDot state={item.state} />
       <span className="session-row-main">
-        <span className="session-row-title">
-          {item.runtime && <span className={`runtime-mark ${item.runtime}`} aria-hidden="true" />}
-          {item.session.title}
-        </span>
+        <span className="session-row-title">{item.session.title}</span>
         <span className="session-row-meta">
-          {meta ??
-            [
-              item.label,
-              roleLabel(state, item.session.id),
-              item.runtime ? runtimeLabel(item.runtime) : null,
-              item.turns ? `${item.turns} ${item.turns === 1 ? 'turn' : 'turns'}` : null,
-            ]
-              .filter(Boolean)
-              .join(' · ')}
+          {item.runtime && (
+            <span className="runtime-mark" data-runtime={item.runtime}>
+              {runtimeLabel(item.runtime)}
+            </span>
+          )}
+          {item.runtime && detail ? ' · ' : ''}
+          {detail}
         </span>
       </span>
       <time dateTime={item.lastActivityAt} title={new Date(item.lastActivityAt).toLocaleString()}>
@@ -328,13 +344,17 @@ export function ProjectOverview({
   openDirectory,
   startCoordinated,
   needs,
+  api,
 }: {
   /** Starts a multi-agent session; the message is the first chat turn to its coordinator. */
   startCoordinated?: (
     text: string,
     workerConfigIds: string[],
     permission: AgentPermission,
+    coordinator: ModelChoice,
   ) => Promise<void>;
+  /** For the coordinator's model list; without it the coordinator runs on Claude Code defaults. */
+  api?: Parameters<typeof ModelChip>[0]['api'];
   /** Pending approvals and questions across the project's sessions. */
   needs?: ReactNode;
   project: Project;
@@ -346,7 +366,7 @@ export function ProjectOverview({
   actions: ReactNode;
   startSession: (
     prompt: string | null,
-    choice: { runtime: AgentRuntime; configId?: string },
+    choice: ModelChoice,
     permission: AgentPermission,
   ) => Promise<void>;
   newChat?: () => Promise<void>;
@@ -364,12 +384,19 @@ export function ProjectOverview({
   const activity = projectActivity(state, project);
   const firstAvailable = runtimes?.find((item) => item.available)?.runtime ?? 'codex';
   const [draft, setDraft] = useState('');
-  const [runtime, setRuntime] = useState<AgentRuntime | null>(null);
+  const [singleChoice, setSingleChoice] = useState<ModelChoice | null>(rememberedSingle);
+  const offered = (candidate: AgentRuntime) =>
+    runtimes?.find((item) => item.runtime === candidate)?.available !== false;
+  // A remembered runtime that has since gone away falls back to one that works.
+  const single: ModelChoice =
+    singleChoice && offered(singleChoice.runtime)
+      ? singleChoice
+      : { runtime: firstAvailable, model: '', effort: '' };
+  const pickSingle = (choice: ModelChoice) => {
+    setSingleChoice(choice);
+    rememberSingle(choice);
+  };
   const configs = state.agentConfigs ?? [];
-  const [configChoice, setConfig] = useState<string | null>(null);
-  const config =
-    configs.find((item) => item.id === configChoice) ??
-    defaultConfig(configs, agentSettingsFor(project, state.projectAgentSettings), runtimes);
   const [permission, setPermission] = useState<AgentPermission>('ask');
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState('');
@@ -378,6 +405,9 @@ export function ProjectOverview({
   const [mode, setMode] = useState<'single' | 'multi'>('single');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [folderError, setFolderError] = useState('');
+  const [usageRange, setUsageRange] = useState<UsageRange>('7d');
+  const usageRows = projectUsage(state, project);
+  const agentUsage = usageByAgent(usageRows, usageRange, now, agentNamer(state));
   const groups = groupSessions(state, overview);
   const multiBlocked = startCoordinated ? multiAgentBlockReason(project, state) : 'Unavailable.';
   const multi = mode === 'multi' && !multiBlocked;
@@ -390,6 +420,9 @@ export function ProjectOverview({
         teamSettings.workers.some((member) => member.configId === item.id)),
   );
   const [workerChoice, setWorkers] = useState<string[] | null>(null);
+  const [coordinator, setCoordinator] = useState<ModelChoice>(rememberedCoordinator);
+  const workersMenu = useRef<HTMLDetailsElement>(null);
+  useDismissDetails(workersMenu);
   const workers = (workerChoice ?? allowedWorkers.map((item) => item.id)).filter((id) =>
     allowedWorkers.some((item) => item.id === id),
   );
@@ -398,7 +431,8 @@ export function ProjectOverview({
     setStarting(true);
     setError('');
     try {
-      await startCoordinated(draft.trim(), workers, permission);
+      await startCoordinated(draft.trim(), workers, permission, coordinator);
+      rememberCoordinator(coordinator);
       setDraft('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not start the session.');
@@ -421,13 +455,7 @@ export function ProjectOverview({
     setStarting(true);
     setError('');
     try {
-      await startSession(
-        prompt,
-        config
-          ? { runtime: config.runtime, configId: config.id }
-          : { runtime: runtime ?? firstAvailable },
-        permission,
-      );
+      await startSession(prompt, single, permission);
       setDraft('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not start the session.');
@@ -438,58 +466,58 @@ export function ProjectOverview({
 
   return (
     <div className="project-overview">
-      <div className="project-main">
-        <header className="project-header">
-          <div className="project-identity">
-            <h1 id="session-heading">{project.name}</h1>
-            {project.path ? (
-              <div className="project-folder">
-                <AgentGlyph name="folder" />
-                <span className="mono" title={project.path}>
-                  {project.path}
-                </span>
+      <header className="project-header">
+        <div className="project-identity">
+          <h1 id="session-heading">{project.name}</h1>
+          {project.path ? (
+            <div className="project-folder">
+              <AgentGlyph name="folder" />
+              <span className="mono" title={project.path}>
+                {project.path}
+              </span>
+              <button
+                type="button"
+                className="quiet-action"
+                aria-label="Copy directory path"
+                onClick={copyPath}
+              >
+                <AgentGlyph name={copied ? 'check' : 'copy'} />
+              </button>
+              {openDirectory && (
                 <button
                   type="button"
                   className="quiet-action"
-                  aria-label="Copy directory path"
-                  onClick={copyPath}
+                  onClick={() => {
+                    setFolderError('');
+                    openDirectory().catch((cause) =>
+                      setFolderError(
+                        cause instanceof Error ? cause.message : 'Could not open the folder.',
+                      ),
+                    );
+                  }}
                 >
-                  <AgentGlyph name={copied ? 'check' : 'copy'} />
+                  Open folder
                 </button>
-                {openDirectory && (
-                  <button
-                    type="button"
-                    className="quiet-action"
-                    onClick={() => {
-                      setFolderError('');
-                      openDirectory().catch((cause) =>
-                        setFolderError(
-                          cause instanceof Error ? cause.message : 'Could not open the folder.',
-                        ),
-                      );
-                    }}
-                  >
-                    Open folder
-                  </button>
-                )}
-              </div>
-            ) : (
-              <p className="project-folder muted">
-                No directory · sessions use a scratch folder
-                <button type="button" className="quiet-action" onClick={openSettings}>
-                  Attach
-                </button>
-              </p>
-            )}
-            {folderError && (
-              <p role="alert" className="error">
-                {folderError}
-              </p>
-            )}
-          </div>
-          {actions}
-        </header>
+              )}
+            </div>
+          ) : (
+            <p className="project-folder muted">
+              No directory · sessions use a scratch folder
+              <button type="button" className="quiet-action" onClick={openSettings}>
+                Attach
+              </button>
+            </p>
+          )}
+          {folderError && (
+            <p role="alert" className="error">
+              {folderError}
+            </p>
+          )}
+        </div>
+        {actions}
+      </header>
 
+      <div className="project-main">
         {approvals > 0 && (
           <div className="attention-banner">
             <AgentGlyph name="alert" />
@@ -527,34 +555,65 @@ export function ProjectOverview({
             onSubmit={() => void (multi ? startMulti() : start(draft.trim()))}
             agentChip={
               multi ? (
-                <details className="composer-chip workers-chip">
-                  <summary>
-                    {workers.length === allowedWorkers.length
-                      ? `All workers (${workers.length})`
-                      : `${workers.length} of ${allowedWorkers.length} workers`}
-                  </summary>
-                  <fieldset>
-                    <legend className="visually-hidden">Workers the coordinator may use</legend>
-                    {allowedWorkers.map((item) => (
-                      <label key={item.id}>
-                        <input
-                          type="checkbox"
-                          checked={workers.includes(item.id)}
-                          disabled={workers.length === 1 && workers.includes(item.id)}
-                          onChange={(event) =>
-                            setWorkers(
-                              event.target.checked
-                                ? [...workers, item.id]
-                                : workers.filter((id) => id !== item.id),
-                            )
-                          }
-                        />
-                        <span className={`runtime-mark ${item.runtime}`} aria-hidden="true" />
-                        {item.name}
-                      </label>
-                    ))}
-                  </fieldset>
-                </details>
+                <>
+                  {api && (
+                    <ModelChip
+                      name="Coordinator"
+                      api={api}
+                      value={coordinator}
+                      onChange={setCoordinator}
+                      runtimes={runtimes}
+                      disabled={locked || starting}
+                    />
+                  )}
+                  <details
+                    className="composer-chip composer-popover workers-chip"
+                    name="composer-popover"
+                    ref={workersMenu}
+                  >
+                    <summary>
+                      {workers.length === allowedWorkers.length
+                        ? `All workers (${workers.length})`
+                        : `${workers.length} of ${allowedWorkers.length} workers`}
+                    </summary>
+                    <fieldset className="composer-popover-panel">
+                      <legend className="visually-hidden">Workers the coordinator may use</legend>
+                      {allowedWorkers.map((item) => (
+                        <label key={item.id}>
+                          <input
+                            type="checkbox"
+                            checked={workers.includes(item.id)}
+                            disabled={workers.length === 1 && workers.includes(item.id)}
+                            onChange={(event) =>
+                              setWorkers(
+                                event.target.checked
+                                  ? [...workers, item.id]
+                                  : workers.filter((id) => id !== item.id),
+                              )
+                            }
+                          />
+                          <span>{item.name}</span>
+                          <span
+                            className="runtime-mark"
+                            data-runtime={item.runtime}
+                            aria-hidden="true"
+                          >
+                            {runtimeLabel(item.runtime)}
+                          </span>
+                        </label>
+                      ))}
+                    </fieldset>
+                  </details>
+                </>
+              ) : api ? (
+                <ModelChip
+                  unlockedHint="The session starts on this runtime"
+                  api={api}
+                  value={single}
+                  onChange={pickSingle}
+                  runtimes={runtimes}
+                  disabled={locked || starting}
+                />
               ) : undefined
             }
             autoUnavailable={
@@ -564,12 +623,9 @@ export function ProjectOverview({
             }
             running={false}
             disabled={locked || starting}
-            runtime={config?.runtime ?? runtime ?? firstAvailable}
-            onRuntime={setRuntime}
+            runtime={single.runtime}
+            onRuntime={() => {}}
             runtimeLocked={false}
-            configs={configs}
-            configId={config?.id}
-            onConfig={setConfig}
             permission={permission}
             onPermission={setPermission}
             runtimes={runtimes}
@@ -636,6 +692,13 @@ export function ProjectOverview({
         </section>
 
         {needs}
+
+        <section className="overview-section" aria-labelledby="project-tokens-heading">
+          <header className="section-title">
+            <h2 id="project-tokens-heading">Tokens</h2>
+          </header>
+          <UsageSection rows={usageRows} range={usageRange} onRange={setUsageRange} now={now} />
+        </section>
 
         <section className="overview-section" aria-labelledby="project-sessions-heading">
           <header className="section-title">
@@ -793,6 +856,11 @@ export function ProjectOverview({
       </div>
 
       <aside className="project-side" aria-label="Project context">
+        {agentUsage.length > 0 && (
+          <Card title="Tokens by agent" action={<span className="fine">{usageRange}</span>}>
+            <AgentUsageRows items={agentUsage} />
+          </Card>
+        )}
         <Card
           title="Instructions"
           action={
@@ -816,15 +884,16 @@ export function ProjectOverview({
               const status = runtimes?.find((entry) => entry.runtime === item);
               return (
                 <li key={item}>
-                  <span
-                    className={`session-dot ${status ? (status.available ? 'idle-ok' : 'error') : 'new'}`}
-                    aria-hidden="true"
-                  />
-                  <span>
-                    <strong>{runtimeLabel(item)}</strong>
-                    {status?.version && <span className="fine"> {status.version}</span>}
-                    <span className="fine block">{status ? status.detail : 'Checking…'}</span>
+                  <span className="runtime-mark" data-runtime={item}>
+                    {runtimeLabel(item)}
+                    {status?.version ? ` ${status.version}` : ''}
                   </span>
+                  <span
+                    className={`runtime-state ${status && !status.available ? 'unavailable' : ''}`}
+                  >
+                    {status ? (status.available ? 'Available' : 'Unavailable') : 'Checking…'}
+                  </span>
+                  {status && <span className="fine">{status.detail}</span>}
                 </li>
               );
             })}

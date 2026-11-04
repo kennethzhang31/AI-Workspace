@@ -233,10 +233,14 @@ describe('HTTP boundary', () => {
   });
   it('reads and saves workstation appearance through the authenticated boundary', async () => {
     const path = '/api/v1/settings/appearance';
-    expect(await (await request(path)).json()).toEqual({ theme: 'warm', mode: 'system' });
+    expect(await (await request(path)).json()).toEqual({ theme: 'zen', mode: 'system' });
     expect((await app.request(path, { method: 'POST', body: '{}' })).status).toBe(401);
     for (const input of [{ theme: 'neon', mode: 'dark' }, { theme: 'warm' }, {}])
       expect((await request(path, input)).status).toBe(400);
+    expect(await (await request(path, { theme: 'warm', mode: 'dark' })).json()).toEqual({
+      theme: 'zen',
+      mode: 'dark',
+    });
     expect(await (await request(path, { theme: 'editorial', mode: 'light' })).json()).toEqual({
       theme: 'editorial',
       mode: 'light',

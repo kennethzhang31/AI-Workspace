@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -205,6 +205,94 @@ describe('live sessions in runner units', () => {
     await rm(root, { recursive: true, force: true });
   });
 
+  it('carries a picked skill through a runner unit to the runtime, and runs ordinary turns without one', async () => {
+    const skillDir = join(repo, '.agents', 'skills', 'probe');
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(
+      join(skillDir, 'SKILL.md'),
+      '---\nname: probe\ndescription: Probe.\n---\nBody.\n',
+    );
+    scripts.push(async () => done);
+    scripts.push(async () => done);
+    const session = engine.store.createSession({ projectId, title: 'New session' });
+    const listed = (await (await request(`/api/v1/skills?sessionId=${session.id}`)).json()) as {
+      skills: { id: string; name: string; contentHash: string }[];
+    };
+    const probe = listed.skills.find((entry) => entry.name === 'probe');
+    expect(probe).toBeDefined();
+    const sent = await request(`/api/v1/sessions/${session.id}/agent/messages`, {
+      text: 'use the probe',
+      runtime: 'codex',
+      skill: { installationId: probe?.id, contentHash: probe?.contentHash },
+    });
+    expect(sent.status).toBe(202);
+    await until(() => turns.length === 1 && idle(session.id)(), 'skill turn');
+    expect(turns[0]?.skill).toEqual({ name: 'probe', path: join(skillDir, 'SKILL.md') });
+    expect(turns[0]?.text).toBe('use the probe');
+    await request(`/api/v1/sessions/${session.id}/agent/messages`, { text: 'plain' });
+    await until(() => turns.length === 2 && idle(session.id)(), 'plain turn');
+    expect('skill' in (turns[1] ?? {})).toBe(false);
+  });
+
+  it('records runner-hosted usage as per-turn rows, and a turn without usage adds none', async () => {
+    const total = (input: number, output: number) =>
+      ({ scope: 'thread', input, output, cacheRead: 5, cacheWrite: 0 }) as const;
+    const usage = [total(100, 10), total(160, 25)];
+    for (const [index, entry] of usage.entries())
+      scripts.push(async (turn) => {
+        turn.handlers.thread('thread-u', null);
+        return index < 2 ? { ...done, usage: entry } : done;
+      });
+    scripts.push(async () => done);
+    const session = engine.store.createSession({ projectId, title: 'New session' });
+    await request(`/api/v1/sessions/${session.id}/agent/messages`, { text: 'a', runtime: 'codex' });
+    await until(() => turns.length === 1 && idle(session.id)(), 'usage turn one');
+    await request(`/api/v1/sessions/${session.id}/agent/messages`, { text: 'b' });
+    await until(() => turns.length === 2 && idle(session.id)(), 'usage turn two');
+    await request(`/api/v1/sessions/${session.id}/agent/messages`, { text: 'c' });
+    await until(() => turns.length === 3 && idle(session.id)(), 'usage turn three');
+    const rows = engine.store.sqlite
+      .prepare(
+        'SELECT input_tokens AS input, output_tokens AS output, cache_read_tokens AS cacheRead FROM agent_token_usage WHERE session_id=? ORDER BY rowid',
+      )
+      .all(session.id);
+    expect(rows).toEqual([
+      { input: 100, output: 10, cacheRead: 5 },
+      { input: 60, output: 15, cacheRead: 0 },
+    ]);
+  });
+
+  it('shows a refused turn in a runner unit as a notice in the transcript, and leaves no failure', async () => {
+    const skillDir = join(repo, '.agents', 'skills', 'probe');
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(
+      join(skillDir, 'SKILL.md'),
+      '---\nname: probe\ndescription: Probe.\n---\nBody.\n',
+    );
+    scripts.push(async () => ({
+      status: 'refused',
+      error: 'Codex does not load the skill probe from this folder. Nothing was sent.',
+    }));
+    const session = engine.store.createSession({ projectId, title: 'New session' });
+    const listed = (await (await request(`/api/v1/skills?sessionId=${session.id}`)).json()) as {
+      skills: { id: string; name: string; contentHash: string }[];
+    };
+    const probe = listed.skills.find((entry) => entry.name === 'probe');
+    const sent = await request(`/api/v1/sessions/${session.id}/agent/messages`, {
+      text: 'use the probe',
+      runtime: 'codex',
+      skill: { installationId: probe?.id, contentHash: probe?.contentHash },
+    });
+    expect(sent.status).toBe(202);
+    await until(() => turns.length === 1 && idle(session.id)(), 'refused runner turn');
+    const items = engine.store.agent.items(session.id);
+    expect(items.find((item) => item.kind === 'notice')).toMatchObject({
+      status: 'failed',
+      text: expect.stringMatching(/Nothing was sent/),
+    });
+    expect(engine.store.agent.session(session.id).status).toBe('idle');
+  });
+
   it('runs turns in one runner unit and streams items through its outbox', async () => {
     scripts.push(async (turn) => {
       turn.handlers.thread('thread-1', 'model-1');
@@ -369,7 +457,11 @@ describe('live sessions in runner units', () => {
     scripts.push(async (turn) => {
       expect(turn.restrictions).toEqual({ readOnly: true });
       expect(turn.tools?.map((tool) => tool.name)).toContain('task_delegate');
-      const delegated = await call(turn, 'task_delegate', { title: 'Fix', spec: 'fix it' });
+      const delegated = await call(turn, 'task_delegate', {
+        title: 'Fix',
+        spec: 'fix it',
+        criteria: ['Fixed'],
+      });
       expect(delegated.isError).toBeUndefined();
       return done;
     });
@@ -382,7 +474,12 @@ describe('live sessions in runner units', () => {
       await writeFile(join(turn.cwd, 'FIX.md'), 'fixed\n');
       resumeAsk?.();
       answer = (await call(turn, 'task_ask', { question: 'Which name?' })).text;
-      await call(turn, 'task_done', { outcome: 'succeeded', summary: 'Fixed', files: ['FIX.md'] });
+      await call(turn, 'task_done', {
+        outcome: 'succeeded',
+        summary: 'Fixed',
+        files: ['FIX.md'],
+        criteria: [{ met: true, evidence: 'FIX.md written' }],
+      });
       return done;
     });
     // Woken by the question; it answers after the engine restarted under the blocked ask.
@@ -410,7 +507,7 @@ describe('live sessions in runner units', () => {
     await restart();
     restarted?.();
     await until(
-      () => engine.store.orchestration.tasks()[0]?.status === 'completed',
+      () => engine.store.orchestration.tasks()[0]?.status === 'reported',
       'task done after restart',
     );
     expect(answer).toContain('Use FIX.md');
@@ -424,7 +521,11 @@ describe('live sessions in runner units', () => {
   it('acts once for a repeated tool call ID and resumes a blocked ask', async () => {
     let worker = '';
     scripts.push(async (turn) => {
-      await call(turn, 'task_delegate', { title: 'Report', spec: 'report' });
+      await call(turn, 'task_delegate', {
+        title: 'Report',
+        spec: 'report',
+        criteria: ['Reported'],
+      });
       return done;
     });
     let release: (() => void) | undefined;
@@ -506,5 +607,46 @@ describe('live sessions in runner units', () => {
         .get(),
     ).toEqual({ n: 1 });
     release?.();
+  });
+  it('a delete stops an idle runner unit at once, without waiting for its next poll', async () => {
+    const session = engine.store.createSession({ projectId, title: 'Idle unit' });
+    await request(`/api/v1/sessions/${session.id}/agent/messages`, {
+      text: 'go',
+      runtime: 'codex',
+    });
+    await until(() => turns.length === 1 && idle(session.id)(), 'turn finished');
+    const started = Date.now();
+    const deleted = await request(`/api/v1/sessions/${session.id}/delete`, {});
+    expect(deleted.status).toBe(200);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect([...units.values()].every((unit) => unit.finished)).toBe(true);
+  });
+
+  it('answers a turn queued behind a shutdown visibly instead of dropping it', async () => {
+    const session = engine.store.createSession({ projectId, title: 'Shutdown first' });
+    const begun = engine.store.agent.beginTurn(session.id, {
+      text: 'Late turn',
+      runtime: 'codex',
+      permission: 'ask',
+    });
+    const live = engine.store.createLiveRun({ sessionId: session.id, runtime: 'codex', cwd: repo });
+    // Both commands are queued before the unit's first poll, so one batch carries them in order.
+    engine.store.enqueueLiveCommand(live.runId, { type: 'shutdown' });
+    engine.store.enqueueLiveCommand(live.runId, {
+      type: 'turn',
+      turnId: begun.item.turnId,
+      text: 'Late turn',
+      cwd: repo,
+      permission: 'ask',
+      model: null,
+      effort: null,
+      instructions: '',
+      restrictions: null,
+      threadId: null,
+      tools: null,
+    });
+    await until(() => idle(session.id)(), 'batch answered');
+    expect(turns).toEqual([]);
+    expect(engine.store.agent.session(session.id).lastError).toContain('shutting down');
   });
 });

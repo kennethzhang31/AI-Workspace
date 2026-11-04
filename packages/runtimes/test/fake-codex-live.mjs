@@ -7,6 +7,20 @@ import { createInterface } from 'node:readline';
 const log = (value) => appendFileSync(process.env.FAKE_CODEX_LOG, `${JSON.stringify(value)}\n`);
 const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 let next = 1000;
+// FAKE_CODEX_USAGE: a JSON array with one entry per turn, {before, after} cumulative totals sent
+// as `thread/tokenUsage/updated` before / after `turn/completed`; `child` is sent for another
+// thread just before it completes.
+let turns = 0;
+const usage = (threadId, total) =>
+  total &&
+  send({
+    method: 'thread/tokenUsage/updated',
+    params: {
+      threadId,
+      turnId: 'turn-1',
+      tokenUsage: { total, last: total, modelContextWindow: 1e5 },
+    },
+  });
 const waiting = new Map();
 createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
@@ -49,7 +63,20 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       },
     };
     send({ id, result: pages[params.cursor ?? ''] });
-  }
+  } else if (method === 'skills/list')
+    // Skills the fake Codex lists for the folder, from FAKE_CODEX_SKILLS (a JSON array).
+    send({
+      id,
+      result: {
+        data: [
+          {
+            cwd: params.cwds[0],
+            skills: JSON.parse(process.env.FAKE_CODEX_SKILLS ?? '[]'),
+            errors: [],
+          },
+        ],
+      },
+    });
   else if (method === 'thread/start' || method === 'thread/resume')
     send({ id, result: { thread: { id: params.threadId ?? 'thread-1' }, model: 'fake-model' } });
   else if (method === 'turn/start') {
@@ -64,10 +91,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           item: { type: 'agentMessage', id: 'm1', text: `tool said ${text} (${result.success})` },
         },
       });
+      const planned = JSON.parse(process.env.FAKE_CODEX_USAGE ?? '[]')[turns++] ?? {};
+      usage(params.threadId, planned.before);
+      usage('child-thread', planned.child);
       send({
         method: 'turn/completed',
         params: { threadId: params.threadId, turn: { id: 'turn-1', status: 'completed' } },
       });
+      usage(params.threadId, planned.after);
     });
     send({
       id: call,

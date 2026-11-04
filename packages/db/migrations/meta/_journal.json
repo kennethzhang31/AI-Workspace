@@ -99,6 +99,118 @@
       "when": 1792843200013,
       "tag": "0014_app_settings",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1792843200014,
+      "tag": "0015_task_criteria",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1792843200015,
+      "tag": "0016_task_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1792843200016,
+      "tag": "0017_task_attempts",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1792843200017,
+      "tag": "0018_agent_teams",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1792843200018,
+      "tag": "0019_agent_roles",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1792843200019,
+      "tag": "0020_team_instructions",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1792843200020,
+      "tag": "0021_builtin_coordinator",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1792843200021,
+      "tag": "0022_task_reviews",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1792843200022,
+      "tag": "0023_plan_ledger",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1792843200023,
+      "tag": "0024_task_contracts",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1792843200024,
+      "tag": "0025_memory",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1792843200025,
+      "tag": "0026_mail",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1792843200026,
+      "tag": "0027_chat_thinking",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1792843200027,
+      "tag": "0028_token_usage",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1792843200028,
+      "tag": "0029_single_sessions_bare",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1792843200029,
+      "tag": "0030_project_setup_command",
+      "breakpoints": true
     }
   ]
 }

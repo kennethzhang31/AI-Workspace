@@ -156,8 +156,8 @@ for (const destination of ['projects', 'conversation', 'away-and-back'] as const
       await route.fulfill({ response: result });
     });
     await page.goto('/chat');
-    await expect(page.locator('.sidebar-chats button').first()).toBeVisible();
-    const historyCount = await page.locator('.sidebar-chats button').count();
+    await expect(page.locator('.sidebar-chats .session-option').first()).toBeVisible();
+    const historyCount = await page.locator('.sidebar-chats .session-option').count();
     await page.getByRole('button', { name: 'New chat', exact: true }).last().click();
     await started;
     if (destination === 'conversation') {
@@ -178,7 +178,7 @@ for (const destination of ['projects', 'conversation', 'away-and-back'] as const
     release();
     // The history invalidation confirms the creation callback has finished.
     await expect
-      .poll(() => page.locator('.sidebar-chats button').count())
+      .poll(() => page.locator('.sidebar-chats .session-option').count())
       .toBeGreaterThan(historyCount);
     await expect(page).toHaveURL(selected);
     expect(createdId).not.toBe('');
@@ -209,6 +209,7 @@ for (const outcome of ['completed', 'failed', 'interrupted'] as const) {
       role: 'assistant' as const,
       status: 'streaming' as const,
       content: '',
+      thinking: '',
       modelId: 'fake-model',
       errorCode: null,
       createdAt: timestamp,
@@ -391,7 +392,7 @@ test('late chat creation from an unmounted workspace cannot redirect a new works
   await page.getByRole('link', { name: 'Chat', exact: true }).click();
   release();
   await expect(
-    page.getByRole('heading', { name: 'A place to think things through' }),
+    page.getByRole('heading', { name: 'Start a conversation', exact: true }),
   ).toBeVisible();
   await expect(page).toHaveURL('/chat');
 });
@@ -419,4 +420,183 @@ test('route changes and unmount abort a send without leaking deltas into another
   await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible();
   await page.goBack();
   await expect(page.locator('.chat-assistant').last()).toContainText('interrupted');
+});
+
+test('Chat sends on Enter, adds a line on Shift+Enter, and styles Markdown replies', async ({
+  page,
+}, testInfo) => {
+  await page.goto('/chat');
+  await page.getByRole('button', { name: 'New chat', exact: true }).last().click();
+  await expect(page).toHaveURL(/\/chat\/[a-f0-9-]+$/);
+  const id = page.url().split('/').pop();
+  const input = page.getByLabel('Message', { exact: true });
+  await input.press('Enter');
+  await expect(page.locator('.chat-message')).toHaveCount(0);
+  await input.pressSequentially('first line');
+  await input.press('Shift+Enter');
+  await input.pressSequentially('second line');
+  await expect(input).toHaveValue('first line\nsecond line');
+  await expect(page.locator('.chat-message')).toHaveCount(0);
+  await input.press('Enter');
+  await expect(page.locator('.chat-assistant')).toContainText('Saved');
+  await expect(input).toHaveValue('');
+  await expect(page.locator('.chat-user p')).toHaveText('first line\nsecond line');
+
+  const markdown =
+    '# Heading\n\nSome **bold** and *italic* and `code`.\n\nSecond paragraph.\n\n- one\n- two\n\n1. first\n\n```ts\nconst a = 1;\n```';
+  await page.route(`**/api/v1/chat/conversations/${id}`, async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    for (const message of json.messages)
+      if (message.role === 'assistant') message.content = markdown;
+    await route.fulfill({ response, json });
+  });
+  await page.reload();
+  const reply = page.locator('.chat-assistant .agent-message');
+  await expect(reply.locator('strong')).toHaveText('bold');
+  await expect(reply.locator('pre code')).toContainText('const a = 1;');
+  await expect(reply.locator('p').nth(1)).toHaveCSS('margin-top', '12px');
+  await expect(reply.locator('ul > li').first()).toHaveCSS('list-style-type', 'disc');
+  await expect(reply.locator('ol > li').first()).toHaveCSS('list-style-type', 'decimal');
+  await page.screenshot({ path: testInfo.outputPath('chat-markdown.png'), fullPage: true });
+});
+
+// Entry views centre their content, and the koi orbit, on the visible content area: right of the
+// sidebar, below the top bar. Offsets are in CSS pixels.
+const viewports = [
+  { width: 1440, height: 900 },
+  { width: 1920, height: 1080 },
+  { width: 375, height: 812 },
+  { width: 1280, height: 600 },
+];
+
+async function visibleArea(page: import('@playwright/test').Page) {
+  return page.evaluate(() => {
+    const sidebar = document.querySelector('.sidebar')?.getBoundingClientRect();
+    const bar = document.querySelector('.connection-bar')?.getBoundingClientRect();
+    const left =
+      sidebar && sidebar.left <= 0.5 && sidebar.width < innerWidth * 0.5 ? sidebar.right : 0;
+    const top = bar?.bottom ?? 0;
+    return { left, top, width: innerWidth - left, height: innerHeight - top };
+  });
+}
+
+async function orbitOffset(page: import('@playwright/test').Page) {
+  const area = await visibleArea(page);
+  const orbit = await page.evaluate(() => {
+    const layer = document.querySelector<HTMLElement>('.pixel-field');
+    const [x = Number.NaN, y = Number.NaN, rx = 0, ry = 0] = (layer?.dataset.orbit ?? '')
+      .split(',')
+      .map(Number);
+    const box = layer?.getBoundingClientRect();
+    return { x: (box?.left ?? 0) + (x + 0.5) * 28, y: (box?.top ?? 0) + (y + 0.5) * 28, rx, ry };
+  });
+  return {
+    dx: orbit.x - (area.left + area.width / 2),
+    dy: orbit.y - (area.top + area.height / 2),
+  };
+}
+
+for (const size of viewports) {
+  test(`chat entry views are centred, with the koi orbit, at ${size.width}x${size.height}`, async ({
+    page,
+  }, testInfo) => {
+    await page.setViewportSize(size);
+    await page.goto('/chat');
+    const stage = page.locator('.chat-workspace[data-entry] .empty-stage');
+    await expect(stage).toBeVisible();
+    const check = async (content: import('@playwright/test').Locator, label: string) => {
+      await page.waitForTimeout(1200);
+      const area = await visibleArea(page);
+      const box = await content.boundingBox();
+      if (!box) throw new Error(`${label} has no box`);
+      const offset = {
+        dx: box.x + box.width / 2 - (area.left + area.width / 2),
+        dy: box.y + box.height / 2 - (area.top + area.height / 2),
+      };
+      const orbit = await orbitOffset(page);
+      testInfo.annotations.push({
+        type: `${label} ${size.width}x${size.height}`,
+        description: `content ${JSON.stringify(offset)} orbit ${JSON.stringify(orbit)}`,
+      });
+      // The content coincides with the orbit's centre within one 28px cell, whenever the heading
+      // and the content fit in the area at once. In a short or narrow viewport they do not, and the
+      // content then sits just under the heading instead (see below).
+      // Centred, or else the content is stacked under the heading because centring it would need
+      // more height than the area has (2 x the space above it + its own height).
+      const crowded = area.height < 2 * (box.y - area.top) + box.height - 2;
+      expect(Math.abs(offset.dx)).toBeLessThanOrEqual(28);
+      if (!crowded) expect(Math.abs(offset.dy)).toBeLessThanOrEqual(28);
+      testInfo.annotations.push({ type: `${label} crowded`, description: String(crowded) });
+      expect(Math.abs(orbit.dx)).toBeLessThanOrEqual(1);
+      expect(Math.abs(orbit.dy)).toBeLessThanOrEqual(1);
+      expect(box.y).toBeGreaterThanOrEqual(area.top);
+      expect(box.y + box.height).toBeLessThanOrEqual(size.height + 0.5);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
+        true,
+      );
+    };
+    await check(stage, 'no-id');
+    // The page title stays above the content.
+    const title = await page.locator('.page-title, .chat-heading').first().boundingBox();
+    const stageBox = await stage.boundingBox();
+    if (title && stageBox) expect(title.y + title.height).toBeLessThanOrEqual(stageBox.y + 0.5);
+
+    const created = await page.request.post('/api/v1/chat/conversations', {
+      headers: {},
+      data: { modelId: 'fake-model' },
+    });
+    const { id } = await created.json();
+    await page.goto(`/chat/${id}`);
+    const composer = page.locator('.chat-workspace[data-entry] .chat-composer');
+    await expect(composer).toBeVisible();
+    await check(composer, 'empty-chat');
+    const heading = await page.locator('.chat-heading').first().boundingBox();
+    const composerBox = await composer.boundingBox();
+    if (heading && composerBox) {
+      expect(heading.y + heading.height).toBeLessThanOrEqual(composerBox.y + 0.5);
+    }
+  });
+}
+
+test('the koi orbit stays centred on the visible area when the sidebar collapses', async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.waitForTimeout(1200);
+  const before = await orbitOffset(page);
+  await page.getByRole('button', { name: 'Collapse sidebar' }).click();
+  // The orbit glides to its new centre, then lands on it exactly.
+  await expect
+    .poll(async () => Math.abs((await orbitOffset(page)).dx), { timeout: 8000 })
+    .toBeLessThanOrEqual(1);
+  await page.waitForTimeout(800);
+  const after = await orbitOffset(page);
+  const area = await visibleArea(page);
+  testInfo.annotations.push({
+    type: 'collapse',
+    description: `before ${JSON.stringify(before)} after ${JSON.stringify(after)} area ${JSON.stringify(area)}`,
+  });
+  expect(area.left).toBe(60);
+  expect(Math.abs(before.dx)).toBeLessThanOrEqual(1);
+  expect(Math.abs(before.dy)).toBeLessThanOrEqual(1);
+  expect(Math.abs(after.dx)).toBeLessThanOrEqual(1);
+  expect(Math.abs(after.dy)).toBeLessThanOrEqual(1);
+});
+
+test('the koi keep one path across pages and over time', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const orbit = () => page.locator('.pixel-field').getAttribute('data-orbit');
+  await page.goto('/');
+  await expect.poll(orbit).not.toBeNull();
+  const home = await orbit();
+  await page.getByRole('link', { name: 'Chat', exact: true }).first().click();
+  await expect(page).toHaveURL(/\/chat$/);
+  // Longer than the text measurement and the orbit's easing, so a change would have shown by now.
+  await page.waitForTimeout(1500);
+  expect(await orbit()).toBe(home);
+  await page.goBack();
+  await page.waitForTimeout(1500);
+  expect(await orbit()).toBe(home);
 });

@@ -1,0 +1,166 @@
+/* Scoped under .hs: the stage's own layout. Wide: a window with a sessions
+   sidebar, inset top and sides, running off the bottom. Compact: the thread
+   alone, cropped closer. */
+.hs .ss-stage {
+  overflow: hidden;
+}
+
+.hs .hs-win {
+  position: absolute;
+  left: 20px;
+  top: 20px;
+  width: 680px;
+  height: 330px;
+}
+
+.hs .ss-stage[data-layout="compact"] .hs-win {
+  left: 16px;
+  top: 16px;
+  width: 326px;
+  height: 248px;
+}
+
+.hs .hs-sessions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 44px 8px 0;
+}
+
+.hs .hs-caption {
+  padding: 0 8px 8px;
+}
+
+.hs .hs-thread {
+  position: relative;
+  height: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 18px;
+}
+
+.hs .hs-user {
+  align-self: flex-end;
+  max-width: 80%;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--surface-raised);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--foreground);
+}
+
+.hs .hs-card {
+  padding: 12px;
+  margin-top: 2px;
+}
+
+.hs .hs-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 22px;
+}
+
+.hs .hs-card-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.hs .hs-path {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  margin-top: 8px;
+  color: var(--muted);
+}
+
+.hs .hs-diff {
+  margin-top: 10px;
+  padding: 6px 0;
+  border-radius: 8px;
+  background: var(--background);
+  line-height: 17px;
+  color: var(--foreground);
+  overflow: hidden;
+}
+
+.hs .hs-line {
+  display: flex;
+  gap: 8px;
+  padding: 0 10px;
+  white-space: pre;
+}
+
+.hs .hs-line[data-kind="add"] {
+  background: var(--success-surface);
+}
+
+.hs .hs-line[data-kind="del"] {
+  background: var(--danger-surface);
+}
+
+.hs .hs-sign {
+  width: 8px;
+  flex: none;
+  color: var(--muted);
+}
+
+.hs .hs-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.hs .hs-done {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 88px;
+  height: 16px;
+}
+
+.hs .hs-log {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+  padding: 0 2px;
+  color: var(--muted);
+}
+
+.hs .hs-add {
+  color: var(--success);
+}
+
+.hs .hs-del {
+  color: var(--danger);
+}
+
+.hs .hs-composer {
+  position: absolute;
+  left: 18px;
+  right: 18px;
+  bottom: 14px;
+  height: 34px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+}
+
+.hs .hs-agent {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 2px 0;
+}

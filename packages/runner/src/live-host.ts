@@ -7,6 +7,7 @@ import {
   type LiveApproval,
   type LiveDecision,
   type LiveItemUpdate,
+  type LiveTokenUsage,
   type LiveTool,
 } from '@ai-workspace/runtimes';
 import {
@@ -254,8 +255,9 @@ export async function runLiveHost(options: LiveHostOptions): Promise<void> {
         }))
       : undefined;
     const done = (async () => {
-      let outcome: 'completed' | 'interrupted' | 'failed' = 'failed';
+      let outcome: 'completed' | 'interrupted' | 'failed' | 'refused' = 'failed';
       let error: string | null = null;
+      let usage: LiveTokenUsage | undefined;
       lost = 0;
       try {
         const result = await agentFor(task.runtime).turn({
@@ -266,6 +268,7 @@ export async function runLiveHost(options: LiveHostOptions): Promise<void> {
           effort: command.effort,
           tools,
           restrictions: command.restrictions,
+          ...(command.skill ? { skill: command.skill } : {}),
           threadId: command.threadId,
           instructions: command.instructions,
           signal: controller.signal,
@@ -334,6 +337,7 @@ export async function runLiveHost(options: LiveHostOptions): Promise<void> {
         });
         outcome = result.status;
         error = result.error;
+        usage = result.usage;
       } catch (failure) {
         error = failure instanceof Error ? failure.message : 'The runtime failed';
       }
@@ -355,6 +359,7 @@ export async function runLiveHost(options: LiveHostOptions): Promise<void> {
         turnId,
         outcome,
         error: error === null ? null : fit(error, 1800),
+        ...(usage ? { usage } : {}),
       });
       streamed.clear();
       void drain();
@@ -398,12 +403,17 @@ export async function runLiveHost(options: LiveHostOptions): Promise<void> {
           const cancelled = commands
             .slice(index + 1)
             .some((next) => next.command.type === 'stop' && next.command.turnId === command.turnId);
-          if (cancelled || active) {
+          // A turn that follows a shutdown in the same batch is answered, never run and dropped.
+          if (cancelled || active || shutdown) {
             await event({
               type: 'turnEnded',
               turnId: command.turnId,
               outcome: cancelled ? 'interrupted' : 'failed',
-              error: cancelled ? null : 'The runner was already running a turn.',
+              error: cancelled
+                ? null
+                : shutdown
+                  ? 'The runner is shutting down. Send the message again.'
+                  : 'The runner was already running a turn.',
             });
             void drain();
           } else runTurn(command);

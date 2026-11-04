@@ -1,0 +1,167 @@
+/* Scoped under .ch: one chat window drawn whole. The thread is bottom-anchored
+   in the space above the composer, so a question and an answer never run under it. */
+.ch .ss-stage {
+  overflow: hidden;
+}
+
+.ch .ch-win {
+  position: absolute;
+  left: 20px;
+  top: 20px;
+  width: 600px;
+  height: 300px;
+}
+
+.ch .ss-stage[data-layout="compact"] .ch-win {
+  left: 16px;
+  top: 16px;
+  width: 326px;
+  height: 290px;
+}
+
+.ch .ch-body {
+  position: relative;
+  box-sizing: border-box;
+  height: 100%;
+}
+
+.ch .ch-thread {
+  position: absolute;
+  left: 20px;
+  right: 20px;
+  top: 14px;
+  bottom: 84px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 12px;
+  overflow: hidden;
+}
+
+.ch .ch-q {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.ch .ch-q .ss-text {
+  max-width: 80%;
+  white-space: normal;
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: var(--surface-raised);
+  color: var(--foreground);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.ch .ch-thinking {
+  font-size: 13px;
+  color: var(--subtle);
+}
+
+.ch .ch-a {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--foreground);
+}
+
+.ch .ch-stream {
+  white-space: normal;
+}
+
+.ch .ch-meta {
+  display: flex;
+  margin-top: 6px;
+}
+
+.ch .ch-model {
+  opacity: 0;
+  transition: opacity 300ms ease;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--fill);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.ch .ch-model[data-on] {
+  opacity: 1;
+}
+
+.ch .ch-composer {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 14px;
+  box-sizing: border-box;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.ch .ch-field {
+  position: relative;
+  height: 20px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--foreground);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.ch .ch-placeholder {
+  position: absolute;
+  left: 0;
+  top: 0;
+  color: var(--subtle);
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+.ch .ch-placeholder[data-on] {
+  opacity: 1;
+}
+
+.ch .ch-caret {
+  display: inline-block;
+  width: 1px;
+  height: 15px;
+  margin-left: 1px;
+  background: var(--foreground);
+  opacity: 0;
+}
+
+.ch .ch-caret[data-on] {
+  opacity: 1;
+}
+
+.ch .ch-tools {
+  margin-top: 0;
+  font-size: 11px;
+  color: var(--subtle);
+}
+
+.ch .ss-stage[data-layout="compact"] .ch-q .ss-text,
+.ch .ss-stage[data-layout="compact"] .ch-a {
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* Compact: the composer is a little shorter, so the thread keeps its room
+   above it and a question is never cut by the composer or the top edge */
+.ch .ss-stage[data-layout="compact"] .ch-thread {
+  top: 12px;
+  bottom: 80px;
+}
+
+.ch .ss-stage[data-layout="compact"] .ch-composer {
+  padding: 8px 12px 10px;
+}
+
+.ch .ss-stage[data-layout="compact"] .ch-thread {
+  gap: 10px;
+}

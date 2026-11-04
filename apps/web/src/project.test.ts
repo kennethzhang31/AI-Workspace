@@ -6,6 +6,7 @@ import type {
 } from '@ai-workspace/shared';
 import { describe, expect, it } from 'vitest';
 import { resolveMode } from './appearance';
+import { guessRole } from './orchestration';
 import {
   describeSessions,
   groupSessions,
@@ -81,43 +82,34 @@ describe('project overview sessions', () => {
 });
 
 describe('multi-agent availability', () => {
-  const coordinator: ProjectAgentSettings = {
-    projectId: 'p1',
-    coordinator: { configId: 'claude-code', note: '' },
-    workers: [],
-    defaultWorkerConfigId: null,
-    permission: 'ask',
-    updatedAt: null,
-  } as unknown as ProjectAgentSettings;
-  it('needs a directory and a usable coordinator, falling back like the engine', () => {
+  it('needs a directory and a usable worker for the built-in coordinator', () => {
     expect(multiAgentBlockReason({ ...project, path: null }, state())).toMatch(/Git repository/);
     expect(multiAgentBlockReason(project, state())).toMatch(/library/);
     const ok = [{ id: 'claude-code', status: 'ok', runtime: 'claude' }] as never;
-    // No chosen coordinator: the first usable agent coordinates, as in the engine.
     expect(multiAgentBlockReason(project, state({ agentConfigs: ok }))).toBeNull();
     expect(
       multiAgentBlockReason(
         project,
-        state({ agentConfigs: ok, projectAgentSettings: [coordinator] }),
+        state({ agentConfigs: [{ id: 'claude-code', status: 'invalid' }] as never }),
       ),
-    ).toBeNull();
-    expect(
-      multiAgentBlockReason(
-        project,
-        state({
-          agentConfigs: [{ id: 'claude-code', status: 'invalid' }] as never,
-          projectAgentSettings: [coordinator],
-        }),
-      ),
-    ).toMatch(/missing or invalid/);
+    ).toMatch(/library/);
   });
 });
 
 describe('appearance', () => {
   it('follows the system for System, honours explicit modes and keeps Space dark', () => {
-    expect(resolveMode({ theme: 'warm', mode: 'system' }, true)).toBe('light');
+    expect(resolveMode({ theme: 'zen', mode: 'system' }, true)).toBe('light');
     expect(resolveMode({ theme: 'editorial', mode: 'system' }, false)).toBe('dark');
-    expect(resolveMode({ theme: 'warm', mode: 'light' }, false)).toBe('light');
+    expect(resolveMode({ theme: 'zen', mode: 'light' }, false)).toBe('light');
     expect(resolveMode({ theme: 'space', mode: 'light' }, true)).toBe('dark');
+  });
+});
+
+describe('role setup', () => {
+  it('guesses a role from the name and description, defaulting to implementer', () => {
+    const agent = (name: string, description = '') => ({ id: 'x', name, description });
+    expect(guessRole(agent('Advanced evaluator'))).toBe('reviewer');
+    expect(guessRole(agent('Scout', 'Repository exploration and code search'))).toBe('explorer');
+    expect(guessRole(agent('Codex', 'Implements one change'))).toBe('implementer');
   });
 });

@@ -58,21 +58,32 @@ export function slugify(name: string) {
   return slug || 'agent';
 }
 
+/**
+ * The YAML fields between `---` lines and the text after them. Agent files and skill packages
+ * (`SKILL.md`) share this, so both reject the same malformed YAML.
+ */
+export function splitFrontmatter(
+  text: string,
+): { ok: true; data: unknown; body: string } | { ok: false; error: string } {
+  const normalized = text.replace(/\r\n/g, '\n');
+  const match = /^---\n([\s\S]*?)\n?---(?:\n|$)([\s\S]*)$/.exec(normalized);
+  if (!match) return { ok: false, error: 'The file must start with YAML fields between --- lines' };
+  try {
+    const data = parse(match[1] ?? '', { uniqueKeys: true, maxAliasCount: 0, schema: 'core' });
+    return { ok: true, data: data ?? {}, body: match[2] ?? '' };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message.split('\n')[0] : 'unreadable';
+    return { ok: false, error: `Invalid YAML: ${reason}` };
+  }
+}
+
 /** One agent file: YAML fields between `---` lines, then the prompt. */
 export function parseAgentFile(
   text: string,
 ): { ok: true; fields: Fields; prompt: string } | { ok: false; error: string; name: string } {
-  const normalized = text.replace(/\r\n/g, '\n');
-  const match = /^---\n([\s\S]*?)\n?---(?:\n|$)([\s\S]*)$/.exec(normalized);
-  if (!match)
-    return { ok: false, error: 'The file must start with YAML fields between --- lines', name: '' };
-  let data: unknown;
-  try {
-    data = parse(match[1] ?? '', { uniqueKeys: true, maxAliasCount: 0, schema: 'core' }) ?? {};
-  } catch (error) {
-    const reason = error instanceof Error ? error.message.split('\n')[0] : 'unreadable';
-    return { ok: false, error: `Invalid YAML: ${reason}`, name: '' };
-  }
+  const split = splitFrontmatter(text);
+  if (!split.ok) return { ok: false, error: split.error, name: '' };
+  const data = split.data;
   const name =
     data && typeof data === 'object' && typeof (data as { name?: unknown }).name === 'string'
       ? ((data as { name: string }).name.trim().slice(0, AGENT_FILE_LIMITS.nameChars) ?? '')
@@ -81,7 +92,7 @@ export function parseAgentFile(
     return { ok: false, error: 'The YAML fields must be key: value pairs', name };
   const parsed = fields.safeParse(data);
   if (!parsed.success) return { ok: false, error: issue(parsed.error), name };
-  const prompt = (match[2] ?? '').replace(/^\n+/, '').trimEnd();
+  const prompt = split.body.replace(/^\n+/, '').trimEnd();
   if (Buffer.byteLength(prompt) > AGENT_FILE_LIMITS.promptBytes)
     return {
       ok: false,
@@ -91,12 +102,18 @@ export function parseAgentFile(
   return { ok: true, fields: parsed.data, prompt };
 }
 
-export function serializeAgentFile(values: Fields & { prompt: string }) {
+export function serializeAgentFile(
+  values: Omit<Fields, 'role' | 'useFor'> &
+    Partial<Pick<Fields, 'role' | 'useFor'>> & { prompt: string },
+) {
   const { prompt, ...rest } = values;
   const front = stringify(
     {
       name: rest.name,
       description: rest.description,
+      // Unset fields stay out of the file, so files from before roles read the same.
+      ...(rest.role ? { role: rest.role } : {}),
+      ...(rest.useFor ? { useFor: rest.useFor } : {}),
       runtime: rest.runtime,
       model: rest.model,
       effort: rest.effort,
@@ -139,6 +156,8 @@ export function createAgentLibrary(options: { store: Store; directory: string; w
     const base = {
       id,
       description: '',
+      role: null,
+      useFor: '',
       runtime: 'claude' as const,
       model: '',
       effort: '',
@@ -262,6 +281,8 @@ export function createAgentLibrary(options: { store: Store; directory: string; w
       const values = {
         name: config.name,
         description: config.description,
+        role: config.role,
+        useFor: config.useFor,
         runtime: config.runtime,
         model: config.model,
         effort: config.effort as Fields['effort'],
@@ -335,6 +356,8 @@ export function createAgentLibrary(options: { store: Store; directory: string; w
       const values = agentConfigInput.parse({
         name: current.name,
         description: current.description,
+        role: current.role,
+        useFor: current.useFor,
         runtime: current.runtime,
         model: current.model,
         effort: current.effort,

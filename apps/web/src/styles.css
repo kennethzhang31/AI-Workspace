@@ -1,158 +1,306 @@
+/* Direction: a night-shift operator's desk. Neutral surfaces, ruled lists, instrument readouts in
+   mono, one trace-coloured accent. Colour otherwise appears only as runtime identity (--claude,
+   --codex) and semantic state. Every colour below is a token; themes change tokens only. */
 @import "tailwindcss";
+@import "@fontsource-variable/ibm-plex-sans";
+@import "@fontsource-variable/ibm-plex-sans/wght-italic.css";
+@import "@fontsource/ibm-plex-mono/400.css";
+@import "@fontsource/ibm-plex-mono/500.css";
+@import "@fontsource-variable/source-serif-4";
 
 :root {
-  color-scheme: dark;
+  color-scheme: light;
   font-family: var(--font-body);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
-  /* Themes change tokens only: colour, type, radii and shadows. main.tsx sets data-theme and the
-     resolved data-mode before first render; the bare :root values are Warm dark. */
-  --font-body:
-    "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  /* main.tsx sets data-theme and the resolved data-mode before first render; the bare :root values
+     are Zen light. */
+  --font-body: "IBM Plex Sans Variable", system-ui, sans-serif;
   --font-display: var(--font-body);
-  --display-weight: 600;
-  --display-tracking: -0.035em;
-  --mono: "Cascadia Code", "SFMono-Regular", ui-monospace, Consolas, monospace;
+  --display-weight: 500;
+  --display-tracking: -0.012em;
+  --mono: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace;
   /* Runtime identity markers, the same in every theme. */
   --claude: #d9926a;
-  --codex: #7fa7d6;
-  --background: #15130f;
-  --surface: #1e1b17;
-  --surface-raised: #27231e;
-  --surface-selected: #302b25;
-  --sidebar: #191713;
-  --foreground: #f1ece4;
-  --muted: #b3aa9d;
-  --subtle: #877e72;
-  --border: #322d27;
-  --control-border: #443d35;
-  --accent: #7cc1b4;
-  --accent-ink: #10201d;
-  --accent-surface: #1d2c29;
-  --success: #a9c79d;
-  --success-surface: #263025;
-  --danger: #e5a69e;
-  --danger-surface: #342522;
-  --warning: #d9be7c;
-  --warning-surface: #33291b;
-  --focus-ring: #7cc1b4;
-  --shadow-surface: 0 1px 2px rgb(0 0 0 / 0.25);
-  --shadow-floating: 0 12px 32px rgb(0 0 0 / 0.32);
-  --shadow-composer: 0 -8px 24px rgb(0 0 0 / 0.14);
-  --radius-small: 9px;
-  --radius-surface: 13px;
-  --radius-media: 16px;
+  --codex: #5e9be0;
+  --background: #efeae0;
+  --surface: #f6f1e7;
+  --surface-raised: #e6dfd4;
+  --surface-selected: #ddd5c8;
+  --sidebar: #e8e2d7;
+  --foreground: #1b1a17;
+  --muted: #5e5c56;
+  --subtle: #5e5c55;
+  --border: rgb(27 26 23 / 0.1);
+  --control-border: rgb(27 26 23 / 0.18);
+  --primary: #1b1a17;
+  --primary-ink: #fdfcfa;
+  --accent: #55630a;
+  --accent-ink: #fdfcfa;
+  --accent-surface: #eaedd3;
+  --success: #1c7a3f;
+  --success-surface: #e4f1e7;
+  --danger: #c4262c;
+  --danger-surface: #f9e7e6;
+  --warning: #96540c;
+  --warning-surface: #f6eddd;
+  --focus-ring: #55630a;
+  --fill: rgb(27 26 23 / 0.05);
+  --fill-strong: rgb(27 26 23 / 0.1);
+  --thumb: #fdfcfa;
+  --switch-thumb: #fdfcfa;
+  --material-bar: #efeae0;
+  --material-sidebar: #e8e2d7;
+  --material-sheet: #f6f1e7;
+  --scrim: rgb(0 0 0 / 0.32);
+  --shadow-surface: none;
+  --shadow-thumb: 0 1px 2px rgb(0 0 0 / 0.08);
+  --shadow-floating: 0 8px 24px rgb(0 0 0 / 0.1);
+  --shadow-composer: none;
+  --blur: none;
+  --radius-small: 8px;
+  --radius-surface: 12px;
+  --radius-media: 12px;
+  --radius-sheet: 14px;
+  --content-max: 1200px;
+  /* Motion: one curve; short for feedback, longer for what enters. */
+  --ease-ios: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-press: 120ms;
+  --dur: 160ms;
+  --dur-sheet: 320ms;
+  /* Pixel field (pixel-field.tsx): creature colours, glyph ink on solid cells, the grid hairline,
+     and the frosted chat composer. Themes change these tokens only. */
+  --pixel-1: #b4462e;
+  --pixel-2: #8f7d5c;
+  --pixel-3: #9a6a12;
+  --pixel-4: #6e4a1c;
+  --pixel-5: #a8321c;
+  --pixel-6: #c4705a;
+  --pixel-7: #4d5d70;
+  --pixel-8: #6a52a0;
+  /* Lily pads: soft sage and moss with lower contrast than the koi. */
+  --pixel-pad-1: #a4ada0;
+  --pixel-pad-2: #929d8c;
+  --pixel-pad-3: #b7bfb0;
+  --pixel-ink: #fdfcfa;
+  --pixel-grid: rgb(27 26 23 / 0.06);
+  --composer-glass: rgb(246 241 231 / 0.4);
+  --composer-ink: #1b1a17;
+  --composer-soft: #3a3935;
+  /* Used instead of --composer-glass where the browser cannot blur what is behind it. */
+  --composer-glass-fallback: rgb(246 241 231 / 0.94);
+  --composer-blur: 26px;
   color: var(--foreground);
   background: var(--background);
 }
-:root[data-mode="light"] {
-  color-scheme: light;
-  --background: #f7f3ec;
-  --surface: #fffdf9;
-  --surface-raised: #f1ebe1;
-  --surface-selected: #ebe3d6;
-  --sidebar: #f2ede4;
-  --foreground: #2a2520;
-  --muted: #6e655a;
-  --subtle: #8d8478;
-  --border: #e4dccf;
-  --control-border: #d4cabb;
-  --accent: #2f7d70;
-  --accent-ink: #f6fbf9;
-  --accent-surface: #e1efeb;
-  --success: #4f7350;
-  --success-surface: #edf3ec;
-  --danger: #9a4842;
-  --danger-surface: #fbeae7;
-  --warning: #85661f;
-  --warning-surface: #f9efd6;
-  --focus-ring: #2f7d70;
-  --shadow-surface: 0 1px 2px rgb(60 45 30 / 0.06);
-  --shadow-floating: 0 12px 32px rgb(60 45 30 / 0.12);
-  --shadow-composer: 0 -8px 24px rgb(60 45 30 / 0.05);
+:root[data-mode="dark"] {
+  color-scheme: dark;
+  --background: #151412;
+  --surface: #1b1a18;
+  --surface-raised: #252421;
+  --surface-selected: #2e2d29;
+  --sidebar: #100f0e;
+  --foreground: #ece9e2;
+  --muted: #a8a59c;
+  --subtle: #98958c;
+  --border: rgb(236 233 226 / 0.09);
+  --control-border: rgb(236 233 226 / 0.16);
+  --primary: #ece9e2;
+  --primary-ink: #151412;
+  --accent: #c6d94a;
+  --accent-ink: #15170a;
+  --accent-surface: #2a2e14;
+  --success: #4cc38a;
+  --success-surface: #15291f;
+  --danger: #e5625f;
+  --danger-surface: #331a18;
+  --warning: #dba24a;
+  --warning-surface: #2e2312;
+  --focus-ring: #c6d94a;
+  --fill: rgb(236 233 226 / 0.06);
+  --fill-strong: rgb(236 233 226 / 0.12);
+  --thumb: #3a3934;
+  --switch-thumb: #ece9e2;
+  --material-bar: #151412;
+  --material-sidebar: #100f0e;
+  --material-sheet: #211f1d;
+  --scrim: rgb(0 0 0 / 0.56);
+  --shadow-thumb: none;
+  --shadow-floating: 0 12px 32px rgb(0 0 0 / 0.48);
+  --pixel-1: #e0694c;
+  --pixel-2: #f1e6cf;
+  --pixel-3: #d9a441;
+  --pixel-4: #9c6d24;
+  --pixel-5: #d4472a;
+  --pixel-6: #eb9a85;
+  --pixel-7: #7a8798;
+  --pixel-8: #8f7bb3;
+  --pixel-pad-1: #4c5847;
+  --pixel-pad-2: #3c4937;
+  --pixel-pad-3: #617059;
+  --pixel-ink: #151412;
+  --pixel-grid: rgb(236 233 226 / 0.05);
+  --composer-glass: rgb(27 26 24 / 0.58);
+  --composer-ink: #ece9e2;
+  --composer-soft: #d4d0c6;
+  /* Used instead of --composer-glass where the browser cannot blur what is behind it. */
+  --composer-glass-fallback: rgb(27 26 24 / 0.94);
 }
+/* Editorial: a printed page. Soft newsprint and warm black ink, serif headings, an editor's blue
+   pencil for selection marks and focus (not red, which would read as --danger). The pixel field
+   prints in faded inks: rosewood, wheat and slate, so it sits as quietly as the koi and the gas. */
 :root[data-theme="editorial"] {
-  --font-display: "Iowan Old Style", "Charter", "Source Serif 4", "Georgia", serif;
+  --font-display: "Source Serif 4 Variable", ui-serif, Georgia, serif;
   --display-weight: 600;
-  --display-tracking: -0.01em;
-  --background: #111111;
-  --surface: #171717;
-  --surface-raised: #1f1f1f;
-  --surface-selected: #282828;
-  --sidebar: #111111;
-  --foreground: #f3f1ec;
-  --muted: #b0aca4;
-  --subtle: #85817a;
-  --border: #2c2a27;
-  --control-border: #3d3a36;
-  --accent: #ef7b5f;
-  --accent-ink: #1b0d08;
-  --accent-surface: #33201a;
-  --focus-ring: #ef7b5f;
-  --shadow-surface: none;
-  --radius-small: 4px;
-  --radius-surface: 6px;
-  --radius-media: 8px;
+  --display-tracking: -0.015em;
+  --background: #f4f1ea;
+  --surface: #fbf9f4;
+  --surface-raised: #eae6dd;
+  --surface-selected: #e0dbd0;
+  --sidebar: #ece8df;
+  --foreground: #141311;
+  --muted: #57544d;
+  --subtle: #5c5952;
+  --border: rgb(20 19 17 / 0.12);
+  --control-border: rgb(20 19 17 / 0.22);
+  --primary: #141311;
+  --primary-ink: #fbf9f4;
+  --accent: #2f5575;
+  --accent-ink: #fbf9f4;
+  --accent-surface: #e2e7ea;
+  --focus-ring: #2f5575;
+  --fill: rgb(20 19 17 / 0.05);
+  --fill-strong: rgb(20 19 17 / 0.1);
+  --material-bar: #f4f1ea;
+  --material-sidebar: #ece8df;
+  --material-sheet: #fbf9f4;
+  --pixel-1: #3d3a34;
+  --pixel-2: #8a857a;
+  --pixel-3: #6b665c;
+  --pixel-4: #b3ad9f;
+  --pixel-5: #8f5a50;
+  --pixel-6: #776239;
+  --pixel-7: #516a81;
+  --pixel-8: #4a463f;
+  --pixel-ink: #fbf9f4;
+  --pixel-grid: rgb(20 19 17 / 0.06);
+  --composer-glass: rgb(251 249 244 / 0.5);
+  --composer-ink: #141311;
+  --composer-soft: #36342f;
+  /* Used instead of --composer-glass where the browser cannot blur what is behind it. */
+  --composer-glass-fallback: rgb(251 249 244 / 0.94);
 }
-:root[data-theme="editorial"][data-mode="light"] {
-  --background: #fbfaf7;
-  --surface: #ffffff;
-  --surface-raised: #f3f1ec;
-  --surface-selected: #ebe8e1;
-  --sidebar: #f6f4ef;
-  --foreground: #1a1918;
-  --muted: #625e58;
-  --subtle: #8a857d;
-  --border: #e3dfd7;
-  --control-border: #cfcac0;
-  --accent: #c2412b;
-  --accent-ink: #fffaf8;
-  --accent-surface: #fae6e1;
-  --focus-ring: #c2412b;
+:root[data-theme="editorial"][data-mode="dark"] {
+  --background: #131313;
+  --surface: #1a1a19;
+  --surface-raised: #252524;
+  --surface-selected: #2f2f2d;
+  --sidebar: #0d0d0d;
+  --foreground: #f1ede4;
+  --muted: #aaa69c;
+  --subtle: #9f9b91;
+  --border: rgb(241 237 228 / 0.1);
+  --control-border: rgb(241 237 228 / 0.18);
+  --primary: #f1ede4;
+  --primary-ink: #131313;
+  --accent: #8fb6dc;
+  --accent-ink: #0c1620;
+  --accent-surface: #1a2632;
+  --focus-ring: #8fb6dc;
+  --fill: rgb(241 237 228 / 0.06);
+  --fill-strong: rgb(241 237 228 / 0.12);
+  --material-bar: #131313;
+  --material-sidebar: #0d0d0d;
+  --material-sheet: #21211f;
+  --pixel-1: #bdb8ac;
+  --pixel-2: #87837a;
+  --pixel-3: #aeaa9f;
+  --pixel-4: #5c5952;
+  --pixel-5: #c08376;
+  --pixel-6: #bd9c66;
+  --pixel-7: #7f9db8;
+  --pixel-8: #e0dcd2;
+  --pixel-ink: #131313;
+  --pixel-grid: rgb(241 237 228 / 0.05);
+  --composer-glass: rgb(26 26 25 / 0.68);
+  --composer-ink: #f1ede4;
+  --composer-soft: #d5d1c7;
+  /* Used instead of --composer-glass where the browser cannot blur what is behind it. */
+  --composer-glass-fallback: rgb(26 26 25 / 0.94);
 }
-/* Space is dark only; main.tsx never resolves it to light. */
+/* Space is dark only (main.tsx never resolves it to light): ink blacks, cool greys. */
 :root[data-theme="space"] {
   color-scheme: dark;
-  --font-body: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --display-tracking: -0.02em;
-  --background: #0a0b12;
-  --surface: #12141e;
-  --surface-raised: #191c29;
-  --surface-selected: #222637;
-  --sidebar: #0d0e17;
-  --foreground: #e9e7f2;
-  --muted: #a4a2b8;
-  --subtle: #7b7a92;
-  --border: #23263a;
-  --control-border: #33374f;
-  --accent: #b5a3ff;
-  --accent-ink: #15102e;
-  --accent-surface: #221d3d;
-  --success: #a3d0b4;
-  --success-surface: #1b2b26;
-  --danger: #f0a7b0;
-  --danger-surface: #34202a;
-  --warning: #e3c98a;
-  --warning-surface: #2f2a1d;
-  --focus-ring: #b5a3ff;
-  --shadow-surface: 0 0 0 1px rgb(181 163 255 / 0.04), 0 2px 12px rgb(0 0 0 / 0.35);
-  --shadow-floating: 0 16px 40px rgb(0 0 0 / 0.5);
-  --radius-small: 10px;
-  --radius-surface: 14px;
-  --radius-media: 18px;
+  --background: #0b0d14;
+  --surface: #11141c;
+  --surface-raised: #1a1e28;
+  --surface-selected: #232834;
+  --sidebar: #07080d;
+  --foreground: #eef0f5;
+  --muted: #a3a9b8;
+  --subtle: #868ea2;
+  --border: rgb(238 240 245 / 0.09);
+  --control-border: rgb(238 240 245 / 0.16);
+  --primary: #eef0f5;
+  --primary-ink: #0b0d14;
+  --accent: #c6d94a;
+  --accent-ink: #15170a;
+  --accent-surface: #262b14;
+  --success: #4cc38a;
+  --success-surface: #12281f;
+  --danger: #e5625f;
+  --danger-surface: #301a1c;
+  --warning: #dba24a;
+  --warning-surface: #2c2214;
+  --focus-ring: #c6d94a;
+  --fill: rgb(238 240 245 / 0.06);
+  --fill-strong: rgb(238 240 245 / 0.12);
+  --thumb: #333947;
+  --switch-thumb: #eef0f5;
+  --material-bar: #0b0d14;
+  --material-sidebar: #07080d;
+  --material-sheet: #171b24;
+  --scrim: rgb(0 0 0 / 0.6);
+  --shadow-surface: none;
+  --shadow-thumb: none;
+  --shadow-floating: 0 12px 32px rgb(0 0 0 / 0.56);
+  --pixel-1: #c9d0de;
+  --pixel-2: #8a93a6;
+  --pixel-3: #5d6577;
+  --pixel-4: #e6eaf2;
+  --pixel-5: #e8b45a;
+  --pixel-6: #d9825b;
+  --pixel-7: #6f8fe0;
+  --pixel-8: #8a6fd6;
+  --pixel-gas-1: #7c5ce0;
+  --pixel-gas-2: #d04aa8;
+  --pixel-gas-3: #3ea8a8;
+  --pixel-gas-4: #d8412c;
+  --pixel-gas-5: #e8853a;
+  --pixel-accent: #c6d94a;
+  --pixel-ink: #0b0d14;
+  --pixel-grid: rgb(238 240 245 / 0.05);
+  --composer-glass: rgb(17 20 28 / 0.44);
+  --composer-ink: #eef0f5;
+  --composer-soft: #cfd3de;
+  /* Used instead of --composer-glass where the browser cannot blur what is behind it. */
+  --composer-glass-fallback: rgb(17 20 28 / 0.94);
+  --composer-blur: 26px;
+  --shadow-composer: none;
 }
-:root[data-theme="space"] body {
-  background:
-    radial-gradient(ellipse 80% 50% at 70% -10%, rgb(124 100 255 / 0.12), transparent) fixed,
-    var(--background);
+html,
+body {
+  overflow-x: clip;
 }
 * {
   box-sizing: border-box;
 }
 body {
   margin: 0;
-  background: var(--background);
+  /* The root carries the page colour, so the fixed pixel field can sit between root and content. */
+  background: transparent;
   min-width: 320px;
   font-size: 14px;
   line-height: 1.6;
@@ -229,6 +377,23 @@ dd {
 }
 .skip-link:focus {
   top: 12px;
+}
+/* Pixel field: one fixed layer behind the app. Grid hairlines are CSS at the same 28px pitch as
+   pixel-field-logic.ts; the creatures are a single canvas. Pointer events and the a11y tree skip it. */
+.pixel-field {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    linear-gradient(to right, var(--pixel-grid) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--pixel-grid) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+.pixel-field canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 .workspace-shell {
   display: grid;
@@ -411,13 +576,6 @@ nav a[aria-current="page"] {
 .page-title .muted {
   margin-top: 8px;
 }
-.eyebrow {
-  color: var(--muted);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.12em;
-  margin-bottom: 8px;
-}
 .badge,
 .count {
   display: inline-block;
@@ -513,7 +671,7 @@ nav a[aria-current="page"] {
 }
 .onboarding-steps span {
   display: block;
-  font-family: ui-monospace, monospace;
+  font-family: var(--mono);
   color: var(--accent);
   margin-bottom: 4px;
 }
@@ -642,8 +800,8 @@ textarea {
   gap: 8px;
 }
 .project-row .project-option {
+  flex: 1;
   min-width: 0;
-  padding-left: 0;
 }
 .expand-project,
 .breadcrumb,
@@ -766,7 +924,7 @@ textarea {
   box-shadow: var(--shadow-floating);
 }
 .project-dialog::backdrop {
-  background: rgb(8 9 7 / 0.55);
+  background: var(--scrim);
 }
 .project-dialog h2 {
   padding: 0;
@@ -994,7 +1152,7 @@ nav.toolbar-context {
   position: absolute;
   right: 0;
   top: calc(100% + 4px);
-  width: min(340px, calc(100vw - 32px));
+  width: min(340px, calc(100cqi - 32px));
   padding: 20px;
   z-index: 5;
   background: var(--sidebar);

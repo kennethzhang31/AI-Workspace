@@ -1,0 +1,271 @@
+/* Skills: a read-only list beside the selected SKILL.md, one column at phone width. The picker
+   in the message composer shares these tokens. Every colour is a token from styles.css. */
+.skills-page {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.skills-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+.skills-field {
+  display: grid;
+  gap: 4px;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+.skills-field select,
+.skills-field input {
+  font: inherit;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  color: var(--foreground);
+}
+.skills-search {
+  flex: 1 1 220px;
+}
+.skills-search input {
+  width: 100%;
+}
+.skills-runtimes {
+  display: inline-flex;
+  margin: 0;
+  min-width: 0;
+  padding: 0;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-small);
+  overflow: hidden;
+}
+.skills-runtimes button {
+  font: inherit;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 0;
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+}
+.skills-runtimes button[aria-pressed="true"] {
+  background: var(--surface-selected);
+  color: var(--foreground);
+}
+.skills-layout {
+  display: grid;
+  grid-template-columns: minmax(260px, 0.9fr) minmax(0, 1.3fr);
+  gap: 16px;
+  align-items: start;
+  min-width: 0;
+}
+.skills-list,
+.skill-detail {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  padding: 12px;
+}
+.skills-list {
+  max-height: calc(100dvh - 220px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.skills-group + .skills-group {
+  margin-top: 12px;
+}
+.skills-group h2 {
+  font-family: var(--font-body);
+  margin: 0 0 4px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+.skills-group ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+}
+.skill-row {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  padding: 8px;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: transparent;
+  color: var(--foreground);
+  cursor: pointer;
+}
+.skill-row:hover {
+  background: var(--fill);
+}
+.skill-row[aria-pressed="true"] {
+  background: var(--surface-selected);
+}
+.skill-row:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.skill-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.skill-name {
+  font-family: var(--mono);
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+.skill-runtime {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.skill-tag {
+  font-size: 0.72rem;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--warning-surface);
+  color: var(--warning);
+}
+.skill-description {
+  font-size: 0.85rem;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.skill-issue {
+  font-size: 0.8rem;
+  color: var(--danger);
+}
+.skills-empty p {
+  margin: 0 0 8px;
+}
+.skill-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 12px 0;
+  font-size: 0.9rem;
+}
+.skill-facts dt {
+  color: var(--muted);
+}
+.skill-facts dd {
+  margin: 0;
+  min-width: 0;
+}
+.skill-facts .mono {
+  overflow-wrap: anywhere;
+}
+.skill-body {
+  margin: 0;
+  max-height: 60vh;
+  overflow: auto;
+  padding: 12px;
+  border-radius: var(--radius-small);
+  background: var(--fill);
+  font-family: var(--mono);
+  font-size: 0.82rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The picker above the composer: a chip for the picked skill and a scrolling listbox. */
+.composer-skill {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 0 6px;
+}
+.composer-skill-note {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.skill-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 4px 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--control-border);
+  background: var(--accent-surface);
+  color: var(--foreground);
+  font-family: var(--mono);
+  font-size: 0.85rem;
+}
+.skill-chip button {
+  font: inherit;
+  min-width: 24px;
+  min-height: 24px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.skill-picker {
+  list-style: none;
+  margin: 0 0 6px;
+  padding: 4px;
+  max-height: min(40vh, 320px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--surface-raised);
+}
+.skill-option {
+  display: grid;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: var(--radius-small);
+  cursor: pointer;
+}
+.skill-option[aria-selected="true"] {
+  background: var(--surface-selected);
+}
+.skill-option-name {
+  font-family: var(--mono);
+  font-size: 0.88rem;
+}
+.skill-option-description {
+  font-size: 0.8rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.skill-mark {
+  display: inline-block;
+  margin-bottom: 4px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--control-border);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+@media (max-width: 720px) {
+  .skills-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .skills-list {
+    max-height: none;
+  }
+}

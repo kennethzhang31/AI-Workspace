@@ -371,4 +371,35 @@ describe('live session agents', () => {
     await host.close();
     expect(closed).toBe(1);
   });
+
+  it('records Codex thread totals as per-turn deltas, a Claude turn as is, and nothing without usage', async () => {
+    const owned = await session();
+    const total = (input: number, output: number) =>
+      ({ scope: 'thread', input, output, cacheRead: 0, cacheWrite: 0 }) as const;
+    const queue: LiveTurnResult[] = [
+      { status: 'completed', error: null, usage: total(100, 10) },
+      { status: 'completed', error: null, usage: total(250, 40) },
+      { status: 'interrupted', error: null },
+    ];
+    script = async ({ handlers }) => {
+      handlers.thread('thread-1', null);
+      return queue.shift() ?? { status: 'completed', error: null };
+    };
+    for (const text of ['one', 'two', 'three']) {
+      await host.send(owned.id, { text, runtime: 'codex' });
+      await until(() => store.agent.session(owned.id).status === 'idle');
+      await settle();
+    }
+    const rows = store.state().tokenUsage ?? [];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      sessionId: owned.id,
+      runtime: 'codex',
+      input: 250,
+      output: 40,
+    });
+    expect(store.sqlite.prepare('SELECT count(*) AS n FROM agent_token_usage').get()).toEqual({
+      n: 2,
+    });
+  });
 });

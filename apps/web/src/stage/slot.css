@@ -1,0 +1,21 @@
+/* Column host: the placeholder that holds the stage's size before and during
+   load (no layout shift). Wide design by default, the compact design below a
+   560px column, via the --stage-* sizes each scene sets. */
+.aiw-slot {
+  container: aiw-stage / inline-size;
+  width: 100%;
+}
+
+.aiw-host {
+  position: relative;
+  width: 100%;
+  max-width: var(--stage-w);
+  aspect-ratio: var(--stage-w) / var(--stage-h);
+}
+
+@container aiw-stage (max-width: 559px) {
+  .aiw-host {
+    max-width: var(--stage-cw);
+    aspect-ratio: var(--stage-cw) / var(--stage-ch);
+  }
+}

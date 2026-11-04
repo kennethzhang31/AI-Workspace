@@ -56,7 +56,7 @@ const teamSnapshot = {
 async function openSessionTeam(page: Page, view: 'Diagram' | 'List' = 'List') {
   await page
     .getByRole('complementary', { name: 'Session details' })
-    .getByRole('button', { name: 'Expand ⤢' })
+    .getByRole('button', { name: 'Expand' })
     .click();
   const dialog = page.getByRole('dialog', { name: 'Session team' });
   if (view === 'List') await dialog.getByRole('tab', { name: 'List' }).click();
@@ -220,7 +220,8 @@ async function mock(page: Page, options: { tasks?: unknown[]; agents?: unknown[]
         status: 'complete',
         text: id === 'coord' ? 'Ship a changelog' : 'Task from your coordinator: Add changelog',
         detail: null,
-        data: {},
+        // The coordinator's brief to a worker is written with this origin.
+        data: id === 'coord' ? {} : { origin: 'coordinator' },
         createdAt: now,
         updatedAt: now,
       },
@@ -442,7 +443,7 @@ test('session details summarise the session team and the editor saves the defaul
   await page.getByRole('button', { name: 'Open visual editor' }).click();
   await expect(page).toHaveURL('/project/p/team');
   // Solar is the default layout; Lanes lists the library with add buttons.
-  await expect(page.getByRole('button', { name: /^Coordinator:/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Coordinator (built in)' })).toBeVisible();
   await page.getByRole('group', { name: 'Layout' }).getByRole('button', { name: 'Lanes' }).click();
   await page
     .getByRole('region', { name: 'Agent library' })
@@ -471,8 +472,7 @@ test('project settings save the team from the library', async ({ page }) => {
   await page.getByRole('main').getByLabel('Project actions').click();
   await page.getByRole('button', { name: 'Project settings' }).click();
   const form = page.getByRole('form', { name: 'Team' });
-  await form.getByRole('combobox', { name: 'Coordinator', exact: true }).selectOption(CLAUDE);
-  await form.getByLabel('Note for the coordinator').fill('Plan small tasks');
+  await form.getByLabel('Coordinator instructions').fill('Plan small tasks');
   await form.getByLabel('Agent to add').selectOption(CODEX);
   await form.getByRole('button', { name: 'Add worker' }).click();
   await form.getByLabel('Agent to add').selectOption(CLAUDE);
@@ -488,8 +488,8 @@ test('project settings save the team from the library', async ({ page }) => {
   await form.getByLabel('Tasks per coordinator').fill('4');
   await form.getByRole('button', { name: 'Save team' }).click();
   await expect(form.getByText('Team saved.')).toBeVisible();
-  expect(saved).toEqual({
-    coordinator: { configId: CLAUDE, note: 'Plan small tasks' },
+  expect(saved).toMatchObject({
+    instructions: 'Plan small tasks',
     workers: [
       { configId: CODEX, note: 'Also check migrations' },
       { configId: CLAUDE, note: '' },

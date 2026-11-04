@@ -6,7 +6,10 @@ export const CHAT_LIMITS = {
   historyMessages: 100,
   historyBytes: 256 * 1024,
   assistantBytes: 64 * 1024,
+  thinkingBytes: 256 * 1024,
   frameBytes: 64 * 1024,
+  // Provider and browser frames carry escaped JSON: 256 KiB thinking escapes to ~1.5 MiB at 6x for \u00XX, plus the 64 KiB answer and overhead.
+  streamFrameBytes: 2 * 1024 * 1024,
   idleMs: 60_000,
   totalMs: 600_000,
 } as const;
@@ -58,6 +61,7 @@ export const chatMessageSchema = z
     role: z.enum(['user', 'assistant']),
     status: z.enum(['complete', 'streaming', 'interrupted', 'failed']),
     content: z.string(),
+    thinking: z.string(),
     modelId: chatModelId,
     errorCode: chatErrorCode.nullable(),
     createdAt: z.string(),
@@ -89,6 +93,13 @@ export const chatEventSchema = z.discriminatedUnion('event', [
       event: z.literal('response.delta'),
       responseId: z.string().uuid(),
       text: z.string().max(CHAT_LIMITS.assistantBytes),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('response.thinking'),
+      responseId: z.string().uuid(),
+      text: z.string().max(CHAT_LIMITS.thinkingBytes),
     })
     .strict(),
   ...(['response.completed', 'response.interrupted', 'response.error'] as const).map((event) =>

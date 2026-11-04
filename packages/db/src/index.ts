@@ -45,8 +45,11 @@ import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { z } from 'zod';
 import { AgentStore } from './agent.js';
 import { ChatStore } from './chat.js';
+import { MailStore } from './mail.js';
 import { OrchestrationStore } from './orchestration.js';
 
+export type { MailBody, MailFolders, MailHeader } from './mail.js';
+export { snippetOf } from './mail.js';
 export type { IndexedAgent } from './orchestration.js';
 
 import * as schema from './schema.js';
@@ -79,6 +82,8 @@ export function fingerprintOperation(operation: Record<string, unknown>): string
     .digest('hex');
 }
 const terminal = new Set(['cancelled', 'completed', 'failed', 'runtimeUnavailable']);
+/** The stored form of a runner shutdown command. */
+const SHUTDOWN_PAYLOAD = JSON.stringify({ type: 'shutdown' });
 /** What a committed live change means for a session's subscribers and orchestration hooks. */
 export interface LiveEffect {
   sessionId: string;
@@ -87,7 +92,7 @@ export interface LiveEffect {
   /** Items were removed or many changed: subscribers get a fresh snapshot. */
   snapshot: boolean;
   status?: AgentStatus;
-  turnEnded?: { outcome: 'completed' | 'interrupted' | 'failed'; error: string | null };
+  turnEnded?: { outcome: 'completed' | 'interrupted' | 'failed' | 'refused'; error: string | null };
 }
 /** A runner unit the supervisor starts for a live session. */
 export interface LiveJob {
@@ -146,6 +151,7 @@ const managedIdentityInput = z.object({
 });
 export class Store {
   readonly chat: ChatStore;
+  readonly mail: MailStore;
   readonly agent: AgentStore;
   readonly orchestration: OrchestrationStore;
   readonly sqlite: Database.Database;
@@ -169,6 +175,7 @@ export class Store {
       throw error;
     }
     this.chat = new ChatStore(this.sqlite, this.now);
+    this.mail = new MailStore(this.sqlite, this.now);
     this.agent = new AgentStore(this.sqlite, this.now);
     this.orchestration = new OrchestrationStore(this.sqlite, this.now);
   }
@@ -289,6 +296,174 @@ export class Store {
       this.db.insert(schema.sessions).values(session).run();
       this.activity('session.created', null, { sessionId: session.id });
       return session;
+    });
+  }
+  /**
+   * The sessions a delete of `sessionId` removes: the session and, under a coordinator, its
+   * workers and their attempts. Throws when the session is unknown, is a worker, or any session
+   * in the tree is still working, by its stored status, an active run, or `running`.
+   */
+  sessionDeletion(
+    sessionId: string,
+    running: (id: string) => boolean,
+    options: { runnerUnits?: 'refuse' | 'ignore' } = {},
+  ): string[] {
+    const ids = this.sessionTree(sessionId);
+    const list = ids.map(() => '?').join(',');
+    const busy = this.sqlite
+      .prepare(
+        `SELECT 1 FROM agent_sessions WHERE session_id IN (${list}) AND status!='idle'
+         UNION ALL SELECT 1 FROM runs WHERE session_id IN (${list}) AND kind='managed' AND status IN ('created','running','cancelPending')
+         LIMIT 1`,
+      )
+      .get(...ids, ...ids);
+    if (busy || ids.some((id) => running(id)))
+      throw new WorkspaceError(
+        409,
+        'A session in this tree is still working. Stop it before deleting.',
+      );
+    // A runner unit of an idle session is stopped by the caller first; refused here if it is up.
+    const units =
+      options.runnerUnits === 'ignore'
+        ? undefined
+        : this.sqlite
+            .prepare(
+              `SELECT 1 FROM runs WHERE session_id IN (${list}) AND kind='live' AND status IN ('created','running','cancelPending') LIMIT 1`,
+            )
+            .get(...ids);
+    if (units)
+      throw new WorkspaceError(
+        409,
+        'This session is shutting down its runner. Try again when it has stopped.',
+      );
+    return ids;
+  }
+  /** Whether a runner unit has a shutdown queued, so it is exiting and takes no more turns. */
+  hasLiveShutdown(runId: string): boolean {
+    return !!this.sqlite
+      .prepare('SELECT 1 FROM live_commands WHERE run_id=? AND payload=?')
+      .get(runId, SHUTDOWN_PAYLOAD);
+  }
+  /** Withdraws a shutdown the runner has not been sent yet, so a refused delete leaves it running. */
+  withdrawLiveShutdown(runId: string): void {
+    this.sqlite
+      .prepare(
+        'DELETE FROM live_commands WHERE run_id=? AND payload=? AND id > (SELECT command_cursor FROM live_runs WHERE run_id=?)',
+      )
+      .run(runId, SHUTDOWN_PAYLOAD, runId);
+  }
+  /** Live runner units of a session tree whose session is idle: they stay up until stopped. */
+  idleLiveRuns(sessionIds: string[]): LiveRun[] {
+    const list = sessionIds.map(() => '?').join(',');
+    return this.sqlite
+      .prepare(
+        `SELECT l.run_id AS runId, l.incarnation_id AS incarnationId, l.session_id AS sessionId, r.status, r.runtime, l.cwd
+         FROM live_runs l JOIN runs r ON r.id=l.run_id LEFT JOIN agent_sessions a ON a.session_id=l.session_id
+         WHERE l.session_id IN (${list}) AND COALESCE(a.status,'idle')='idle' AND r.status IN ('created','running','cancelPending')`,
+      )
+      .all(...sessionIds) as LiveRun[];
+  }
+  /** The session and its workers, for a session that may be deleted; refuses a worker. */
+  sessionTree(sessionId: string): string[] {
+    const root = this.sqlite
+      .prepare('SELECT parent_session_id AS parentSessionId FROM sessions WHERE id=?')
+      .get(sessionId) as { parentSessionId: string | null } | undefined;
+    if (!root) throw new WorkspaceError(404, 'Session not found');
+    const isWorker = this.sqlite
+      .prepare(
+        'SELECT 1 FROM agent_tasks WHERE worker_session_id=? UNION ALL SELECT 1 FROM agent_task_attempts WHERE worker_session_id=? LIMIT 1',
+      )
+      .get(sessionId, sessionId);
+    if (root.parentSessionId !== null || isWorker)
+      throw new WorkspaceError(
+        409,
+        'This is a worker session. Delete its coordinator to remove it.',
+      );
+    const ids = [sessionId];
+    const seen = new Set(ids);
+    for (let i = 0; i < ids.length; i++) {
+      const children = this.sqlite
+        .prepare(
+          `SELECT id FROM sessions WHERE parent_session_id=?
+           UNION SELECT worker_session_id AS id FROM agent_tasks WHERE coordinator_session_id=?
+           UNION SELECT a.worker_session_id AS id FROM agent_task_attempts a JOIN agent_tasks t ON t.id=a.task_id WHERE t.coordinator_session_id=?`,
+        )
+        .all(ids[i], ids[i], ids[i]) as { id: string }[];
+      for (const { id } of children)
+        if (!seen.has(id)) {
+          seen.add(id);
+          ids.push(id);
+        }
+    }
+    return ids;
+  }
+  /**
+   * Permanently deletes a session tree in one transaction, after the same checks as
+   * `sessionDeletion`, in foreign-key order. Project memory is kept with its session link
+   * cleared; activity tied to the deleted runs, sessions or tasks is removed too. Returns the
+   * deleted session IDs.
+   */
+  deleteSession(sessionId: string, running: (id: string) => boolean): string[] {
+    return this.transaction(() => {
+      const ids = this.sessionDeletion(sessionId, running);
+      const list = ids.map(() => '?').join(',');
+      const taskIds = (
+        this.sqlite
+          .prepare(
+            `SELECT id FROM agent_tasks WHERE coordinator_session_id IN (${list}) OR worker_session_id IN (${list})`,
+          )
+          .all(...ids, ...ids) as { id: string }[]
+      ).map((row) => row.id);
+      const tasks = taskIds.map(() => '?').join(',');
+      const runIds = (
+        this.sqlite.prepare(`SELECT id FROM runs WHERE session_id IN (${list})`).all(...ids) as {
+          id: string;
+        }[]
+      ).map((row) => row.id);
+      const runs = runIds.map(() => '?').join(',');
+      const exec = (sql: string, values: string[]) => this.sqlite.prepare(sql).run(...values);
+      // An answer can point at its question, so the links go before the messages.
+      exec(
+        `UPDATE agent_messages SET in_reply_to=NULL WHERE in_reply_to IN (SELECT id FROM agent_messages WHERE task_id IN (${tasks}))`,
+        taskIds,
+      );
+      exec(`DELETE FROM agent_messages WHERE task_id IN (${tasks})`, taskIds);
+      exec(
+        `DELETE FROM agent_task_attempts WHERE task_id IN (${tasks}) OR worker_session_id IN (${list})`,
+        [...taskIds, ...ids],
+      );
+      exec(`DELETE FROM agent_tasks WHERE id IN (${tasks})`, taskIds);
+      exec(
+        `DELETE FROM runner_events WHERE incarnation_id IN (SELECT id FROM incarnations WHERE run_id IN (${runs}))`,
+        runIds,
+      );
+      for (const table of [
+        'live_tool_calls',
+        'live_commands',
+        'live_runs',
+        'runner_credentials',
+        'managed_runs',
+        'approvals',
+        'incarnations',
+      ])
+        exec(`DELETE FROM ${table} WHERE run_id IN (${runs})`, runIds);
+      // Activity is an audit log, but a deleted session's events go with it. Each row names its
+      // session, coordinator, worker or task in its JSON data.
+      exec(`DELETE FROM activity WHERE run_id IN (${runs})`, runIds);
+      exec(
+        `DELETE FROM activity WHERE json_extract(data,'$.sessionId') IN (${list}) OR json_extract(data,'$.coordinatorSessionId') IN (${list}) OR json_extract(data,'$.workerSessionId') IN (${list}) OR json_extract(data,'$.taskId') IN (${tasks})`,
+        [...ids, ...ids, ...ids, ...taskIds],
+      );
+      exec(`DELETE FROM runs WHERE id IN (${runs})`, runIds);
+      exec(`DELETE FROM agent_items WHERE session_id IN (${list})`, ids);
+      exec(`DELETE FROM agent_token_usage WHERE session_id IN (${list})`, ids);
+      exec(`UPDATE project_memories SET session_id=NULL WHERE session_id IN (${list})`, ids);
+      exec(`DELETE FROM agent_plans WHERE coordinator_session_id IN (${list})`, ids);
+      exec(`DELETE FROM agent_summaries WHERE coordinator_session_id IN (${list})`, ids);
+      exec(`DELETE FROM agent_sessions WHERE session_id IN (${list})`, ids);
+      exec(`DELETE FROM sessions WHERE id IN (${list})`, ids);
+      this.activity('session.deleted', null, { sessions: ids.length });
+      return ids;
     });
   }
   createRun(input: unknown): Run {
@@ -1323,7 +1498,7 @@ export class Store {
       }
       case 'turnEnded': {
         if (session.activeTurnId !== event.turnId) return;
-        if (event.error && event.outcome === 'failed')
+        if (event.error && (event.outcome === 'failed' || event.outcome === 'refused'))
           this.agent.addItem(sessionId, event.turnId, {
             kind: 'notice',
             status: 'failed',
@@ -1338,7 +1513,7 @@ export class Store {
           this.sqlite.prepare("UPDATE approvals SET status='invalidated' WHERE id=?").run(id);
           this.settleLiveApproval(id, 'expired');
         }
-        this.agent.finishTurn(sessionId, event.outcome, event.error);
+        this.agent.finishTurn(sessionId, event.outcome, event.error, event.usage);
         effect.snapshot = true;
         effect.status = 'idle';
         effect.turnEnded = { outcome: event.outcome, error: event.error };
@@ -1508,7 +1683,11 @@ export class Store {
       agents: this.agent.summaries(),
       agentConfigs: this.orchestration.listing(),
       projectAgentSettings: this.orchestration.allProjectSettings(),
+      agentTeams: this.orchestration.teams(),
+      plans: this.orchestration.plans(),
+      memories: this.orchestration.memories(),
       tasks: this.orchestration.tasks(),
+      tokenUsage: this.agent.tokenUsage(),
     }));
   }
 }

@@ -76,15 +76,62 @@ export interface LiveTurnOptions {
   effort?: string | null;
   tools?: LiveTool[];
   restrictions?: LiveRestrictions | null;
+  /**
+   * A skill the person picked. Runtimes refuse the turn unless the skill is loaded for `cwd`
+   * under exactly this name and path; no fallback to a same-named skill.
+   */
+  skill?: LiveSkill | null;
   /** Native thread to resume; null starts a new one. */
   threadId: string | null;
   instructions: string;
   signal: AbortSignal;
   handlers: LiveHandlers;
 }
+export interface LiveSkill {
+  name: string;
+  /** The SKILL.md path the engine scanned. */
+  path: string;
+}
+/** A picked skill the runtime does not offer; thrown by the gates, reported as `refused`. */
+export class SkillRefusedError extends Error {}
+/** Rejects when `signal` aborts, so a stopped turn never waits on a slow runtime answer. */
+export function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error('Stopped'));
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(new Error('Stopped'));
+    signal.addEventListener('abort', stop, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', stop);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', stop);
+        reject(error);
+      },
+    );
+  });
+}
+/**
+ * Normalized token counts: `input` is fresh input only (cached tokens excluded). `turn` is this
+ * turn alone; `thread` is the thread's cumulative total, which the store turns into a delta.
+ */
+export interface LiveTokenUsage {
+  scope: 'turn' | 'thread';
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+/** A count from a runtime, as a safe non-negative integer. */
+export function tokenCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
 export interface LiveTurnResult {
-  status: 'completed' | 'interrupted' | 'failed';
+  status: 'completed' | 'interrupted' | 'failed' | 'refused';
   error: string | null;
+  /** Absent when the runtime reported none (for example a stopped Claude turn). */
+  usage?: LiveTokenUsage;
 }
 export interface LiveAgent {
   turn: (options: LiveTurnOptions) => Promise<LiveTurnResult>;

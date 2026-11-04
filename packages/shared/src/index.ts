@@ -1,9 +1,22 @@
 import { z } from 'zod';
-import type { AgentListing, AgentSummary, AgentTask, ProjectAgentSettings } from './agent.js';
+import type {
+  AgentListing,
+  AgentPlan,
+  AgentSummary,
+  AgentTask,
+  AgentTeam,
+  ProjectAgentSettings,
+  ProjectMemory,
+  TokenUsageBucket,
+} from './agent.js';
 
 export * from './agent.js';
 export * from './chat.js';
+export * from './coordinator.js';
 export * from './live.js';
+export * from './mail.js';
+export * from './skills.js';
+export * from './text.js';
 export * from './tools.js';
 
 export const MAX_BODY_BYTES = 64 * 1024;
@@ -51,15 +64,22 @@ export const projectUpdateInput = z
     instructions: projectSettings.instructions.removeDefault(),
   })
   .strict();
-/** Per-workstation look: a token theme plus a colour mode. Space is dark only. */
+/**
+ * Per-workstation look: a token theme plus a colour mode. Space is dark only.
+ * `warm` was the theme's id before it was renamed `zen`. Stored settings and an older open tab can
+ * still send it, so it is read and written as `zen` and the mode is kept.
+ */
 export const appearanceInput = z
   .object({
-    theme: z.enum(['warm', 'editorial', 'space']),
+    theme: z.preprocess(
+      (value) => (value === 'warm' ? 'zen' : value),
+      z.enum(['zen', 'editorial', 'space']),
+    ),
     mode: z.enum(['system', 'light', 'dark']),
   })
   .strict();
 export type Appearance = z.output<typeof appearanceInput>;
-export const DEFAULT_APPEARANCE: Appearance = { theme: 'warm', mode: 'system' };
+export const DEFAULT_APPEARANCE: Appearance = { theme: 'zen', mode: 'system' };
 export const sessionInput = z.object({ projectId: z.string().uuid(), title: text }).strict();
 export const runtimeSchema = z.enum(['claude', 'codex']);
 export const runInput = z.object({ sessionId: z.string().uuid(), runtime: runtimeSchema }).strict();
@@ -237,12 +257,19 @@ export interface WorkspaceState {
   agents?: AgentSummary[];
   agentConfigs?: AgentListing[];
   projectAgentSettings?: ProjectAgentSettings[];
+  agentTeams?: AgentTeam[];
+  plans?: AgentPlan[];
+  memories?: ProjectMemory[];
   tasks?: AgentTask[];
+  /** Last 31 days of agent turn usage; absent from older engines. */
+  tokenUsage?: TokenUsageBucket[];
 }
 export class WorkspaceError extends Error {
   constructor(
     public readonly status: 400 | 401 | 403 | 404 | 409 | 413 | 503,
     message: string,
+    /** A stable code the client can branch on without matching the message. */
+    public readonly code?: string,
   ) {
     super(message);
   }

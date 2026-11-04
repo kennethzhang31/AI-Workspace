@@ -3,18 +3,39 @@
  * Three layouts (Star, Solar, Lanes) edit the project's default team and show a coordinated
  * session's tasks live; a compact card summarises a session's own team in its details.
  */
+
 import type {
   AgentListing,
+  AgentPlan,
   AgentRuntime,
   AgentSession,
   AgentTask,
+  AgentTeam,
   NeedsYouItem,
   Project,
   ProjectAgentSettings,
+  ProjectMemory,
   TaskOverlap,
   WorkspaceState,
 } from '@ai-workspace/shared';
+import {
+  AGENT_FILE_LIMITS,
+  buildCoordinatorPrompt,
+  effectiveRole,
+  ORCHESTRATION_LIMITS,
+  ORCHESTRATOR_PRESETS,
+} from '@ai-workspace/shared';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  ArrowLeft,
+  Check,
+  Circle,
+  Maximize2,
+  Pencil,
+  Plus,
+  Star,
+  TriangleAlert,
+} from 'lucide-react';
 import {
   type DragEvent,
   type RefObject,
@@ -27,11 +48,14 @@ import {
 import type { createApi } from './api';
 import { Button } from './button';
 import { Modal } from './modal';
-import { agentSettingsFor, TaskBoard } from './orchestration';
+import { agentSettingsFor, ROLE_LABEL, RoleSetup, TaskBoard } from './orchestration';
+import { AgentsStage } from './stage';
 import './team.css';
 
 type Api = ReturnType<typeof createApi>;
 const message = (error: unknown) => (error instanceof Error ? error.message : 'Request failed.');
+/** Line icons beside text; the icon is decorative, the text carries the meaning. */
+const ICON = { size: 16, strokeWidth: 1.5, className: 'ui-icon', 'aria-hidden': true } as const;
 
 type Runtime = AgentRuntime;
 type Agent = AgentListing;
@@ -53,6 +77,9 @@ interface Task {
   approval: string | null;
   approvalItemId: string | null;
   summary: string | null;
+  /** The task this one waits for before it starts, by title. */
+  waitingFor: string | null;
+  contract: boolean;
 }
 interface Pulse {
   id: number;
@@ -74,19 +101,20 @@ const STATUS_LABEL: Record<TaskStatus, string> = {
   queued: 'Starting',
   running: 'Working',
   awaiting: 'Waiting for your approval',
+  reported: 'In review',
   completed: 'Completed',
   failed: 'Failed',
   cancelled: 'Cancelled',
   interrupted: 'Interrupted',
 };
+/** A task's status, saying what it waits for while it waits to start. */
+const statusLabel = (t: Task) =>
+  t.waitingFor
+    ? `Waiting for ${t.waitingFor}`
+    : `${STATUS_LABEL[t.status]}${t.contract ? ' · contract' : ''}`;
 function changes(saved: Team, team: Team, agentName: (id: string) => string): string[] {
   const out: string[] = [];
-  if (saved.coordinator?.configId !== team.coordinator?.configId)
-    out.push(
-      `Coordinator → ${team.coordinator ? agentName(team.coordinator.configId) : 'first Claude agent'}`,
-    );
-  else if ((saved.coordinator?.note ?? '') !== (team.coordinator?.note ?? ''))
-    out.push('Coordinator note edited');
+  if (saved.instructions !== team.instructions) out.push('Coordinator instructions edited');
   for (const w of team.workers) {
     const before = saved.workers.find((s) => s.configId === w.configId);
     if (!before) out.push(`+ ${agentName(w.configId)}`);
@@ -100,7 +128,13 @@ function changes(saved: Team, team: Team, agentName: (id: string) => string): st
       `Default → ${team.defaultWorkerConfigId ? agentName(team.defaultWorkerConfigId) : 'none'}`,
     );
   if (saved.permission !== team.permission) out.push(`Permission → ${team.permission}`);
-  for (const key of ['maxActiveWorkers', 'maxTasks', 'maxTurnsPerTask'] as const)
+  for (const key of [
+    'maxActiveWorkers',
+    'maxTasks',
+    'maxTurnsPerTask',
+    'maxRevisions',
+    'maxStalls',
+  ] as const)
     if (saved[key] !== team[key]) out.push(`${key} ${saved[key]} → ${team[key]}`);
   return out;
 }
@@ -113,9 +147,12 @@ const strip = ({ projectId: _, updatedAt: __, ...team }: ProjectAgentSettings): 
 
 interface TeamModelOptions {
   api: Api;
-  project: Project;
+  /** Absent when editing a shared team from the Agents page. */
+  project?: Project;
   configs: AgentListing[];
   settings: ProjectAgentSettings;
+  /** The project's memory notes; approved ones go into the coordinator prompt. */
+  memories?: ProjectMemory[];
   /** Delegated tasks in scope: one coordinated session's, or the project's. */
   tasks: AgentTask[];
   overlaps?: TaskOverlap[];
@@ -124,16 +161,21 @@ interface TeamModelOptions {
   openSession: (sessionId: string, view?: 'diff') => void;
   openTeam: () => void;
   onSaved?: () => void;
+  /** The live coordinator's runtime, for the diagram's mark; unknown before a session starts. */
+  coordinatorRuntime?: Runtime | null;
+  /** Saves the draft somewhere other than the project's settings, as a shared team does. */
+  persist?: (team: Team) => Promise<unknown>;
 }
 
 /** The saved team, an editable draft of it, and its tasks with their pending approvals. */
 export function useTeamModel(options: TeamModelOptions) {
   const { api, project, configs } = options;
+  const library = !!options.persist;
   const client = useQueryClient();
   const saved = useMemo(() => strip(options.settings), [options.settings]);
   const [team, setTeam] = useState<Team>(saved);
   // biome-ignore lint/correctness/useExhaustiveDependencies: A saved revision replaces the draft.
-  useEffect(() => setTeam(saved), [options.settings.updatedAt, project.id]);
+  useEffect(() => setTeam(saved), [options.settings.updatedAt, project?.id]);
   const [selection, select] = useState<Selection>(null);
   const [toast, setToast] = useState('');
   useEffect(() => {
@@ -148,6 +190,8 @@ export function useTeamModel(options: TeamModelOptions) {
     queryKey: ['needs', scopeKey],
     queryFn: ({ signal }) => api.needs(options.needsScope, signal),
     refetchInterval: 2000,
+    // A shared team has no tasks or approvals of its own.
+    enabled: !library,
   });
   const approvals = new Map<string, Extract<NeedsYouItem, { kind: 'approval' }>['item']>();
   for (const item of needs.data?.items ?? [])
@@ -169,6 +213,10 @@ export function useTeamModel(options: TeamModelOptions) {
       approval: approval ? approval.text || approval.detail || 'Approval' : null,
       approvalItemId: approval?.id ?? null,
       summary: task.summary,
+      waitingFor: task.blockedBy
+        ? (options.tasks.find((other) => other.id === task.blockedBy)?.title ?? 'another task')
+        : null,
+      contract: task.contract,
     };
   });
 
@@ -212,18 +260,29 @@ export function useTeamModel(options: TeamModelOptions) {
   const addWorker = (id: string) => {
     if (!usable(id)) return;
     if (team.workers.some((w) => w.configId === id))
-      return setToast(`${agentName(id)} is already on the team.`);
-    setTeam((t) => ({
-      ...t,
-      workers: [...t.workers, { configId: id, note: '' }],
-      defaultWorkerConfigId: t.defaultWorkerConfigId ?? id,
-    }));
+      return setToast(`${agentName(id)} is already on the team`);
+    // A team has one reviewer: a new one takes the old one's place.
+    const replaced =
+      agent(id)?.role === 'reviewer'
+        ? team.workers.find((w) => agent(w.configId)?.role === 'reviewer')
+        : undefined;
+    if (replaced)
+      setToast(`${agentName(id)} replaces ${agentName(replaced.configId)} as the team's reviewer.`);
+    setTeam((t) => {
+      const workers = [
+        ...t.workers.filter((w) => w.configId !== replaced?.configId),
+        { configId: id, note: '' },
+      ];
+      return {
+        ...t,
+        workers,
+        defaultWorkerConfigId:
+          t.defaultWorkerConfigId && t.defaultWorkerConfigId !== replaced?.configId
+            ? t.defaultWorkerConfigId
+            : id,
+      };
+    });
     select({ kind: 'member', id });
-  };
-  const setCoordinator = (id: string) => {
-    if (!usable(id)) return;
-    setTeam((t) => ({ ...t, coordinator: { configId: id, note: t.coordinator?.note ?? '' } }));
-    select({ kind: 'coordinator' });
   };
   const removeWorker = (id: string) =>
     setTeam((t) => {
@@ -252,8 +311,12 @@ export function useTeamModel(options: TeamModelOptions) {
       const id = event.dataTransfer.getData(DRAG);
       if (target === 'worker')
         setToast("Workers can't delegate (depth 1). Drop it on open space to add a worker.");
-      else if (target === 'coordinator') setCoordinator(id);
-      else addWorker(id);
+      else {
+        // The coordinator is built in, so an agent dropped on it joins as a worker.
+        if (target === 'coordinator')
+          setToast('The coordinator is built in; the agent was added as a worker');
+        addWorker(id);
+      }
     },
   });
 
@@ -271,6 +334,13 @@ export function useTeamModel(options: TeamModelOptions) {
     workers: [...saved.workers, ...extra.map((configId) => ({ configId, note: '' }))],
   };
   return {
+    api: options.api,
+    library,
+    projectInstructions: project?.instructions ?? '',
+    projectMemory: (options.memories ?? [])
+      .filter((note) => note.status === 'approved')
+      .map((note) => ({ body: note.body, date: note.updatedAt.slice(0, 10) })),
+    coordinatorRuntime: options.coordinatorRuntime ?? null,
     team,
     saved,
     liveTeam,
@@ -291,20 +361,24 @@ export function useTeamModel(options: TeamModelOptions) {
     setToast,
     dropOn,
     addWorker,
-    setCoordinator,
     removeWorker,
     setTeam,
     makeDefault: (id: string) => setTeam((t) => ({ ...t, defaultWorkerConfigId: id })),
-    setNote: (id: 'coordinator' | string, note: string) =>
-      setTeam((t) =>
-        id === 'coordinator'
-          ? { ...t, coordinator: t.coordinator && { ...t.coordinator, note } }
-          : { ...t, workers: t.workers.map((w) => (w.configId === id ? { ...w, note } : w)) },
-      ),
+    setNote: (id: string, note: string) =>
+      setTeam((t) => ({
+        ...t,
+        workers: t.workers.map((w) => (w.configId === id ? { ...w, note } : w)),
+      })),
     save: async () => {
       try {
-        await api.saveAgentSettings(project.id, team);
-        setToast('Team saved. New coordinated sessions use it.');
+        await (
+          options.persist ?? ((draft: Team) => api.saveAgentSettings(project?.id ?? '', draft))
+        )(team);
+        setToast(
+          library || team.teamId
+            ? 'Team saved. New sessions in every project using it pick it up.'
+            : 'Team saved. New coordinated sessions use it.',
+        );
         options.onSaved?.();
       } catch (cause) {
         setToast(message(cause));
@@ -334,20 +408,31 @@ type P = ReturnType<typeof useTeamModel>;
 // ---------------------------------------------------------------------------------------------
 // Shared pieces: nodes, library, inspector, edges.
 
-function RuntimeMark({ runtime }: { runtime: Runtime }) {
+const roleText = (a: Agent) => (a.role ? ROLE_LABEL[a.role] : 'No role (implementer)');
+/** The runtime's readout: its model and effort, marked with the runtime's colour. */
+function AgentMeta({ agent }: { agent: Agent | undefined }) {
+  if (!agent) return null;
   return (
-    <span
-      className={`pt-runtime ${runtime}`}
-      title={runtime === 'claude' ? 'Claude Code' : 'Codex'}
-    >
-      {runtime === 'claude' ? 'C' : 'X'}
+    <span className="pt-meta">
+      <span
+        className="runtime-mark"
+        data-runtime={agent.runtime}
+        title={agent.runtime === 'claude' ? 'Claude Code' : 'Codex'}
+      >
+        {[
+          agent.runtime === 'claude' ? 'Claude' : 'Codex',
+          agent.model || 'default model',
+          agent.effort,
+        ]
+          .filter(Boolean)
+          .join(' · ')}
+      </span>
+      <span className="pt-role">{roleText(agent)}</span>
     </span>
   );
 }
-const meta = (a: Agent) =>
-  [a.runtime === 'claude' ? 'Claude' : 'Codex', a.model || 'default model', a.effort]
-    .filter(Boolean)
-    .join(' · ');
+/** A broken agent file's warning, with its status and reason. */
+const brokenText = (agent: Agent) => `${agent.status}: ${agent.description}`;
 
 function AgentNode({
   p,
@@ -360,11 +445,12 @@ function AgentNode({
   slot: 'coordinator' | 'worker';
   compact?: boolean;
 }) {
-  const agent = configId ? p.agent(configId) : undefined;
-  const member =
+  // The coordinator is built in: it has no agent file, only the team's instructions.
+  const agent = slot === 'worker' && configId ? p.agent(configId) : undefined;
+  const note =
     slot === 'coordinator'
-      ? p.team.coordinator
-      : p.team.workers.find((w) => w.configId === configId);
+      ? p.team.instructions
+      : p.team.workers.find((w) => w.configId === configId)?.note;
   const nodeId = slot === 'coordinator' ? 'coordinator' : `member-${configId}`;
   const selected =
     slot === 'coordinator'
@@ -390,22 +476,37 @@ function AgentNode({
       {...p.dropOn(slot === 'coordinator' ? 'coordinator' : 'worker')}
     >
       <span className="pt-node-head">
-        {agent && <RuntimeMark runtime={agent.runtime} />}
-        <strong>{agent?.name ?? 'First Claude agent'}</strong>
-        {slot === 'coordinator' && !compact && <span className="pt-tag">Coordinator</span>}
+        <strong>{slot === 'coordinator' ? 'Coordinator' : (agent?.name ?? configId)}</strong>
+        {slot === 'coordinator' && !compact && <span className="pt-tag">Built in</span>}
         {slot === 'worker' && p.team.defaultWorkerConfigId === configId && (
-          <span className="pt-tag" title="Default worker">
-            ★
+          <span className="pt-default" title="Default worker">
+            <Star {...ICON} />
+            <span className="visually-hidden">Default worker</span>
           </span>
         )}
       </span>
+      {!compact && slot === 'coordinator' && (
+        <span className="pt-node-meta">Read-only · runs on the model you pick</span>
+      )}
       {!compact && agent && (
         <span className="pt-node-meta">
-          {agent.status === 'ok' ? meta(agent) : `⚠ ${agent.status}: ${agent.description}`}
+          {agent.status === 'ok' ? (
+            <AgentMeta agent={agent} />
+          ) : (
+            <>
+              <TriangleAlert {...ICON} />
+              {brokenText(agent)}
+            </>
+          )}
         </span>
       )}
       <span className="pt-node-foot">
-        {member?.note && <span title={member.note}>✎ note</span>}
+        {note && (
+          <span title={note}>
+            <Pencil {...ICON} />
+            {slot === 'coordinator' ? 'instructions' : 'note'}
+          </span>
+        )}
         {slot === 'worker' && running > 0 && <span>{running} active</span>}
       </span>
     </button>
@@ -434,7 +535,13 @@ function TaskNode({ p, t }: { p: P; t: Task }) {
         <strong>{t.title}</strong>
       </span>
       <span className="pt-node-meta">
-        {STATUS_LABEL[t.status]} · {t.turns} turns{overlap ? ' · ⚠ overlap' : ''}
+        {statusLabel(t)} · {t.turns} turns
+        {overlap && (
+          <span className="pt-node-flag">
+            <TriangleAlert {...ICON} />
+            overlap
+          </span>
+        )}
       </span>
       {t.openQuestion ? (
         <span className="pt-task-msg ask">? {t.openQuestion}</span>
@@ -459,7 +566,6 @@ function YouNode({ p }: { p: P }) {
       onClick={() => p.select({ kind: 'you' })}
     >
       <span className="pt-node-head">
-        <span className="pt-runtime you">●</span>
         <strong>You</strong>
       </span>
       <span className="pt-node-meta">
@@ -480,8 +586,12 @@ function CapsBand({ p }: { p: P }) {
       className={`pt-caps ${p.selection?.kind === 'caps' ? 'selected' : ''}`}
       onClick={() => p.select({ kind: 'caps' })}
     >
-      {t.permission} · {p.active}/{t.maxActiveWorkers} active · {t.maxTasks} tasks ·{' '}
-      {t.maxTurnsPerTask} turns
+      <span>{t.permission}</span>
+      <span>
+        {p.active}/{t.maxActiveWorkers} active
+      </span>
+      <span>{t.maxTasks} tasks</span>
+      <span>{t.maxTurnsPerTask} turns</span>
     </button>
   );
 }
@@ -490,17 +600,12 @@ function Library({ p, layout }: { p: P; layout: 'column' | 'tray' | 'list' }) {
   return (
     <section className={`pt-library ${layout}`} aria-label="Agent library">
       <h3>Library</h3>
-      <p className="fine">Drag onto the coordinator or into the team, or click to choose.</p>
+      <p className="fine">Drag into the team or click to choose</p>
       <ul>
         {p.agents
           .filter((a) => a.status !== 'missing')
           .map((a) => {
-            const role =
-              p.team.coordinator?.configId === a.id
-                ? 'Coordinator'
-                : p.team.workers.some((w) => w.configId === a.id)
-                  ? 'On team'
-                  : null;
+            const role = p.team.workers.some((w) => w.configId === a.id) ? 'On team' : null;
             return (
               <li key={a.id}>
                 <button
@@ -512,11 +617,17 @@ function Library({ p, layout }: { p: P; layout: 'column' | 'tray' | 'list' }) {
                   }`}
                   onClick={() => p.select({ kind: 'library', id: a.id })}
                 >
-                  <RuntimeMark runtime={a.runtime} />
                   <span>
                     <strong>{a.name}</strong>
                     <span className="pt-node-meta">
-                      {a.status === 'ok' ? meta(a) : `⚠ ${a.status}`}
+                      {a.status === 'ok' ? (
+                        <AgentMeta agent={a} />
+                      ) : (
+                        <>
+                          <TriangleAlert {...ICON} />
+                          {a.status}
+                        </>
+                      )}
                     </span>
                   </span>
                   {role && <span className="pt-tag">{role}</span>}
@@ -530,13 +641,6 @@ function Library({ p, layout }: { p: P; layout: 'column' | 'tray' | 'list' }) {
                     >
                       Add as worker
                     </button>
-                    <button
-                      type="button"
-                      className="quiet-action"
-                      onClick={() => p.setCoordinator(a.id)}
-                    >
-                      Make coordinator
-                    </button>
                   </span>
                 )}
               </li>
@@ -544,6 +648,125 @@ function Library({ p, layout }: { p: P; layout: 'column' | 'tray' | 'list' }) {
           })}
       </ul>
     </section>
+  );
+}
+
+/** The prompt a new session would start with, from the unsaved draft. */
+function CoordinatorPreview({ p }: { p: P }) {
+  const guidance = useQuery({
+    queryKey: ['coordinator-guidance'],
+    queryFn: ({ signal }) => p.api.coordinatorGuidance(signal),
+  });
+  const usable = p.agents.filter((a) => a.status === 'ok');
+  // An empty team lets the coordinator use every usable agent, as the engine does.
+  const ids = p.team.workers.length
+    ? p.team.workers.map((w) => w.configId)
+    : usable.map((a) => a.id);
+  const prompt = buildCoordinatorPrompt({
+    workers: ids.map((id) => {
+      const a = p.agent(id);
+      return {
+        id,
+        name: a?.name ?? id,
+        role: effectiveRole(a ?? {}),
+        useFor: a?.useFor || a?.description || '',
+        runtime: a?.runtime ?? 'claude',
+        model: a?.model ?? '',
+        effort: a?.effort ?? '',
+        note: p.team.workers.find((w) => w.configId === id)?.note ?? '',
+        usable: a?.status === 'ok',
+      };
+    }),
+    defaultWorkerId: p.team.defaultWorkerConfigId ?? ids[0] ?? null,
+    permission: p.team.permission,
+    maxActiveWorkers: p.team.maxActiveWorkers,
+    maxTasks: p.team.maxTasks,
+    maxTurnsPerTask: p.team.maxTurnsPerTask,
+    maxRevisions: p.team.maxRevisions,
+    coordinatorGuidance: guidance.data?.body,
+    teamInstructions: p.team.instructions,
+    projectInstructions: p.projectInstructions,
+    memory: p.projectMemory,
+  });
+  const missing = p.team.workers.filter((w) => {
+    const a = p.agent(w.configId);
+    return a && !a.useFor && !a.description;
+  });
+  return (
+    <details className="pt-preview">
+      <summary>Generated instructions</summary>
+      {missing.length > 0 && (
+        <p className="fine error">
+          {`No "Use for" or description on ${missing.map((w) => p.agentName(w.configId)).join(', ')}; the coordinator cannot tell what ${missing.length === 1 ? 'it is' : 'they are'} for.`}
+        </p>
+      )}
+      <pre className="mono">{prompt}</pre>
+      <p className="fine">
+        Generated when a session starts. Running sessions keep the prompt they started with.
+      </p>
+    </details>
+  );
+}
+
+/** The team's coordinator instructions, with presets that toggle a paragraph in or out. */
+function CoordinatorInstructions({
+  value,
+  editing,
+  onChange,
+}: {
+  value: string;
+  editing: boolean;
+  onChange: (value: string) => void;
+}) {
+  const paragraphs = value.split(/\n{2,}/).map((part) => part.trim());
+  const toggle = (text: string) =>
+    onChange(
+      (paragraphs.includes(text)
+        ? paragraphs.filter((part) => part !== text)
+        : [...paragraphs.filter(Boolean), text]
+      ).join('\n\n'),
+    );
+  const over = value.length > AGENT_FILE_LIMITS.instructionsChars;
+  return (
+    <div className="pt-instructions">
+      <label className="pt-field">
+        Coordinator instructions
+        <textarea
+          rows={7}
+          value={value}
+          disabled={!editing}
+          aria-describedby="pt-instructions-help"
+          aria-invalid={over || undefined}
+          placeholder="How this coordinator should plan, delegate and review"
+          onChange={(event) => onChange(event.target.value)}
+        />
+      </label>
+      <p id="pt-instructions-help" className={`fine ${over ? 'error' : ''}`}>
+        Added to the coordinator's prompt after the generated team roster. {value.length}/
+        {AGENT_FILE_LIMITS.instructionsChars}
+      </p>
+      {editing && (
+        <fieldset className="pt-presets">
+          <legend className="fine">Presets</legend>
+          {ORCHESTRATOR_PRESETS.map((preset) => {
+            const on = paragraphs.includes(preset.text);
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                className={`pt-preset ${on ? 'on' : ''}`}
+                aria-pressed={on}
+                title={preset.text}
+                onClick={() => toggle(preset.text)}
+              >
+                {on ? <Check {...ICON} /> : <Plus {...ICON} />}
+                {preset.name}
+              </button>
+            );
+          })}
+        </fieldset>
+      )}
+    </div>
   );
 }
 
@@ -564,60 +787,70 @@ function InspectorBody({ p, mode }: { p: P; mode: Mode }) {
     if (!a) return null;
     return (
       <>
-        <h3>
-          <RuntimeMark runtime={a.runtime} /> {a.name}
-        </h3>
-        <p className="fine">{meta(a)}</p>
+        <h3>{a.name}</h3>
+        <AgentMeta agent={a} />
         <p>{a.description}</p>
         {a.status === 'ok' ? (
           <div className="pt-actions">
             <Button variant="secondary" onClick={() => p.addWorker(a.id)}>
               Add as worker
             </Button>
-            <Button variant="secondary" onClick={() => p.setCoordinator(a.id)}>
-              Make coordinator
-            </Button>
           </div>
         ) : (
           <p className="error">This file is {a.status}; it cannot be selected or started.</p>
         )}
-        <p className="fine">Edit agent files on the Agents page.</p>
+        <p className="fine">Edit agent files on the Agents page</p>
       </>
     );
   }
-  if (s.kind === 'coordinator' || s.kind === 'member') {
-    const id = s.kind === 'coordinator' ? (p.team.coordinator?.configId ?? null) : s.id;
-    const a = id ? p.agent(id) : undefined;
-    const member =
-      s.kind === 'coordinator' ? p.team.coordinator : p.team.workers.find((w) => w.configId === id);
+  if (s.kind === 'coordinator')
+    return (
+      <>
+        <h3>Coordinator</h3>
+        <p className="fine">
+          Built in · read-only, has delegation tools · runs on the runtime and model picked when a
+          session starts
+        </p>
+        <CoordinatorInstructions
+          value={p.team.instructions}
+          editing={editing}
+          onChange={(instructions) => p.setTeam((t) => ({ ...t, instructions }))}
+        />
+        {editing && <CoordinatorPreview p={p} />}
+        {!editing && p.coordinatorSessionId && (
+          <div className="pt-actions">
+            <Button variant="secondary" onClick={() => p.openSession(p.coordinatorSessionId ?? '')}>
+              Open coordinator
+            </Button>
+          </div>
+        )}
+      </>
+    );
+  if (s.kind === 'member') {
+    const id = s.id;
+    const a = p.agent(id);
+    const member = p.team.workers.find((w) => w.configId === id);
     const tasks = p.tasks.filter((t) => t.configId === id);
     return (
       <>
-        <h3>
-          {a && <RuntimeMark runtime={a.runtime} />} {a?.name ?? 'First Claude agent'}
-        </h3>
-        <p className="fine">
-          {s.kind === 'coordinator'
-            ? 'Coordinator · read-only, has delegation tools'
-            : 'Worker · depth 1, reports upward only'}
-          {a ? ` · ${meta(a)}` : ''}
-        </p>
+        <h3>{a?.name ?? id}</h3>
+        {a && <AgentMeta agent={a} />}
+        <p className="fine">Worker · depth 1, reports upward only</p>
         {a && a.status !== 'ok' && (
           <p className="error">
-            ⚠ {a.status}: {a.description}
+            <TriangleAlert {...ICON} />
+            {a.status}: {a.description}
           </p>
         )}
         {member && (
           <label className="pt-field">
-            Note for this project
+            {p.library ? 'Note for this team' : 'Note for this project'}
             <textarea
               rows={2}
               value={member.note}
               disabled={!editing}
               placeholder="Project-specific additions to its prompt"
-              onChange={(event) =>
-                p.setNote(s.kind === 'coordinator' ? 'coordinator' : s.id, event.target.value)
-              }
+              onChange={(event) => p.setNote(s.id, event.target.value)}
             />
           </label>
         )}
@@ -639,13 +872,6 @@ function InspectorBody({ p, mode }: { p: P; mode: Mode }) {
             </Button>
           </div>
         )}
-        {!editing && s.kind === 'coordinator' && p.coordinatorSessionId && (
-          <div className="pt-actions">
-            <Button variant="secondary" onClick={() => p.openSession(p.coordinatorSessionId ?? '')}>
-              Open coordinator
-            </Button>
-          </div>
-        )}
         {!editing && s.kind === 'member' && (
           <ul className="pt-mini-list">
             {tasks.map((t) => (
@@ -657,10 +883,10 @@ function InspectorBody({ p, mode }: { p: P; mode: Mode }) {
                 >
                   {t.title}
                 </button>{' '}
-                <span className="fine">{STATUS_LABEL[t.status]}</span>
+                <span className="fine">{statusLabel(t)}</span>
               </li>
             ))}
-            {!tasks.length && <li className="fine">No tasks on this agent.</li>}
+            {!tasks.length && <li className="fine">No tasks on this agent</li>}
           </ul>
         )}
       </>
@@ -668,6 +894,13 @@ function InspectorBody({ p, mode }: { p: P; mode: Mode }) {
   }
   if (s.kind === 'caps') {
     const t = p.team;
+    if (p.library)
+      return (
+        <>
+          <h3>Permission and caps</h3>
+          <p className="fine">Set per project, on each project's Team page</p>
+        </>
+      );
     return (
       <>
         <h3>Permission and caps</h3>
@@ -689,6 +922,8 @@ function InspectorBody({ p, mode }: { p: P; mode: Mode }) {
             ['maxActiveWorkers', 'Active workers', 6],
             ['maxTasks', 'Tasks per coordinator', 32],
             ['maxTurnsPerTask', 'Turns per task', 100],
+            ['maxRevisions', 'Fix rounds before it comes to you', 10],
+            ['maxStalls', 'Wakes without progress before pausing', 10],
           ] as const
         ).map(([key, label, max]) => (
           <label key={key} className="pt-field">
@@ -697,7 +932,7 @@ function InspectorBody({ p, mode }: { p: P; mode: Mode }) {
               type="number"
               min={1}
               max={max}
-              value={t[key]}
+              value={t[key] ?? 3}
               disabled={!editing}
               onChange={(event) =>
                 p.setTeam({ ...t, [key]: Math.max(1, Math.min(max, Number(event.target.value))) })
@@ -717,7 +952,7 @@ function InspectorBody({ p, mode }: { p: P; mode: Mode }) {
           Approvals go straight from a worker to you. The coordinator only sees “waiting for your
           approval” and never gets these controls.
         </p>
-        {!waiting.length && <p className="fine">Nothing waiting.</p>}
+        {!waiting.length && <p className="fine">Nothing waiting</p>}
         {waiting.map((t) => (
           <ApprovalCard key={t.id} p={p} t={t} />
         ))}
@@ -733,7 +968,7 @@ function InspectorBody({ p, mode }: { p: P; mode: Mode }) {
         <span className={`pt-dot ${t.status}`} /> {t.title}
       </h3>
       <p className="fine">
-        {STATUS_LABEL[t.status]} · {p.agentName(t.configId)} · {t.turns} turns
+        {statusLabel(t)} · {p.agentName(t.configId)} · {t.turns} turns
         {t.branch ? ` · ${t.branch}` : ''}
       </p>
       {t.approval && <ApprovalCard p={p} t={t} />}
@@ -748,7 +983,7 @@ function InspectorBody({ p, mode }: { p: P; mode: Mode }) {
       {t.files.length > 0 && <p className="fine mono">{t.files.join(', ')}</p>}
       {shared.map((o) => (
         <p key={o.file} className="pt-overlap-note fine">
-          ⚠ <span className="mono">{o.file}</span> also changed by{' '}
+          <TriangleAlert {...ICON} /> <span className="mono">{o.file}</span> also changed by{' '}
           {o.ids
             .filter((id) => id !== t.id)
             .map((id) => p.tasks.find((x) => x.id === id)?.title)
@@ -976,7 +1211,7 @@ function VariantA({ p, mode }: { p: P; mode: Mode }) {
           <CapsBand p={p} />
         </div>
         <div className="pt-a-top">
-          <AgentNode p={p} configId={team.coordinator?.configId ?? null} slot="coordinator" />
+          <AgentNode p={p} configId={null} slot="coordinator" />
           <YouNode p={p} />
         </div>
         <div className="pt-a-workers" {...(mode === 'team' ? p.dropOn('workers') : {})}>
@@ -986,10 +1221,8 @@ function VariantA({ p, mode }: { p: P; mode: Mode }) {
                 <AgentNode p={p} configId={w.configId} slot="worker" />
               ) : (
                 <p className="pt-col-label">
-                  {p.agent(w.configId) && (
-                    <RuntimeMark runtime={p.agent(w.configId)?.runtime ?? 'claude'} />
-                  )}{' '}
                   {p.agentName(w.configId)}
+                  <AgentMeta agent={p.agent(w.configId)} />
                 </p>
               )}
               {mode === 'live' &&
@@ -1233,21 +1466,17 @@ function VariantB({ p, mode }: { p: P; mode: Mode }) {
             type="button"
             className={`pt-sun ${p.selection?.kind === 'coordinator' ? 'selected' : ''}`}
             style={{ left: cx, top: cy }}
-            aria-label={`Coordinator: ${team.coordinator ? p.agentName(team.coordinator.configId) : 'first Claude agent'}`}
+            aria-label="Coordinator (built in)"
             onClick={() => p.select({ kind: 'coordinator' })}
             {...p.dropOn('coordinator')}
           >
             <span className="pt-sun-core" aria-hidden="true">
-              {team.coordinator && p.agent(team.coordinator.configId)?.runtime === 'codex'
-                ? 'X'
-                : 'C'}
+              {p.coordinatorRuntime === 'codex' ? 'X' : 'C'}
             </span>
             <span className="pt-body-label">
-              <strong>
-                {team.coordinator ? p.agentName(team.coordinator.configId) : 'First Claude agent'}
-              </strong>
+              <strong>Coordinator</strong>
               <span>
-                Coordinator
+                Built in
                 {mode === 'live' ? ` · ${p.active}/${team.maxActiveWorkers} active` : ''}
               </span>
             </span>
@@ -1284,18 +1513,44 @@ function VariantB({ p, mode }: { p: P; mode: Mode }) {
                 </span>
                 <span className="pt-body-label">
                   <strong>
-                    {isDefault ? '★ ' : ''}
                     {planet.agent?.name ?? id}
+                    {isDefault && (
+                      <span className="pt-default" title="Default worker">
+                        {' '}
+                        <Star {...ICON} />
+                        <span className="visually-hidden">, default</span>
+                      </span>
+                    )}
                   </strong>
+                  {planet.agent?.status === 'ok' && (
+                    <span className="runtime-mark" data-runtime={planet.agent.runtime}>
+                      {[
+                        planet.agent.runtime === 'claude' ? 'Claude' : 'Codex',
+                        planet.agent.model || 'default model',
+                        planet.agent.effort,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  )}
                   <span>
-                    {planet.agent?.status !== 'ok'
-                      ? `⚠ ${planet.agent?.status ?? 'missing'}`
-                      : mode === 'live'
-                        ? `${active} active`
-                        : [planet.agent.model || 'default model', planet.agent.effort]
-                            .filter(Boolean)
-                            .join(' · ')}
-                    {planet.member.note ? ' · ✎' : ''}
+                    {planet.agent?.status !== 'ok' ? (
+                      <>
+                        <TriangleAlert {...ICON} />
+                        {planet.agent?.status ?? 'missing'}
+                      </>
+                    ) : mode === 'live' ? (
+                      `${active} active`
+                    ) : (
+                      roleText(planet.agent)
+                    )}
+                    {planet.member.note && (
+                      <>
+                        {' '}
+                        <Pencil {...ICON} />
+                        <span className="visually-hidden">Has a note</span>
+                      </>
+                    )}
                   </span>
                 </span>
               </button>
@@ -1318,8 +1573,8 @@ function VariantB({ p, mode }: { p: P; mode: Mode }) {
                     pulse ? `flash-${pulse.dir}` : '',
                   ].join(' ')}
                   style={{ left: x, top: y, width: size, height: size, zIndex: front ? 5 : 3 }}
-                  title={`${task.title} · ${STATUS_LABEL[task.status]}`}
-                  aria-label={`Task: ${task.title}, ${STATUS_LABEL[task.status]}`}
+                  title={`${task.title} · ${statusLabel(task)}`}
+                  aria-label={`Task: ${task.title}, ${statusLabel(task)}`}
                   onClick={() => p.select({ kind: 'task', id: task.id })}
                 >
                   {task.openQuestion ? '?' : task.approval ? '!' : ''}
@@ -1337,7 +1592,7 @@ function VariantB({ p, mode }: { p: P; mode: Mode }) {
             onClick={() => p.select({ kind: 'you' })}
           >
             <span className="pt-planet-core" aria-hidden="true">
-              ●
+              <Circle size={8} fill="currentColor" strokeWidth={0} />
             </span>
             <span className="pt-body-label">
               <strong>You</strong>
@@ -1409,7 +1664,7 @@ function VariantC({ p, mode }: { p: P; mode: Mode }) {
           {approvals.map((t) => (
             <ApprovalCard key={t.id} p={p} t={t} />
           ))}
-          {!approvals.length && <span className="fine">No approvals waiting.</span>}
+          {!approvals.length && <span className="fine">No approvals waiting</span>}
           {questions.length > 0 && (
             <span className="fine">
               {questions.length} question{questions.length === 1 ? '' : 's'} with the coordinator
@@ -1420,7 +1675,7 @@ function VariantC({ p, mode }: { p: P; mode: Mode }) {
       )}
       <div className="pt-c-root">
         <div className="pt-c-row">
-          <AgentNode p={p} configId={team.coordinator?.configId ?? null} slot="coordinator" />
+          <AgentNode p={p} configId={null} slot="coordinator" />
           <CapsBand p={p} />
         </div>
         {inline(s?.kind === 'coordinator' || s?.kind === 'caps')}
@@ -1472,7 +1727,7 @@ const MAX_MOONS = 6;
 const moonGlyph = (t: Task) => (t.approval ? '!' : t.openQuestion ? '?' : '');
 
 function workerSummary(agent: Agent | undefined, tasks: Task[]) {
-  if (!agent || agent.status !== 'ok') return `⚠ ${agent?.status ?? 'missing'}`;
+  if (!agent || agent.status !== 'ok') return agent?.status ?? 'missing';
   const active = tasks.filter(isLive).length;
   const needs = tasks.filter((t) => t.approval).length;
   const asking = tasks.filter((t) => t.openQuestion).length;
@@ -1486,7 +1741,6 @@ function workerSummary(agent: Agent | undefined, tasks: Task[]) {
 
 function TeamCard({ p }: { p: P }) {
   const team = p.liveTeam;
-  const coordinator = team.coordinator ? p.agent(team.coordinator.configId) : undefined;
   const needs = p.tasks.filter((t) => t.approval).length;
   return (
     <section className="pt-team-card" aria-labelledby="pt-team-card-heading">
@@ -1498,7 +1752,8 @@ function TeamCard({ p }: { p: P }) {
           </span>
         )}
         <button type="button" className="link-button" onClick={() => p.openTeam()}>
-          Expand ⤢
+          Expand
+          <Maximize2 {...ICON} />
         </button>
       </header>
       <button
@@ -1509,7 +1764,7 @@ function TeamCard({ p }: { p: P }) {
         }
       >
         <span className="pt-tc-sun" aria-hidden="true" />
-        <strong>{coordinator?.name ?? 'First Claude agent'}</strong>
+        <strong>Coordinator</strong>
         <span className="pt-tc-meta">
           coordinator · {p.active}/{team.maxActiveWorkers} active
         </span>
@@ -1540,7 +1795,13 @@ function TeamCard({ p }: { p: P }) {
                 />
                 <strong>
                   {p.agentName(member.configId)}
-                  {team.defaultWorkerConfigId === member.configId ? ' ★' : ''}
+                  {team.defaultWorkerConfigId === member.configId && (
+                    <span className="pt-default" title="Default worker">
+                      {' '}
+                      <Star {...ICON} />
+                      <span className="visually-hidden">, default</span>
+                    </span>
+                  )}
                 </strong>
               </button>
               <span className="pt-tc-moons">
@@ -1551,8 +1812,8 @@ function TeamCard({ p }: { p: P }) {
                     className={`pt-moon pt-tc-moon ${t.status} ${t.openQuestion ? 'asking' : ''} ${
                       isLive(t) ? '' : 'final'
                     }`}
-                    title={`${t.title} · ${STATUS_LABEL[t.status]}`}
-                    aria-label={`${t.title}, ${STATUS_LABEL[t.status]}`}
+                    title={`${t.title} · ${statusLabel(t)}`}
+                    aria-label={`${t.title}, ${statusLabel(t)}`}
                     onClick={() => p.openSession(t.workerSessionId)}
                   >
                     {moonGlyph(t)}
@@ -1562,7 +1823,10 @@ function TeamCard({ p }: { p: P }) {
                   <span className="pt-tc-more">+{ordered.length - MAX_MOONS}</span>
                 )}
               </span>
-              <span className="pt-tc-meta">{workerSummary(agent, tasks)}</span>
+              <span className="pt-tc-meta">
+                {agent?.status !== 'ok' && <TriangleAlert {...ICON} />}
+                {workerSummary(agent, tasks)}
+              </span>
             </li>
           );
         })}
@@ -1635,6 +1899,13 @@ function TeamDiagram({ p, mode }: { p: P; mode: Mode }) {
           </div>
         )}
       </div>
+      {mode === 'team' && !p.team.workers.some((w) => p.agent(w.configId)?.role === 'reviewer') && (
+        <p className="fine pt-no-reviewer">
+          No reviewer on this team: the coordinator checks each report itself, with the context of
+          the whole session. Add an agent with the Reviewer role for an independent check of every
+          report.
+        </p>
+      )}
       <Variant p={p} mode={mode} />
       {p.toast && (
         <output className="pt-toast" aria-live="polite">
@@ -1654,32 +1925,459 @@ interface ProjectTeamProps {
   onSaved?: () => void;
 }
 
-/** The project's default team editor, opened from project settings. Sessions copy it at start. */
+/** The project's team editor, opened from project settings. Sessions copy the team at start. */
 export function TeamPage(props: ProjectTeamProps) {
-  const { project, state } = props;
+  const { api, project, state } = props;
+  const settings = agentSettingsFor(project, state.projectAgentSettings);
+  const teams = state.agentTeams ?? [];
+  const shared = teams.find((team) => team.id === settings.teamId);
   const p = useTeamModel({
     ...props,
     configs: state.agentConfigs ?? [],
-    settings: agentSettingsFor(project, state.projectAgentSettings),
+    settings,
+    memories: (state.memories ?? []).filter((note) => note.projectId === project.id),
     tasks: [],
     needsScope: { projectId: project.id },
   });
+  const { projectId: _, updatedAt: __, ...current } = settings;
+  const [pending, setPending] = useState(false);
+  const run = async (action: () => Promise<unknown>, done: string) => {
+    setPending(true);
+    try {
+      await action();
+      p.setToast(done);
+      props.onSaved?.();
+    } catch (cause) {
+      p.setToast(message(cause));
+    } finally {
+      setPending(false);
+    }
+  };
+  /** Switching keeps the current roster as the project's own when a team is unlinked. */
+  const choose = (value: string) => {
+    if (value === 'new')
+      return run(async () => {
+        const team = await api.createTeam({
+          name: `${project.name} team`,
+          description: '',
+          instructions: current.instructions,
+          workers: current.workers,
+          defaultWorkerConfigId: current.defaultWorkerConfigId,
+        });
+        await api.saveAgentSettings(project.id, { ...current, teamId: team.id });
+      }, 'Saved as a shared team. Rename it on the Agents page.');
+    const teamId = value || null;
+    return run(
+      () => api.saveAgentSettings(project.id, { ...current, teamId }),
+      teamId ? 'Team linked. New coordinated sessions use it.' : 'Now using its own team',
+    );
+  };
   return (
     <section className="team-page" aria-labelledby="team-heading">
       <header className="team-page-header">
         <div>
-          <p className="eyebrow">DEFAULT TEAM</p>
           <h1 id="team-heading">{project.name}</h1>
           <p className="fine">
             New multi-agent sessions start with this team. Running sessions keep their own copy.
           </p>
         </div>
+        <label className="pt-field pt-team-picker">
+          Team
+          <select
+            value={settings.teamId ?? ''}
+            disabled={pending || p.changes.length > 0}
+            title={p.changes.length ? 'Save or discard changes first' : undefined}
+            onChange={(event) => void choose(event.target.value)}
+          >
+            <option value="">This project's own team</option>
+            {teams.map((team) => (
+              <option key={team.id} value={team.id}>
+                {team.name}
+              </option>
+            ))}
+            {!settings.teamId && <option value="new">+ Save as a shared team…</option>}
+          </select>
+        </label>
       </header>
+      {shared && shared.projectIds.length > 1 && (
+        <p className="fine">
+          Shared with {shared.projectIds.length - 1} other{' '}
+          {shared.projectIds.length === 2 ? 'project' : 'projects'}. Roster edits here change it for
+          all of them; permission and caps stay per project.
+        </p>
+      )}
       {!project.path && (
         <p className="fine">
           Delegation needs a Git project directory; this project has none attached yet.
         </p>
       )}
+      <RoleSetup api={api} agents={state.agentConfigs ?? []} onChange={() => props.onSaved?.()} />
+      <TeamDiagram p={p} mode="team" />
+      <MemoryList
+        api={api}
+        projectId={project.id}
+        notes={(state.memories ?? []).filter((note) => note.projectId === project.id)}
+        onChange={() => props.onSaved?.()}
+      />
+    </section>
+  );
+}
+
+/**
+ * Project memory: short notes every new coordinator on the project reads. Coordinators propose
+ * them (approved in Needs you); the person adds, edits and deletes them here.
+ */
+function MemoryList({
+  api,
+  projectId,
+  notes,
+  onChange,
+}: {
+  api: Api;
+  projectId: string;
+  notes: ProjectMemory[];
+  onChange: () => void;
+}) {
+  const approved = notes.filter((note) => note.status === 'approved');
+  const waiting = notes.length - approved.length;
+  const used = approved.reduce((total, note) => total + note.body.length, 0);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [draft, setDraft] = useState('');
+  const [error, setError] = useState('');
+  const save = async (action: () => Promise<unknown>) => {
+    setError('');
+    try {
+      await action();
+      setEditing(null);
+      setDraft('');
+      onChange();
+    } catch (cause) {
+      setError(message(cause));
+    }
+  };
+  const editor = (id: string | null) => (
+    <form
+      className="pt-memory-edit"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void save(() => api.saveMemory(projectId, id, draft));
+      }}
+    >
+      <label className="pt-field">
+        {id ? 'Edit note' : 'New note'}
+        <textarea
+          value={draft}
+          maxLength={ORCHESTRATION_LIMITS.memoryNoteChars}
+          rows={3}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+      </label>
+      <div className="pt-memory-actions">
+        <Button type="submit" disabled={!draft.trim()}>
+          Save
+        </Button>
+        <Button
+          type="button"
+          variant="secondary"
+          onClick={() => {
+            setEditing(null);
+            setDraft('');
+          }}
+        >
+          Cancel
+        </Button>
+      </div>
+    </form>
+  );
+  return (
+    <section className="pt-memory" aria-labelledby="pt-memory-heading">
+      <header className="section-title">
+        <h2 id="pt-memory-heading">Project memory</h2>
+        <span className="fine">
+          {used} / {ORCHESTRATION_LIMITS.memoryChars} characters
+        </span>
+      </header>
+      <p className="fine">
+        New coordinators on this project read these notes. They propose notes as they work
+        {waiting ? `; ${waiting} waiting for you in Needs you` : ''}.
+      </p>
+      {approved.length ? (
+        <ul>
+          {approved.map((note) =>
+            editing === note.id ? (
+              <li key={note.id}>{editor(note.id)}</li>
+            ) : (
+              <li key={note.id}>
+                <p>{note.body}</p>
+                <p className="fine">
+                  {note.updatedAt.slice(0, 10)}
+                  {note.sessionId ? ' · proposed by a coordinator' : ''}
+                </p>
+                <div className="pt-memory-actions">
+                  <Button
+                    variant="secondary"
+                    onClick={() => {
+                      setEditing(note.id);
+                      setDraft(note.body);
+                    }}
+                  >
+                    Edit
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    onClick={() => void save(() => api.deleteMemory(projectId, note.id))}
+                  >
+                    Delete
+                  </Button>
+                </div>
+              </li>
+            ),
+          )}
+        </ul>
+      ) : (
+        <p className="fine">No notes yet</p>
+      )}
+      {editing === 'new' ? (
+        editor(null)
+      ) : (
+        <Button
+          variant="secondary"
+          onClick={() => {
+            setEditing('new');
+            setDraft('');
+          }}
+        >
+          Add a note
+        </Button>
+      )}
+      {error && (
+        <p className="fine error" role="alert">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/** Reusable teams on the Agents page: a card per team, and the diagram editor for one. */
+export function TeamLibrary({
+  api,
+  state,
+  onChange,
+}: {
+  api: Api;
+  state: WorkspaceState;
+  onChange: () => void;
+}) {
+  const teams = state.agentTeams ?? [];
+  const [editing, setEditing] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const team = teams.find((item) => item.id === editing);
+  const create = async () => {
+    setPending(true);
+    setError('');
+    try {
+      const created = await api.createTeam({
+        name: `Team ${teams.length + 1}`,
+        description: '',
+        instructions: '',
+        workers: [],
+        defaultWorkerConfigId: null,
+      });
+      onChange();
+      setEditing(created.id);
+    } catch (cause) {
+      setError(message(cause));
+    } finally {
+      setPending(false);
+    }
+  };
+  if (team)
+    return (
+      <TeamEditor
+        key={team.id}
+        api={api}
+        team={team}
+        state={state}
+        onChange={onChange}
+        onClose={() => setEditing(null)}
+      />
+    );
+  return (
+    <section className="agent-library" aria-labelledby="team-library-heading">
+      <header className="section-title">
+        <h2 id="team-library-heading">Teams</h2>
+        <span className="count">{teams.length}</span>
+      </header>
+      <p className="muted">
+        A coordinator and its workers, reusable across projects. Pick one on a project's Team page.
+      </p>
+      {error && <p className="error">{error}</p>}
+      <ul className="agent-cards">
+        {teams.map((item) => (
+          <li key={item.id} className="agent-card ok">
+            <button
+              type="button"
+              className="agent-card-button"
+              onClick={() => setEditing(item.id)}
+              aria-label={`Edit ${item.name}`}
+            >
+              <strong>{item.name}</strong>
+              <span className="fine block">
+                Coordinator →{' '}
+                {item.workers.length
+                  ? `${item.workers.length} ${item.workers.length === 1 ? 'worker' : 'workers'}`
+                  : 'any agent'}
+              </span>
+              {item.description && (
+                <span className="agent-card-description block">{item.description}</span>
+              )}
+              <span className="fine block">
+                {item.projectIds.length
+                  ? `Used by ${item.projectIds.length} ${item.projectIds.length === 1 ? 'project' : 'projects'}`
+                  : 'Not used by a project'}
+              </span>
+            </button>
+          </li>
+        ))}
+        <li className="agent-card add">
+          <button
+            type="button"
+            className="agent-card-button"
+            onClick={() => void create()}
+            disabled={pending}
+            aria-label="New team"
+          >
+            <Plus {...ICON} />
+            <span>New team</span>
+          </button>
+        </li>
+      </ul>
+      {teams.length === 0 && <AgentsStage />}
+    </section>
+  );
+}
+
+/** One shared team: its name and description, and the roster on the diagram. */
+function TeamEditor({
+  api,
+  team,
+  state,
+  onChange,
+  onClose,
+}: {
+  api: Api;
+  team: AgentTeam;
+  state: WorkspaceState;
+  onChange: () => void;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState(team.name);
+  const [description, setDescription] = useState(team.description);
+  const [error, setError] = useState('');
+  const settings = useMemo<ProjectAgentSettings>(
+    () => ({
+      projectId: '',
+      teamId: team.id,
+      instructions: team.instructions,
+      setupCommand: '',
+      workers: team.workers,
+      defaultWorkerConfigId: team.defaultWorkerConfigId,
+      permission: 'ask',
+      maxActiveWorkers: 3,
+      maxTasks: 8,
+      maxTurnsPerTask: 20,
+      updatedAt: team.updatedAt,
+    }),
+    [team],
+  );
+  const fields = (
+    draft: Pick<AgentTeam, 'instructions' | 'workers' | 'defaultWorkerConfigId'>,
+  ) => ({
+    name: name.trim() || team.name,
+    description,
+    instructions: draft.instructions,
+    workers: draft.workers,
+    defaultWorkerConfigId: draft.defaultWorkerConfigId,
+  });
+  const p = useTeamModel({
+    api,
+    configs: state.agentConfigs ?? [],
+    settings,
+    tasks: [],
+    needsScope: { projectId: '' },
+    openSession: () => {},
+    openTeam: () => {},
+    onSaved: onChange,
+    persist: (draft) => api.updateTeam(team.id, fields(draft)),
+  });
+  const renamed = name !== team.name || description !== team.description;
+  const projects = state.projects.filter((project) => team.projectIds.includes(project.id));
+  return (
+    <section className="team-page" aria-labelledby="team-heading">
+      <header className="team-page-header">
+        <div className="pt-team-meta">
+          <Button variant="secondary" onClick={onClose}>
+            <ArrowLeft {...ICON} /> Teams
+          </Button>
+          <label className="pt-field">
+            Name
+            <input value={name} maxLength={80} onChange={(event) => setName(event.target.value)} />
+          </label>
+          <label className="pt-field">
+            Description
+            <input
+              value={description}
+              maxLength={500}
+              placeholder="What this team is for"
+              onChange={(event) => setDescription(event.target.value)}
+            />
+          </label>
+          <p className="fine">
+            {projects.length
+              ? `Used by ${projects.map((project) => project.name).join(', ')}.`
+              : "Not used by a project yet. Pick it on a project's Team page."}{' '}
+            Permission and caps are set per project.
+          </p>
+          {error && <p className="error">{error}</p>}
+        </div>
+        <div className="pt-actions">
+          {renamed && (
+            <Button
+              onClick={async () => {
+                setError('');
+                try {
+                  await api.updateTeam(team.id, fields(p.saved));
+                  onChange();
+                } catch (cause) {
+                  setError(message(cause));
+                }
+              }}
+            >
+              Save name
+            </Button>
+          )}
+          <Button
+            variant="danger"
+            onClick={async () => {
+              const note = projects.length
+                ? ` ${projects.length === 1 ? 'Its project keeps' : 'Its projects keep'} a copy of the roster.`
+                : '';
+              if (!window.confirm(`Delete ${team.name}?${note}`)) return;
+              try {
+                await api.deleteTeam(team.id);
+                onClose();
+                onChange();
+              } catch (cause) {
+                setError(message(cause));
+              }
+            }}
+          >
+            Delete team
+          </Button>
+        </div>
+      </header>
       <TeamDiagram p={p} mode="team" />
     </section>
   );
@@ -1694,7 +2392,9 @@ export function snapshotSettings(
   if (!snapshot) return null;
   return {
     projectId: project.id,
-    coordinator: session.configId ? { configId: session.configId, note: '' } : null,
+    teamId: null,
+    instructions: '',
+    setupCommand: '',
     workers: snapshot.workerConfigIds.map((configId) => ({
       configId,
       note: snapshot.workerNotes?.[configId] ?? '',
@@ -1713,6 +2413,61 @@ interface SessionTeamProps extends Omit<ProjectTeamProps, 'openTeam'> {
   settings: ProjectAgentSettings;
 }
 
+const TIER_LABEL: Record<AgentPlan['tier'], string> = {
+  quick: 'Quick',
+  standard: 'Standard',
+  complex: 'Complex',
+};
+/** The coordinator's plan ledger: tier, steps with their tasks, and its latest progress check. */
+function PlanCard({ plan }: { plan: AgentPlan | undefined }) {
+  if (!plan)
+    return (
+      <p className="fine pt-plan-empty">
+        No plan yet. The coordinator writes one before delegating.
+      </p>
+    );
+  return (
+    <section className="pt-plan" aria-labelledby="pt-plan-heading">
+      <h3 id="pt-plan-heading">
+        Plan <span className="pt-tag">{TIER_LABEL[plan.tier]}</span>
+        {plan.auto && <span className="fine"> · written by the engine for one quick task</span>}
+      </h3>
+      {plan.paused && (
+        <output className="error block">
+          Paused after {plan.stalledWakes} wakes without progress. Send the coordinator a message to
+          resume.
+        </output>
+      )}
+      <ol>
+        {plan.steps.map((step, index) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: Steps are replaced as a whole and have no IDs.
+          <li key={index}>{step.text}</li>
+        ))}
+      </ol>
+      {plan.facts && (
+        <details>
+          <summary>What it knows</summary>
+          <p className="pt-plan-facts">{plan.facts}</p>
+        </details>
+      )}
+      {plan.progress && (
+        <p className="fine">
+          Last check:{' '}
+          {plan.progress.done
+            ? 'done'
+            : plan.progress.looping
+              ? 'going in circles'
+              : plan.progress.progressing
+                ? 'making progress'
+                : 'not moving'}
+          {' · next: '}
+          {plan.progress.next}
+        </p>
+      )}
+    </section>
+  );
+}
+
 /** Session details: the session's roster with each worker's tasks; Expand opens the diagram. */
 export function SessionTeamCard(props: SessionTeamProps) {
   const { sessionId, settings, state } = props;
@@ -1728,6 +2483,7 @@ export function SessionTeamCard(props: SessionTeamProps) {
     tasks,
     needsScope: { sessionId },
     coordinatorSessionId: sessionId,
+    coordinatorRuntime: state.agents?.find((item) => item.sessionId === sessionId)?.runtime,
     openTeam: () => setExpanded(true),
   });
   return (
@@ -1737,6 +2493,7 @@ export function SessionTeamCard(props: SessionTeamProps) {
         {settings.permission === 'auto' ? 'Auto-edit workers' : 'Workers ask before changes'} · up
         to {settings.maxActiveWorkers} in parallel
       </p>
+      <PlanCard plan={state.plans?.find((plan) => plan.coordinatorSessionId === sessionId)} />
       {expanded && (
         <SessionTeamDialog {...props} tasks={tasks} onClose={() => setExpanded(false)} />
       )}
@@ -1816,6 +2573,7 @@ export function CoordinatorDiagram({
     overlaps,
     needsScope: { sessionId },
     coordinatorSessionId: sessionId,
+    coordinatorRuntime: props.state.agents?.find((item) => item.sessionId === sessionId)?.runtime,
   });
   return <TeamDiagram p={p} mode="live" />;
 }

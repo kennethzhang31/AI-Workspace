@@ -1,4 +1,4 @@
-import { type Appearance, DEFAULT_APPEARANCE } from '@ai-workspace/shared';
+import { type Appearance, appearanceInput, DEFAULT_APPEARANCE } from '@ai-workspace/shared';
 import { useEffect, useState } from 'react';
 import { createApi } from './api';
 
@@ -6,7 +6,7 @@ const api = createApi();
 // The engine owns the setting; this copy only avoids a flash of the default theme on load.
 const CACHE_KEY = 'ai-workspace.appearance';
 const THEMES: { id: Appearance['theme']; label: string }[] = [
-  { id: 'warm', label: 'Warm' },
+  { id: 'zen', label: 'Zen' },
   { id: 'editorial', label: 'Editorial' },
   { id: 'space', label: 'Space (dark)' },
 ];
@@ -31,14 +31,11 @@ export function applyAppearance(value: Appearance) {
   root.dataset.theme = value.theme;
   root.dataset.mode = resolveMode(value);
 }
-function cached(): Appearance {
+export function cached(): Appearance {
   try {
-    const value = JSON.parse(localStorage.getItem(CACHE_KEY) ?? 'null');
-    if (
-      THEMES.some((item) => item.id === value?.theme) &&
-      MODES.some((item) => item.id === value?.mode)
-    )
-      return value;
+    // The shared schema reads a cached `warm` as `zen`, so an upgraded browser keeps its mode.
+    const parsed = appearanceInput.safeParse(JSON.parse(localStorage.getItem(CACHE_KEY) ?? 'null'));
+    if (parsed.success) return parsed.data;
   } catch {}
   return DEFAULT_APPEARANCE;
 }
@@ -59,8 +56,11 @@ export function AppearancePicker() {
     const controller = new AbortController();
     api.appearance(controller.signal).then(
       (saved) => {
-        setValue(saved);
-        remember(saved);
+        // An engine still on the old schema may answer with `warm`; read it as `zen`.
+        const parsed = appearanceInput.safeParse(saved);
+        if (!parsed.success) return;
+        setValue(parsed.data);
+        remember(parsed.data);
       },
       () => {},
     );
@@ -117,7 +117,7 @@ export function AppearancePicker() {
           ))}
         </select>
       </label>
-      {value.theme === 'space' && <p className="fine">Space is dark only.</p>}
+      {value.theme === 'space' && <p className="fine">Space is dark only</p>}
       {error && (
         <p role="alert" className="error">
           {error}

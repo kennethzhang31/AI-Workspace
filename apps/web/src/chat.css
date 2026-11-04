@@ -1,20 +1,45 @@
+/* Chat: a plain transcript on the page, the user's turns on a raised surface, and the composer as
+   the one raised object. Rules are scoped under .chat-workspace so they win over desk.css, which
+   loads after this sheet and restates the shared recipes. */
+/* The sidebar's chat list keeps the width of the project list beneath it. */
 .sidebar-chats {
-  padding-left: 12px;
+  display: grid;
+  gap: 2px;
+  flex: none;
+  min-width: 0;
+  margin-top: 2px;
+  padding-left: 8px;
   max-height: 240px;
   overflow-y: auto;
 }
+.sidebar-chats .session-option {
+  width: 100%;
+}
 .chat-workspace {
-  max-width: 960px;
-  margin: 0 auto;
-  display: grid;
-  gap: 24px;
   min-width: 0;
 }
-.chat-welcome {
-  padding: 32px;
-  display: grid;
-  gap: 16px;
-  justify-items: start;
+/* Entry views (no chat selected, or a chat with no messages yet): the content is centred vertically
+   in the pane below the top bar, between the page title or chat heading and the bottom. The pane
+   fills the viewport, so there is room to centre in; a taller content simply scrolls as before. */
+.main-content:has(.chat-workspace[data-entry]) {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100dvh - 49px);
+}
+.chat-workspace[data-entry] {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+}
+.chat-workspace[data-entry] > .empty-stage,
+.chat-workspace[data-entry] > .chat-composer {
+  margin-block: auto;
+}
+@media (max-width: 720px) {
+  /* On a phone the sidebar header stacks above the connection bar. */
+  .main-content:has(.chat-workspace[data-entry]) {
+    min-height: calc(100dvh - 98px);
+  }
 }
 .chat-heading {
   display: flex;
@@ -22,6 +47,17 @@
   align-items: start;
   flex-wrap: wrap;
   gap: 24px;
+}
+.chat-heading h2 {
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 500;
+}
+.chat-heading .fine {
+  margin-top: 4px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--subtle);
 }
 .chat-move {
   display: flex;
@@ -35,56 +71,158 @@
 .chat-move select {
   max-width: 240px;
 }
+.chat-workspace select {
+  min-height: 36px;
+}
 .chat-transcript {
   list-style: none;
+  margin: 0;
   padding: 0;
   display: grid;
-  gap: 16px;
+  gap: 32px;
 }
-.chat-message {
-  padding: 20px 24px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
+.chat-workspace .chat-transcript > .chat-message {
+  display: grid;
+  gap: 8px;
   min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
 }
-.chat-user {
-  background: var(--background);
-}
-.chat-message header {
+.chat-workspace .chat-message header {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 12px;
-  margin-bottom: 12px;
+  gap: 4px 12px;
 }
-.chat-message p {
+.chat-workspace .chat-message header strong {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.chat-workspace .chat-message header .fine {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--subtle);
+}
+.chat-workspace .chat-message > p {
+  margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.chat-composer {
+.chat-workspace .chat-assistant > p {
+  font-size: 15px;
+  line-height: 24px;
+  color: var(--foreground);
+}
+/* Model thinking: collapsed, subdued, and scrolled rather than growing the transcript. */
+.chat-workspace .chat-thinking {
+  min-width: 0;
+  max-width: 100%;
+}
+.chat-workspace .chat-thinking summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+.chat-workspace .chat-thinking-text {
+  margin-top: 4px;
+  max-height: 240px;
+  overflow: auto;
+  padding: 8px 12px;
+  border-radius: var(--radius-small);
+  background: var(--fill);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.chat-workspace .chat-user {
+  justify-items: end;
+  justify-self: end;
+  max-width: min(85%, 640px);
+}
+.chat-workspace .chat-user header {
+  justify-content: flex-end;
+}
+.chat-workspace .chat-user p {
+  padding: 12px 16px;
+  border-radius: var(--radius-surface);
+  background: var(--surface-raised);
+}
+.chat-workspace .chat-composer {
   display: grid;
   gap: 8px;
-  padding: 20px 24px;
+  padding: 12px 12px 8px 16px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-surface);
+  /* Frosted: translucent so the pixel field blurs behind the composer. */
+  background: var(--composer-glass);
+  -webkit-backdrop-filter: blur(var(--composer-blur));
+  backdrop-filter: blur(var(--composer-blur));
+  box-shadow: none;
 }
-.chat-composer select {
-  max-width: 100%;
-  width: fit-content;
+.chat-workspace .chat-composer textarea::placeholder {
+  color: var(--composer-soft);
+  opacity: 1;
 }
-.chat-composer textarea {
+/* Without backdrop-filter the glass cannot blur what is behind it, so the creatures would show
+   through unsoftened. The composer then uses a near-opaque fill, which keeps its text readable. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .chat-workspace .chat-composer {
+    background: var(--composer-glass-fallback);
+  }
+}
+.chat-workspace .chat-composer:focus-within {
+  border-color: var(--focus-ring);
+}
+.chat-workspace .chat-composer textarea,
+.chat-workspace .chat-composer textarea:focus-visible {
   width: 100%;
+  min-height: 52px;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--composer-ink);
+  outline: none;
   resize: vertical;
 }
-.chat-composer .actions {
-  margin-top: 8px;
+.chat-workspace .chat-composer select.model-chip {
+  width: auto;
+  max-width: 100%;
+  margin-left: -8px;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: transparent;
+  color: var(--composer-soft);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 16px;
 }
-.chat-workspace select {
-  min-height: 44px;
+.chat-workspace .chat-composer select.model-chip:hover:not(:disabled) {
+  background: var(--fill);
+  color: var(--foreground);
+}
+.chat-workspace .chat-composer .actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.chat-workspace .chat-composer .actions .fine {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--composer-soft);
 }
 @media (max-width: 720px) {
-  .chat-message,
-  .chat-composer {
-    padding: 16px;
+  .chat-workspace .chat-user {
+    max-width: 92%;
   }
   .chat-move {
     width: 100%;

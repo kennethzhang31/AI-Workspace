@@ -14,6 +14,7 @@ const message = {
   role: 'assistant' as const,
   status: 'streaming' as const,
   content: '',
+  thinking: '',
   modelId: 'fake-model',
   errorCode: null,
   createdAt: '',
@@ -116,6 +117,55 @@ it('uses a single local POST without Authorization, with bounded validated delta
   );
 });
 
+it('bounds thinking on its own budget, separate from the answer output limit', async () => {
+  const thinking = (text: string): ChatEvent => ({ event: 'response.thinking', responseId, text });
+  const delta = (text: string): ChatEvent => ({ event: 'response.delta', responseId, text });
+  const large = 'x'.repeat(40 * 1024);
+  const answered = stream([
+    start,
+    thinking(large),
+    thinking(large),
+    thinking(large),
+    delta('y'.repeat(60 * 1024)),
+    { ...terminal, message: { ...message, status: 'complete', content: 'y'.repeat(60 * 1024) } },
+  ]);
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(answered));
+  const received: ChatEvent[] = [];
+  await createApi().sendChat(id, 'Hi', 'fake-model', new AbortController().signal, (event) =>
+    received.push(event),
+  );
+  expect(received.filter((event) => event.event === 'response.thinking')).toHaveLength(3);
+  const overBudget = [start, ...Array.from({ length: 7 }, () => thinking(large))];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn<typeof fetch>().mockResolvedValue(stream(overBudget as ChatEvent[])),
+  );
+  await expect(
+    createApi().sendChat(id, 'Hi', 'fake-model', new AbortController().signal, () => {}),
+  ).rejects.toThrow('Response limit');
+  vi.stubGlobal(
+    'fetch',
+    vi.fn<typeof fetch>().mockResolvedValue(stream([start, thinking('x'.repeat(256 * 1024 + 1))])),
+  );
+  await expect(
+    createApi().sendChat(id, 'Hi', 'fake-model', new AbortController().signal, () => {}),
+  ).rejects.toThrow();
+});
+it('parses a completed terminal whose escaped thinking alone exceeds the old 512 KiB frame', async () => {
+  const thoughts = '\n'.repeat(256 * 1024);
+  const completed: ChatEvent = {
+    event: 'response.completed',
+    responseId,
+    message: { ...message, status: 'complete', content: 'Answer', thinking: thoughts },
+  };
+  expect(JSON.stringify(completed).length).toBeGreaterThan(512 * 1024);
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(stream([start, completed])));
+  const received: ChatEvent[] = [];
+  await createApi().sendChat(id, 'Hi', 'fake-model', new AbortController().signal, (event) =>
+    received.push(event),
+  );
+  expect(received.at(-1)).toEqual(completed);
+});
 it.each(['response.error', 'response.interrupted'] as const)(
   'delivers %s as a terminal status without retrying the message',
   async (event) => {

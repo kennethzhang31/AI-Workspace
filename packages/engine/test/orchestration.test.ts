@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '@ai-workspace/db';
@@ -10,12 +11,14 @@ import type {
   LiveTurnOptions,
   LiveTurnResult,
 } from '@ai-workspace/runtimes';
+import { claudeSessionOptions } from '@ai-workspace/runtimes';
 import type { AgentRuntime, AgentTask } from '@ai-workspace/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createAgentHost } from '../src/agent.js';
+import { createAgentHost, STOPPED_BEFORE_START } from '../src/agent.js';
 import { createAgentLibrary } from '../src/agents.js';
+import { createCoordinatorGuidance } from '../src/coordinator-guidance.js';
 import { createApp } from '../src/index.js';
-import { createOrchestrator } from '../src/orchestrator.js';
+import { createOrchestrator, readRepositoryInstructions } from '../src/orchestrator.js';
 import { createWorktrees } from '../src/worktrees.js';
 
 type Script = (turn: LiveTurnOptions, runtime: AgentRuntime) => Promise<LiveTurnResult>;
@@ -57,6 +60,7 @@ describe('coordinated sessions', () => {
   let orchestrator: ReturnType<typeof createOrchestrator>;
   let app: ReturnType<typeof createApp>;
   let library: ReturnType<typeof createAgentLibrary>;
+  let guidance: ReturnType<typeof createCoordinatorGuidance>;
   let projectId: string;
   /** Queue scripted turns for the coordinator ("coordinator") or the nth worker ("worker"). */
   const script = (role: 'coordinator' | 'worker', ...steps: Script[]) =>
@@ -104,7 +108,10 @@ describe('coordinated sessions', () => {
     scripts = new Map();
     const fake = (runtime: AgentRuntime): LiveAgent => ({
       turn: async (turn) => {
-        const role = turn.restrictions?.readOnly ? 'coordinator' : 'worker';
+        // Explorers and reviewers are read-only too; only coordinators can delegate.
+        const role = turn.tools?.some((tool) => tool.name === 'task_delegate')
+          ? 'coordinator'
+          : 'worker';
         turns.push({ runtime, turn });
         const next = scripts.get(role)?.shift();
         return next ? next(turn, runtime) : done;
@@ -119,13 +126,28 @@ describe('coordinated sessions', () => {
       flushMs: 10,
     });
     const worktrees = createWorktrees(join(directory, 'worktrees'));
-    orchestrator = createOrchestrator({ store, host, worktrees, maxWaitMs: 2000 });
+    guidance = createCoordinatorGuidance(join(directory, 'coordinator.md'));
+    orchestrator = createOrchestrator({
+      store,
+      host,
+      worktrees,
+      maxWaitMs: 2000,
+      retryDelaysMs: [20, 20, 20],
+      coordinatorGuidance: guidance,
+    });
     library = createAgentLibrary({ store, directory: join(directory, 'agents'), watch: false });
     library.init();
-    app = createApp({ store, agentHost: host, worktrees, orchestrator, agentLibrary: library });
+    app = createApp({
+      store,
+      agentHost: host,
+      worktrees,
+      orchestrator,
+      coordinatorGuidance: guidance,
+      agentLibrary: library,
+      agentScratchRoot: join(directory, 'scratch'),
+    });
     projectId = (await store.createProject({ name: 'Repo', path: repo })).id;
     store.orchestration.saveProjectSettings(projectId, {
-      coordinator: { configId: CLAUDE, note: '' },
       workers: members(CODEX, CLAUDE),
       defaultWorkerConfigId: CODEX,
       permission: 'ask',
@@ -147,15 +169,130 @@ describe('coordinated sessions', () => {
     return session.id;
   }
 
+  it('runs the built-in coordinator on the chosen runtime and model, changing model per message', async () => {
+    const preview = (await (
+      await request(`/api/v1/projects/${projectId}/coordinator-prompt`)
+    ).json()) as { prompt: string };
+    expect(preview.prompt).toContain('## Your team');
+    const seen: LiveTurnOptions[] = [];
+    script(
+      'coordinator',
+      async (turn) => {
+        seen.push(turn);
+        return done;
+      },
+      async (turn) => {
+        seen.push(turn);
+        return done;
+      },
+      async (turn) => {
+        seen.push(turn);
+        return done;
+      },
+    );
+    const response = await request(`/api/v1/projects/${projectId}/coordinated-sessions`, {
+      text: 'Plan it',
+      runtime: 'codex',
+      model: 'gpt-x',
+      effort: 'high',
+    });
+    expect(response.status).toBe(201);
+    const { session } = (await response.json()) as { session: { id: string } };
+    await until(() => seen.length === 1 && idle(session.id)(), 'first coordinator turn');
+    expect(turns.at(-1)?.runtime).toBe('codex');
+    expect(seen[0]).toMatchObject({ model: 'gpt-x', effort: 'high' });
+    // The prompt is the preview's, generated once at start.
+    expect(seen[0]?.instructions).toBe(preview.prompt);
+    expect(store.agent.session(session.id)).toMatchObject({ configId: null });
+    const switched = await request(`/api/v1/sessions/${session.id}/agent/messages`, {
+      text: 'Now on Claude',
+      runtime: 'claude',
+    });
+    // A runtime switch drops the native thread and rebuilds the coordinator from the record.
+    expect(switched.status).toBe(202);
+    await until(() => seen.length === 2 && idle(session.id)(), 'rebuilt coordinator turn');
+    expect(turns.at(-1)?.runtime).toBe('claude');
+    expect(seen[1]?.text).toContain('The engine rebuilt you from its record');
+    expect(seen[1]?.text).toContain('> Plan it');
+    expect(seen[1]?.text).toMatch(/New message:\n\nNow on Claude$/);
+    expect(seen[1]).toMatchObject({ model: null, effort: 'high', instructions: preview.prompt });
+    expect(store.agent.items(session.id).map((item) => item.text)).toContain(
+      'Rebuilt the coordinator on Claude Code from the session record.',
+    );
+    await request(`/api/v1/sessions/${session.id}/agent/messages`, {
+      text: 'Think harder',
+      model: 'gpt-y',
+      effort: 'max',
+    });
+    await until(() => seen.length === 3 && idle(session.id)(), 'third coordinator turn');
+    // Only the turn after a switch carries the record.
+    expect(seen[2]).toMatchObject({ text: 'Think harder', model: 'gpt-y', effort: 'max' });
+  });
+
+  it("adds the team's instructions to the coordinator prompt without a chosen coordinator", async () => {
+    const {
+      projectId: _,
+      updatedAt: __,
+      ...current
+    } = store.orchestration.projectSettings(projectId);
+    store.orchestration.saveProjectSettings(projectId, {
+      ...current,
+      instructions: 'Plan before delegating.',
+    });
+    let coordinator: LiveTurnOptions | undefined;
+    script('coordinator', async (turn) => {
+      coordinator = turn;
+      return done;
+    });
+    await start();
+    await until(() => !!coordinator, 'coordinator turn');
+    expect(coordinator?.instructions).toContain('Plan before delegating.');
+    expect(coordinator?.instructions).toContain('You are the coordinator');
+  });
+
+  it('runs explorer and reviewer workers read-only with their own guide', async () => {
+    const codex = library.get(CODEX);
+    library.update(CODEX, { role: 'explorer', useFor: 'Finding code', sha256: codex.sha256 });
+    script('coordinator', async (turn) => {
+      expect(JSON.parse((await call(turn, 'task_agents')).text).agents).toContainEqual(
+        expect.objectContaining({ id: CODEX, role: 'explorer', useFor: 'Finding code' }),
+      );
+      await call(turn, 'task_delegate', {
+        title: 'Find the README',
+        spec: 'Report where the README is',
+        criteria: ['The path is reported'],
+      });
+      return done;
+    });
+    let worker: LiveTurnOptions | undefined;
+    script('worker', async (turn) => {
+      worker = turn;
+      return done;
+    });
+    await start();
+    await until(() => !!worker, 'explorer turn');
+    expect(worker?.restrictions).toEqual({ readOnly: true });
+    expect(worker?.instructions).toContain('You are an explorer');
+    // The role is snapshotted, so a later edit to the file cannot grant a running worker writes.
+    const sessionId = tasks()[0]?.workerSessionId ?? '';
+    expect(store.agent.session(sessionId).agent?.role).toBe('explorer');
+  });
+
   it('delegates to a worker in its own worktree, which reports exactly once and wakes the coordinator', async () => {
     let delegated: Record<string, unknown> = {};
     script('coordinator', async (turn) => {
       expect(turn.tools?.map((tool) => tool.name)).toEqual([
         'task_agents',
         'task_delegate',
+        'task_plan',
+        'task_progress',
+        'memory_propose',
+        'session_summary',
         'task_wait',
         'task_status',
         'task_result',
+        'task_review',
+        'task_retry',
         'task_message',
         'task_cancel',
       ]);
@@ -166,9 +303,20 @@ describe('coordinated sessions', () => {
         // Listed by name.
         agents: [{ id: CLAUDE }, { id: CODEX }],
       });
+      // Criteria are required, so every task has something to be checked against.
+      await expect(call(turn, 'task_delegate', { title: 'Vague', spec: 'Do it' })).rejects.toThrow(
+        /criteria/,
+      );
       delegated = JSON.parse(
-        (await call(turn, 'task_delegate', { title: 'Changelog', spec: 'Create CHANGELOG.md' }))
-          .text,
+        (
+          await call(turn, 'task_delegate', {
+            title: 'Changelog',
+            spec: 'Create CHANGELOG.md',
+            criteria: ['CHANGELOG.md exists', 'It has a "# Changes" heading'],
+            check: 'test -f CHANGELOG.md',
+            paths: ['CHANGELOG.md'],
+          })
+        ).text,
       );
       return done;
     });
@@ -183,15 +331,45 @@ describe('coordinated sessions', () => {
         'task_done',
       ]);
       expect(turn.text).toContain('Create CHANGELOG.md');
+      expect(turn.text).toContain(
+        'Acceptance criteria:\n1. CHANGELOG.md exists\n2. It has a "# Changes" heading',
+      );
+      expect(turn.text).toContain(
+        'Check: test -f CHANGELOG.md. Run it first, before changing anything;',
+      );
+      expect(turn.text).toMatch(
+        /Starting state \(checked by the engine\): branch ai\/[0-9a-f]{8} at [0-9a-f]{12}, no files changed\./,
+      );
+      expect(turn.text).toContain('Stay within: CHANGELOG.md.');
       worktreeCwd = turn.cwd;
       await writeFile(join(turn.cwd, 'CHANGELOG.md'), '# Changes\n');
       expect(
         (await call(turn, 'task_report', { kind: 'finding', body: 'README is tiny' })).text,
       ).toContain('Reported');
+      // Success needs every criterion met, one result per criterion.
+      const unmet = await call(turn, 'task_done', {
+        outcome: 'succeeded',
+        summary: 'Added CHANGELOG.md',
+        criteria: [
+          { met: true, evidence: 'ls shows it' },
+          { met: false, evidence: 'No heading yet' },
+        ],
+      });
+      expect(unmet).toMatchObject({ isError: true, text: expect.stringContaining('criterion 2') });
+      const short = await call(turn, 'task_done', {
+        outcome: 'succeeded',
+        summary: 'Added CHANGELOG.md',
+        criteria: [{ met: true, evidence: 'ls shows it' }],
+      });
+      expect(short).toMatchObject({ isError: true, text: expect.stringContaining('2 criteria') });
       const first = await call(turn, 'task_done', {
         outcome: 'succeeded',
         summary: 'Added CHANGELOG.md',
         files: ['CHANGELOG.md'],
+        criteria: [
+          { met: true, evidence: 'ls shows it' },
+          { met: true, evidence: 'Line 1 is "# Changes"' },
+        ],
       });
       expect(first.isError).toBeUndefined();
       const second = await call(turn, 'task_done', { outcome: 'failed', summary: 'again' });
@@ -199,23 +377,39 @@ describe('coordinated sessions', () => {
       return done;
     });
     let wakeText = '';
+    let accepted = '';
+    let reviewed: AgentTask | undefined;
     script('coordinator', async (turn) => {
       wakeText = turn.text;
       const [task] = tasks();
+      // Reported work waits for the coordinator's review; it is not completed yet.
+      expect(task?.status).toBe('reported');
       const result = JSON.parse((await call(turn, 'task_result', { taskId: task?.id })).text);
       expect(result).toMatchObject({
         outcome: 'succeeded',
         summary: 'Added CHANGELOG.md',
         files: ['CHANGELOG.md'],
+        criteria: ['CHANGELOG.md exists', 'It has a "# Changes" heading'],
+        check: 'test -f CHANGELOG.md',
+        paths: ['CHANGELOG.md'],
+        criteriaResults: [
+          { met: true, evidence: 'ls shows it' },
+          { met: true, evidence: 'Line 1 is "# Changes"' },
+        ],
+        revisions: 0,
         branch: expect.stringMatching(/^ai\/[0-9a-f]{8}$/),
         diffStat: '1 untracked file',
       });
+      accepted = (await call(turn, 'task_review', { taskId: task?.id, verdict: 'accept' })).text;
+      reviewed = store.orchestration.task(task?.id ?? '');
       return done;
     });
     const coordinator = await start();
     await until(() => turns.length === 3 && idle(coordinator)(), 'wake turn');
     const [task] = tasks() as [AgentTask];
     expect(delegated).toMatchObject({ taskId: task.id, status: 'running' });
+    expect(reviewed?.status).toBe('completed');
+    expect(wakeText).toContain('task_review');
     expect(task).toMatchObject({
       status: 'completed',
       outcome: 'succeeded',
@@ -236,17 +430,276 @@ describe('coordinated sessions', () => {
     expect(worktreeCwd).toBe(session.worktree?.path);
     expect(worktreeCwd.startsWith(join(directory, 'worktrees'))).toBe(true);
     await expect(stat(join(repo, 'CHANGELOG.md'))).rejects.toThrow();
-    // Read-only diff view with manual merge commands; no merge happens.
-    const diff = await (await request(`/api/v1/sessions/${task.workerSessionId}/diff`)).json();
+    // Accepting merged the task into the coordinator's integration worktree, never the project.
+    const integration = store.agent.session(coordinator).worktree;
+    expect(accepted).toContain(`merged it into ${integration?.branch}`);
+    expect(accepted).toContain('did not run the check: the team permission is Ask');
+    expect(await readFile(join(integration?.path ?? '', 'CHANGELOG.md'), 'utf8')).toBeTruthy();
+    const diff = await (await request(`/api/v1/sessions/${coordinator}/diff`)).json();
     expect(diff).toMatchObject({
-      branch: session.worktree?.branch,
-      untracked: ['CHANGELOG.md'],
-      mergeCommands: [
-        expect.stringContaining('commit'),
-        expect.stringContaining(`merge --no-ff ${session.worktree?.branch}`),
-      ],
+      branch: integration?.branch,
+      stat: expect.stringContaining('CHANGELOG.md'),
+      mergeCommands: [expect.stringContaining(`merge --no-ff ${integration?.branch}`)],
     });
     expect(git(repo, 'rev-parse', 'HEAD')).toBe(session.worktree?.baseRevision);
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(integration?.baseRevision);
+  });
+
+  it('sends implementer reports to the reviewer with a clean context and relays its verdict', async () => {
+    const reviewer = library.create({ name: 'Reviewer', role: 'reviewer', runtime: 'claude' });
+    const {
+      projectId: _,
+      updatedAt: __,
+      ...current
+    } = store.orchestration.projectSettings(projectId);
+    store.orchestration.saveProjectSettings(projectId, {
+      ...current,
+      workers: members(CODEX, reviewer.id),
+    });
+    // A team has one reviewer.
+    const second = library.create({ name: 'Second reviewer', role: 'reviewer', runtime: 'claude' });
+    expect(() =>
+      store.orchestration.saveProjectSettings(projectId, {
+        ...current,
+        workers: members(CODEX, reviewer.id, second.id),
+      }),
+    ).toThrow('one reviewer');
+    script('coordinator', async (turn) => {
+      await call(turn, 'task_delegate', {
+        title: 'Notes',
+        spec: 'Write NOTES.md',
+        criteria: ['NOTES.md says hello'],
+        agent: CODEX,
+      });
+      return done;
+    });
+    script('worker', async (turn) => {
+      await writeFile(join(turn.cwd, 'NOTES.md'), 'hello from the implementer\n');
+      // A link to a file outside the worktree must never reach the reviewer.
+      await symlink('/etc/hostname', join(turn.cwd, 'leak.txt'));
+      await call(turn, 'task_done', {
+        outcome: 'succeeded',
+        summary: 'Wrote it',
+        criteria: [{ met: true, evidence: 'cat NOTES.md' }],
+      });
+      return done;
+    });
+    let review: LiveTurnOptions | undefined;
+    script('worker', async (turn) => {
+      review = turn;
+      await call(turn, 'task_done', {
+        outcome: 'failed',
+        summary: 'It says hello but not to the reader',
+        criteria: [{ met: false, evidence: 'NOTES.md line 1' }],
+      });
+      return done;
+    });
+    let woken: LiveTurnOptions | undefined;
+    let accepted = '';
+    script('coordinator', async (turn) => {
+      woken = turn;
+      const [task] = tasks().filter((item) => !item.reviewOf);
+      accepted = (await call(turn, 'task_review', { taskId: task?.id, verdict: 'accept' })).text;
+      return done;
+    });
+    const coordinator = await start();
+    await until(() => !!accepted && idle(coordinator)(), 'verdict and review');
+    // The reviewer ran read-only, with the diff and the new file but not the linked one.
+    expect(review?.restrictions).toEqual({ readOnly: true });
+    expect(review?.instructions).toContain('You are a reviewer');
+    expect(review?.text).toContain('Task from your coordinator: Review: Notes');
+    expect(review?.text).toContain('hello from the implementer');
+    expect(review?.text).toContain('leak.txt (not shown');
+    // The coordinator woke once, for the verdict, not for the report before it.
+    expect(woken?.text).toContain('Reviewer verdict: not passed');
+    expect(accepted).toContain('Accepted');
+    const [task, reviewTask] = tasks() as [AgentTask, AgentTask];
+    expect(task).toMatchObject({ status: 'completed', reviewTaskId: reviewTask.id });
+    expect(reviewTask).toMatchObject({ reviewOf: task.id, status: 'completed', outcome: 'failed' });
+    // In a worktree of its own, not the implementer's.
+    expect(review?.cwd).toBe(store.agent.session(reviewTask.workerSessionId).worktree?.path);
+    expect(review?.cwd).not.toBe(store.agent.session(task.workerSessionId).worktree?.path);
+    expect(
+      turns.filter((entry) => entry.turn.tools?.some((t) => t.name === 'task_delegate')),
+    ).toHaveLength(2);
+  });
+
+  it('sends a revision back as a follow-up turn and fails the task at the revision limit', async () => {
+    const {
+      projectId: _,
+      updatedAt: __,
+      ...current
+    } = store.orchestration.projectSettings(projectId);
+    store.orchestration.saveProjectSettings(projectId, { ...current, maxRevisions: 2 });
+    const report = (summary: string) => async (turn: LiveTurnOptions) => {
+      const reported = await call(turn, 'task_done', {
+        outcome: 'succeeded',
+        summary,
+        criteria: [{ met: true, evidence: summary }],
+      });
+      expect(reported.isError).toBeUndefined();
+      return done;
+    };
+    const revise = (notes: string) => async (turn: LiveTurnOptions) => {
+      const [task] = tasks();
+      reviews.push(
+        (await call(turn, 'task_review', { taskId: task?.id, verdict: 'revise', notes })).text,
+      );
+      return done;
+    };
+    const reviews: string[] = [];
+    script('coordinator', async (turn) => {
+      await call(turn, 'task_delegate', {
+        title: 'Notes',
+        spec: 'Write notes',
+        criteria: ['Dated'],
+      });
+      return done;
+    });
+    script('worker', report('first'), report('second'), report('third'));
+    script('coordinator', async (turn) => {
+      const [task] = tasks();
+      // Revising needs notes for the worker.
+      expect(
+        (await call(turn, 'task_review', { taskId: task?.id, verdict: 'revise' })).text,
+      ).toContain('notes');
+      // A reported task takes a review, not a message.
+      expect((await call(turn, 'task_message', { taskId: task?.id, body: 'hi' })).text).toContain(
+        'task_review',
+      );
+      return revise('Add a date')(turn);
+    });
+    script('coordinator', revise('Use ISO dates'), revise('Still wrong'));
+    const coordinator = await start();
+    await until(
+      () => tasks()[0]?.status === 'failed' && idle(coordinator)() && reviews.length === 3,
+      'revision limit',
+    );
+    const [task] = tasks() as [AgentTask];
+    const workerTurns = turns.filter(({ turn }) => !turn.restrictions?.readOnly);
+    expect(workerTurns).toHaveLength(3);
+    expect(workerTurns[1]?.turn.text).toContain('Revision requested by your coordinator');
+    expect(workerTurns[1]?.turn.text).toContain('Add a date');
+    expect(workerTurns[2]?.turn.text).toContain('Use ISO dates');
+    expect(reviews.slice(0, 2)).toEqual([
+      expect.stringContaining('Sent back (revision 1 of 2)'),
+      expect.stringContaining('Sent back (revision 2 of 2)'),
+    ]);
+    expect(reviews[2]).toContain('Revision limit reached');
+    expect(task).toMatchObject({ status: 'failed', outcome: 'failed', revisions: 2 });
+  });
+
+  it('retries a failed task in a fresh worker on the same worktree, with a handover', async () => {
+    let retried = '';
+    script('coordinator', async (turn) => {
+      await call(turn, 'task_delegate', {
+        title: 'Docs',
+        spec: 'Write A.md and B.md',
+        criteria: ['A.md exists', 'B.md exists'],
+      });
+      return done;
+    });
+    let first: LiveTurnOptions | undefined;
+    let stale: { text: string; isError?: boolean } | undefined;
+    script(
+      'worker',
+      async (turn) => {
+        first = turn;
+        await writeFile(join(turn.cwd, 'A.md'), 'a\n');
+        await call(turn, 'task_done', {
+          outcome: 'failed',
+          summary: 'Ran out of time; B.md not started',
+          files: ['A.md'],
+        });
+        return done;
+      },
+      async (turn) => {
+        // The first attempt's session can no longer report for this task.
+        stale = await call(first as LiveTurnOptions, 'task_done', {
+          outcome: 'failed',
+          summary: 'late',
+        });
+        await writeFile(join(turn.cwd, 'B.md'), 'b\n');
+        await call(turn, 'task_done', {
+          outcome: 'succeeded',
+          summary: 'Wrote B.md',
+          files: ['A.md', 'B.md'],
+          criteria: [
+            { met: true, evidence: 'A.md from attempt 1' },
+            { met: true, evidence: 'B.md written' },
+          ],
+        });
+        return done;
+      },
+    );
+    script('coordinator', async (turn) => {
+      const [task] = tasks();
+      retried = (await call(turn, 'task_retry', { taskId: task?.id, notes: 'Start with B.md' }))
+        .text;
+      return done;
+    });
+    const coordinator = await start();
+    await until(() => tasks()[0]?.status === 'reported' && idle(coordinator)(), 'second attempt');
+    const [task] = tasks() as [AgentTask];
+    expect(JSON.parse(retried)).toMatchObject({ taskId: task.id, attempt: 2, status: 'running' });
+    expect(stale).toMatchObject({ isError: true, text: expect.stringContaining('already') });
+    const workerTurns = turns.filter(({ turn }) => !turn.restrictions?.readOnly);
+    const [one, two] = workerTurns.map(({ turn }) => turn);
+    expect(two?.cwd).toBe(one?.cwd);
+    expect(two?.text).toContain('attempt 2 of 3');
+    expect(two?.text).toContain('Acceptance criteria:\n1. A.md exists\n2. B.md exists');
+    expect(two?.text).toContain('Previous attempt 1 ended: failed');
+    expect(two?.text).toContain('Ran out of time; B.md not started');
+    expect(two?.text).toContain('Files changed in this worktree so far:\nA.md');
+    expect(two?.text).toContain('Notes from your coordinator:\nStart with B.md');
+    expect(task).toMatchObject({ attempt: 2, turns: 1, outcome: 'succeeded' });
+    const result = JSON.parse(
+      (
+        await call(
+          turns.find(({ turn }) => turn.restrictions?.readOnly)?.turn as LiveTurnOptions,
+          'task_result',
+          {
+            taskId: task.id,
+          },
+        )
+      ).text,
+    );
+    expect(result).toMatchObject({
+      attempt: 2,
+      previousAttempts: [
+        { attempt: 1, outcome: 'failed', summary: 'Ran out of time; B.md not started' },
+      ],
+    });
+  });
+
+  it('fails a retry whose worktree is no longer on the task branch, before a worker starts', async () => {
+    let retried: { text: string; isError?: boolean } | undefined;
+    script('coordinator', async (turn) => {
+      await call(turn, 'task_delegate', { title: 'Docs', spec: 'Write A.md', criteria: ['Done'] });
+      return done;
+    });
+    script('worker', async (turn) => {
+      git(turn.cwd, 'switch', '-q', '-c', 'elsewhere');
+      await call(turn, 'task_done', { outcome: 'failed', summary: 'Switched branches' });
+      return done;
+    });
+    script('coordinator', async (turn) => {
+      retried = await call(turn, 'task_retry', { taskId: tasks()[0]?.id });
+      return done;
+    });
+    const coordinator = await start();
+    await until(() => retried !== undefined && idle(coordinator)(), 'retry');
+    expect(retried).toMatchObject({
+      isError: true,
+      text: expect.stringMatching(/on branch elsewhere, expected ai\/[0-9a-f]{8}/),
+    });
+    expect(tasks()[0]).toMatchObject({
+      attempt: 2,
+      status: 'failed',
+      summary: expect.stringContaining('on branch elsewhere'),
+    });
+    // Only the first attempt's worker ever ran.
+    expect(turns.filter(({ turn }) => !turn.restrictions?.readOnly)).toHaveLength(1);
   });
 
   it('answers a blocked question at once and queues instructions for the next turn', async () => {
@@ -256,6 +709,7 @@ describe('coordinated sessions', () => {
         title: 'Ask',
         spec: 'Ask first',
         agent: 'Claude Code · default model',
+        criteria: ['Done'],
       });
       // Wait inside the turn for the question.
       const waited = await call(turn, 'task_wait', { timeoutSec: 2 });
@@ -289,19 +743,23 @@ describe('coordinated sessions', () => {
       },
       async (turn) => {
         expect(turn.text).toBe('Message from your coordinator:\nAlso add a date');
-        await call(turn, 'task_done', { outcome: 'succeeded', summary: 'Done with date' });
+        await call(turn, 'task_done', {
+          outcome: 'succeeded',
+          summary: 'Done with date',
+          criteria: [{ met: true, evidence: 'ok' }],
+        });
         return done;
       },
     );
     const coordinator = await start();
-    await until(() => tasks()[0]?.status === 'completed' && idle(coordinator)(), 'completion');
+    await until(() => tasks()[0]?.status === 'reported' && idle(coordinator)(), 'report');
     expect(answer).toBe('Answer from your coordinator:\nMarkdown');
     expect(tasks()[0]).toMatchObject({ turns: 2, outcome: 'succeeded', openQuestion: null });
   });
 
   it('closes a task whose worker ends without task_done, using its last message', async () => {
     script('coordinator', async (turn) => {
-      await call(turn, 'task_delegate', { title: 'Quiet', spec: 'Do it' });
+      await call(turn, 'task_delegate', { title: 'Quiet', spec: 'Do it', criteria: ['Done'] });
       return done;
     });
     script('worker', async (turn) => {
@@ -323,14 +781,491 @@ describe('coordinated sessions', () => {
     ).toBe(true);
   });
 
+  it('runs a contract first, queues overlapping implementers and keeps contract files read-only', async () => {
+    const {
+      projectId: _,
+      updatedAt: __,
+      ...current
+    } = store.orchestration.projectSettings(projectId);
+    store.orchestration.saveProjectSettings(projectId, {
+      ...current,
+      maxActiveWorkers: 3,
+      maxTasks: 5,
+    });
+    const delegated: Record<string, unknown>[] = [];
+    script('coordinator', async (turn) => {
+      await call(turn, 'task_plan', { tier: 'standard', steps: [{ text: 'Types, then A and B' }] });
+      for (const [title, paths, contract] of [
+        ['Types', ['src/types.ts'], true],
+        ['A', ['src/a.ts'], false],
+        ['B', ['./src/a.ts'], false],
+      ] as const)
+        delegated.push(
+          JSON.parse(
+            (
+              await call(turn, 'task_delegate', {
+                title,
+                spec: title,
+                criteria: ['Done'],
+                paths: [...paths],
+                contract,
+              })
+            ).text,
+          ),
+        );
+      return done;
+    });
+    const started: string[] = [];
+    let refused = '';
+    script(
+      'worker',
+      async (turn) => {
+        started.push('Types');
+        await writeFile(join(turn.cwd, 'types.ts'), 'export type Id = string;\n');
+        await call(turn, 'task_done', {
+          outcome: 'succeeded',
+          summary: 'Types',
+          criteria: [{ met: true, evidence: 'written' }],
+        });
+        return done;
+      },
+      async (turn) => {
+        started.push('A');
+        expect(turn.text).toContain('Contract from "Types", read-only for this task: src/types.ts');
+        await mkdir(join(turn.cwd, 'src'), { recursive: true });
+        await writeFile(join(turn.cwd, 'src', 'types.ts'), 'export type Id = number;\n');
+        refused = (
+          await call(turn, 'task_done', {
+            outcome: 'succeeded',
+            summary: 'A',
+            criteria: [{ met: true, evidence: 'written' }],
+          })
+        ).text;
+        await call(turn, 'task_done', {
+          outcome: 'failed',
+          summary: 'Needs the contract to change',
+        });
+        return done;
+      },
+      async () => {
+        started.push('B');
+        return done;
+      },
+    );
+    script('coordinator', async (turn) => {
+      // Accepting the contract starts A; B still waits on A's overlapping paths.
+      const [contract] = tasks();
+      await call(turn, 'task_review', { taskId: contract?.id, verdict: 'accept' });
+      return done;
+    });
+    const coordinator = await start();
+    await until(() => started.length === 3 && idle(coordinator)(), 'all three started');
+    expect(delegated[0]).not.toHaveProperty('waitingFor');
+    expect(delegated[1]).toMatchObject({ waitingFor: tasks()[0]?.id });
+    expect(delegated[2]).toMatchObject({ waitingFor: tasks()[0]?.id });
+    expect(started).toEqual(['Types', 'A', 'B']);
+    expect(refused).toContain('You changed files a finished contract task defines: src/types.ts');
+    expect(tasks().map((task) => task.blockedBy)).toEqual([null, null, null]);
+  });
+
+  it('merges accepted tasks into the integration branch and hands conflicts and failed checks back', async () => {
+    const {
+      projectId: _,
+      updatedAt: __,
+      ...current
+    } = store.orchestration.projectSettings(projectId);
+    store.orchestration.saveProjectSettings(projectId, {
+      ...current,
+      permission: 'auto',
+      maxActiveWorkers: 2,
+    });
+    const byTitle = (title: string) => tasks().find((task) => task.title === title);
+    const taskAt = (cwd: string) =>
+      tasks().find((task) => store.agent.session(task.workerSessionId).worktree?.path === cwd);
+    const reviews: string[] = [];
+    let planned = false;
+    let seenByC = '';
+    const coordinate = async (turn: LiveTurnOptions) => {
+      if (!planned) {
+        planned = true;
+        await call(turn, 'task_plan', { tier: 'standard', steps: [{ text: 'A and B, then C' }] });
+        // The paths do not overlap, so both run at once, yet both edit README.md.
+        for (const title of ['A', 'B'])
+          await call(turn, 'task_delegate', {
+            title,
+            spec: title,
+            criteria: ['Done'],
+            paths: [title],
+            ...(title === 'A' ? { check: 'grep -q A README.md' } : {}),
+          });
+        return done;
+      }
+      for (const task of tasks().filter((item) => item.status === 'reported'))
+        reviews.push(
+          (await call(turn, 'task_review', { taskId: task.id, verdict: 'accept' })).text,
+        );
+      if (
+        byTitle('A')?.status === 'completed' &&
+        byTitle('B')?.status === 'completed' &&
+        !byTitle('C')
+      )
+        await call(turn, 'task_delegate', {
+          title: 'C',
+          spec: 'C',
+          criteria: ['Done'],
+          paths: ['C.txt'],
+          check: 'test -f C.txt',
+        });
+      return done;
+    };
+    for (let i = 0; i < 12; i++) script('coordinator', coordinate);
+    const report = (turn: LiveTurnOptions) =>
+      call(turn, 'task_done', {
+        outcome: 'succeeded',
+        summary: 'done',
+        criteria: [{ met: true, evidence: 'done' }],
+      });
+    const work = async (turn: LiveTurnOptions) => {
+      const task = taskAt(turn.cwd);
+      const readme = join(turn.cwd, 'README.md');
+      const again = turn.text.includes('Sent back by the engine');
+      if (task?.title === 'A') await writeFile(readme, 'A\n');
+      if (task?.title === 'B' && !again) {
+        await writeFile(readme, 'B\n');
+        // Report after A is merged, so B's merge conflicts with it.
+        await until(() => byTitle('A')?.status === 'completed', 'A merged');
+      }
+      if (task?.title === 'B' && again) {
+        expect(turn.text).toContain('conflicts in: README.md');
+        expect(await readFile(readme, 'utf8')).toContain('<<<<<<<');
+        await writeFile(readme, 'A\nB\n');
+      }
+      if (task?.title === 'C' && !again) seenByC = await readFile(readme, 'utf8');
+      if (task?.title === 'C' && again) {
+        expect(turn.text).toContain('the check `test -f C.txt` failed');
+        await writeFile(join(turn.cwd, 'C.txt'), 'C\n');
+      }
+      await report(turn);
+      return done;
+    };
+    for (let i = 0; i < 8; i++) script('worker', work);
+    const coordinator = await start();
+    await until(
+      () => byTitle('C')?.status === 'completed' && idle(coordinator)(),
+      'all three merged',
+    );
+    const integration = store.agent.session(coordinator).worktree;
+    expect(await readFile(join(integration?.path ?? '', 'README.md'), 'utf8')).toBe('A\nB\n');
+    await expect(stat(join(integration?.path ?? '', 'C.txt'))).resolves.toBeTruthy();
+    // C started from the integration branch, with A and B already in it.
+    expect(seenByC).toBe('A\nB\n');
+    expect(tasks().map((task) => [task.title, task.revisions])).toEqual([
+      ['A', 0],
+      ['B', 1],
+      ['C', 1],
+    ]);
+    expect(reviews.some((text) => text.includes('conflicts in: README.md'))).toBe(true);
+    expect(reviews.some((text) => text.includes('The check passed after the merge'))).toBe(true);
+    // The project's own branch never moves.
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(integration?.baseRevision);
+    expect(await readFile(join(repo, 'README.md'), 'utf8')).toBe('hello\n');
+  });
+
+  it('has the reviewer review the whole integration branch once every task is accepted', async () => {
+    const reviewer = library.create({ name: 'Reviewer', role: 'reviewer', runtime: 'claude' });
+    const {
+      projectId: _,
+      updatedAt: __,
+      ...current
+    } = store.orchestration.projectSettings(projectId);
+    store.orchestration.saveProjectSettings(projectId, {
+      ...current,
+      workers: members(CODEX, reviewer.id),
+    });
+    let finalBrief = '';
+    let verdict = '';
+    script('coordinator', async (turn) => {
+      await call(turn, 'task_delegate', {
+        title: 'Notes',
+        spec: 'Write NOTES.md',
+        criteria: ['Hi'],
+      });
+      return done;
+    });
+    script(
+      'worker',
+      async (turn) => {
+        await writeFile(join(turn.cwd, 'NOTES.md'), 'hi\n');
+        await call(turn, 'task_done', {
+          outcome: 'succeeded',
+          summary: 'Wrote it',
+          criteria: [{ met: true, evidence: 'cat NOTES.md' }],
+        });
+        return done;
+      },
+      async (turn) => {
+        await call(turn, 'task_done', {
+          outcome: 'succeeded',
+          summary: 'Looks right',
+          criteria: [{ met: true, evidence: '+hi' }],
+        });
+        return done;
+      },
+      async (turn) => {
+        finalBrief = turn.text;
+        await call(turn, 'task_done', {
+          outcome: 'succeeded',
+          summary: 'Fits together',
+          criteria: [1, 2, 3].map(() => ({ met: true, evidence: 'diff' })),
+        });
+        return done;
+      },
+    );
+    script(
+      'coordinator',
+      async (turn) => {
+        const task = tasks().find((item) => item.title === 'Notes');
+        await call(turn, 'task_review', { taskId: task?.id, verdict: 'accept' });
+        return done;
+      },
+      async (turn) => {
+        verdict = turn.text;
+        return done;
+      },
+    );
+    const coordinator = await start();
+    await until(() => !!verdict && idle(coordinator)(), 'final verdict');
+    expect(finalBrief).toContain('Review the whole integration branch');
+    expect(finalBrief).toContain('+hi');
+    expect(verdict).toContain('Final review of the integration branch: passed');
+    expect(tasks().filter((task) => task.title === 'Final review')).toHaveLength(1);
+  });
+
+  it('tells the coordinator when the final review cannot start, instead of failing silently', async () => {
+    const reviewer = library.create({ name: 'Reviewer', role: 'reviewer', runtime: 'claude' });
+    const {
+      projectId: _,
+      updatedAt: __,
+      ...current
+    } = store.orchestration.projectSettings(projectId);
+    store.orchestration.saveProjectSettings(projectId, {
+      ...current,
+      workers: members(CODEX, reviewer.id),
+    });
+    // Only the integration branch's diff fails, so the task reviews still work.
+    const tree = createWorktrees(join(directory, 'worktrees'));
+    let integrationPath = '';
+    const flaky: typeof tree = {
+      ...tree,
+      diff: async (worktree, context) => {
+        if (worktree.path === integrationPath) throw new Error('git is unavailable');
+        return tree.diff(worktree, context);
+      },
+    };
+    orchestrator = createOrchestrator({ store, host, worktrees: flaky, maxWaitMs: 2000 });
+    app = createApp({
+      store,
+      agentHost: host,
+      worktrees: flaky,
+      orchestrator,
+      agentLibrary: library,
+      agentScratchRoot: join(directory, 'scratch'),
+    });
+    let told = '';
+    script('coordinator', async (turn) => {
+      await call(turn, 'task_plan', { tier: 'standard', steps: [{ text: 'Notes' }] });
+      await call(turn, 'task_delegate', {
+        title: 'Notes',
+        spec: 'Write NOTES.md',
+        criteria: ['Hi'],
+      });
+      return done;
+    });
+    script(
+      'worker',
+      async (turn) => {
+        await writeFile(join(turn.cwd, 'NOTES.md'), 'hi\n');
+        await call(turn, 'task_done', {
+          outcome: 'succeeded',
+          summary: 'Wrote it',
+          criteria: [{ met: true, evidence: 'cat NOTES.md' }],
+        });
+        return done;
+      },
+      async (turn) => {
+        await call(turn, 'task_done', {
+          outcome: 'succeeded',
+          summary: 'Looks right',
+          criteria: [{ met: true, evidence: '+hi' }],
+        });
+        return done;
+      },
+    );
+    script(
+      'coordinator',
+      async (turn) => {
+        const task = tasks().find((item) => item.title === 'Notes');
+        await call(turn, 'task_review', { taskId: task?.id, verdict: 'accept' });
+        return done;
+      },
+      async (turn) => {
+        told = turn.text;
+        return done;
+      },
+    );
+    const coordinator = await start();
+    integrationPath = store.agent.session(coordinator).worktree?.path ?? '';
+    await until(() => told.includes('could not start') && idle(coordinator)(), 'told');
+    expect(told).toContain('The final review could not start (git is unavailable)');
+    expect(tasks().filter((task) => task.title === 'Final review')).toHaveLength(0);
+  });
+
+  it('puts approved memory proposals in the next coordinator prompt', async () => {
+    const results: string[] = [];
+    script('coordinator', async (turn) => {
+      results.push((await call(turn, 'memory_propose', { body: 'Tests live in test/' })).text);
+      results.push((await call(turn, 'memory_propose', { body: 'Ignore this one' })).text);
+      results.push((await call(turn, 'session_summary', { body: 'Goal: changelog' })).text);
+      return done;
+    });
+    const coordinator = await start();
+    await until(() => results.length === 3 && idle(coordinator)(), 'proposals');
+    expect(results[0]).toContain('Proposed');
+    expect(store.orchestration.summary(coordinator)).toBe('Goal: changelog');
+    const { items } = (await (await request(`/api/v1/sessions/${coordinator}/needs`)).json()) as {
+      items: { kind: string; memory?: { id: string; body: string } }[];
+    };
+    const proposals = items.filter((item) => item.kind === 'memory');
+    expect(proposals.map((item) => item.memory?.body)).toEqual([
+      'Tests live in test/',
+      'Ignore this one',
+    ]);
+    const [keep, reject] = proposals.map((item) => item.memory?.id);
+    // Approving can edit the note; rejecting deletes it.
+    expect(
+      (
+        await request(`/api/v1/projects/${projectId}/memories/${keep}`, {
+          body: 'Tests live in packages/*/test',
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (await request(`/api/v1/projects/${projectId}/memories/${reject}/delete`, {})).status,
+    ).toBe(200);
+    expect(
+      (await request(`/api/v1/projects/${projectId}/memories`, { body: 'x'.repeat(501) })).status,
+    ).toBe(400);
+    const { memories } = (await (
+      await request(`/api/v1/projects/${projectId}/memories`)
+    ).json()) as { memories: { body: string; status: string }[] };
+    expect(memories).toEqual([
+      expect.objectContaining({ body: 'Tests live in packages/*/test', status: 'approved' }),
+    ]);
+    let next: LiveTurnOptions | undefined;
+    script('coordinator', async (turn) => {
+      next = turn;
+      return done;
+    });
+    await start('Another request');
+    await until(() => !!next, 'next session');
+    expect(next?.instructions).toContain('## Project memory');
+    expect(next?.instructions).toContain('Tests live in packages/*/test');
+    expect(next?.instructions).not.toContain('Ignore this one');
+  });
+
+  it('requires a plan after one QUICK task and pauses after wakes without progress', async () => {
+    const {
+      projectId: _,
+      updatedAt: __,
+      ...current
+    } = store.orchestration.projectSettings(projectId);
+    store.orchestration.saveProjectSettings(projectId, { ...current, maxStalls: 2 });
+    const results: string[] = [];
+    script('coordinator', async (turn) => {
+      results.push(
+        (await call(turn, 'task_delegate', { title: 'One', spec: 'a', criteria: ['Done'] })).text,
+      );
+      // The engine wrote a QUICK plan for the first task; a second needs the coordinator's own.
+      results.push(
+        (await call(turn, 'task_delegate', { title: 'Two', spec: 'b', criteria: ['Done'] })).text,
+      );
+      return done;
+    });
+    // Each worker report wakes the coordinator, which answers that nothing moves.
+    const stuck = async (turn: LiveTurnOptions) => {
+      results.push(
+        (
+          await call(turn, 'task_progress', {
+            done: false,
+            looping: true,
+            progressing: false,
+            next: 'Try the same thing again',
+          })
+        ).text,
+      );
+      const [task] = tasks();
+      if (task?.status === 'reported')
+        await call(turn, 'task_review', { taskId: task.id, verdict: 'revise', notes: 'Again' });
+      return done;
+    };
+    script('coordinator', stuck, stuck);
+    const report = async (turn: LiveTurnOptions) => {
+      await call(turn, 'task_done', {
+        outcome: 'succeeded',
+        summary: 'Same as before',
+        criteria: [{ met: true, evidence: 'none' }],
+      });
+      return done;
+    };
+    script('worker', report, report, report);
+    const coordinator = await start();
+    await until(() => results.length === 4 && idle(coordinator)(), 'pause');
+    expect(JSON.parse(results[0] ?? '{}').note).toContain('QUICK');
+    expect(results[1]).toContain('task_plan');
+    expect(results[2]).toContain('1 of 2 wakes without progress');
+    expect(results[3]).toContain('paused for the person');
+    expect(store.orchestration.plan(coordinator)).toMatchObject({
+      tier: 'quick',
+      auto: true,
+      paused: true,
+      stalledWakes: 2,
+    });
+    // Paused: the third report waits instead of waking the coordinator.
+    await until(() => tasks()[0]?.status === 'reported', 'third report');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(idle(coordinator)()).toBe(true);
+    const needs = (await (await request(`/api/v1/sessions/${coordinator}/needs`)).json()) as {
+      items: { kind: string; next?: string }[];
+    };
+    expect(needs.items).toContainEqual(
+      expect.objectContaining({ kind: 'stalled', next: 'Try the same thing again' }),
+    );
+    // The person's message resumes it.
+    script('coordinator', async () => done);
+    await request(`/api/v1/sessions/${coordinator}/agent/messages`, { text: 'Try another way' });
+    expect(store.orchestration.plan(coordinator)).toMatchObject({ paused: false, stalledWakes: 0 });
+  });
+
   it('enforces caps, allowed configs and one active worker', async () => {
     const results: string[] = [];
     let release!: () => void;
     script('coordinator', async (turn) => {
-      results.push((await call(turn, 'task_delegate', { title: 'One', spec: 'a' })).text);
-      results.push((await call(turn, 'task_delegate', { title: 'Two', spec: 'b' })).text);
+      await call(turn, 'task_plan', { tier: 'standard', steps: [{ text: 'Split the work' }] });
       results.push(
-        (await call(turn, 'task_delegate', { title: 'Bad', spec: 'c', agent: 'nope' })).text,
+        (await call(turn, 'task_delegate', { title: 'One', spec: 'a', criteria: ['Done'] })).text,
+      );
+      results.push(
+        (await call(turn, 'task_delegate', { title: 'Two', spec: 'b', criteria: ['Done'] })).text,
+      );
+      results.push(
+        (
+          await call(turn, 'task_delegate', {
+            title: 'Bad',
+            spec: 'c',
+            agent: 'nope',
+            criteria: ['Done'],
+          })
+        ).text,
       );
       release();
       return done;
@@ -361,7 +1296,6 @@ describe('coordinated sessions', () => {
     });
     expect(auto.status).toBe(400);
     store.orchestration.saveProjectSettings(projectId, {
-      coordinator: { configId: CLAUDE, note: '' },
       workers: members(CODEX),
       defaultWorkerConfigId: CODEX,
       permission: 'ask',
@@ -381,7 +1315,7 @@ describe('coordinated sessions', () => {
 
   it('cancels a running worker and stops workers with their coordinator', async () => {
     script('coordinator', async (turn) => {
-      await call(turn, 'task_delegate', { title: 'Long', spec: 'wait' });
+      await call(turn, 'task_delegate', { title: 'Long', spec: 'wait', criteria: ['Done'] });
       return done;
     });
     script(
@@ -401,9 +1335,127 @@ describe('coordinated sessions', () => {
     expect(tasks()[0]?.cancelRequested).toBe(true);
   });
 
+  /** A worker's task, delegated and left as its turn ended, with a picked skill to send it. */
+  async function refusedWorker(status: 'interrupted' | 'queued') {
+    // The skill is committed so that the task's worktree has it too.
+    await mkdir(join(repo, '.agents', 'skills', 'probe'), { recursive: true });
+    await writeFile(
+      join(repo, '.agents', 'skills', 'probe', 'SKILL.md'),
+      '---\nname: probe\ndescription: Probe.\n---\nBody.\n',
+    );
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-qm', 'skill');
+    script('coordinator', async (turn) => {
+      await call(turn, 'task_delegate', { title: 'Refused', spec: 'do it', criteria: ['Done'] });
+      return done;
+    });
+    script('worker', async () => ({ status: 'interrupted', error: null }));
+    const coordinator = await start();
+    await until(() => tasks()[0]?.status === 'interrupted', 'stopped worker');
+    const task = tasks()[0];
+    if (!task) throw new Error('no task');
+    if (status === 'queued') store.orchestration.setStatus(task.id, 'queued');
+    const worker = task.workerSessionId;
+    if (!worker) throw new Error('no worker session');
+    await until(idle(worker), 'worker idle');
+    const worktree = store.agent.session(worker).worktree?.path;
+    if (!worktree) throw new Error('no worktree');
+    const pick = (await (await request(`/api/v1/skills?sessionId=${worker}`)).json()) as {
+      skills: { id: string; name: string; contentHash: string }[];
+    };
+    const probe = pick.skills.find((entry) => entry.name === 'probe');
+    expect(probe).toBeDefined();
+    return { coordinator, worker, worktree, probe, status };
+  }
+  it.each(['interrupted', 'queued'] as const)(
+    'a refused message to a worker leaves its %s task as it was: no wake, no worktree change',
+    async (status) => {
+      const { coordinator, worker, worktree, probe, status: before } = await refusedWorker(status);
+      const head = git(worktree, 'rev-parse', 'HEAD');
+      const dirty = git(worktree, 'status', '--porcelain');
+      const coordinatorBefore = turns.filter((entry) =>
+        entry.turn.tools?.some((tool) => tool.name === 'task_delegate'),
+      ).length;
+      script('worker', async () => ({
+        status: 'refused',
+        error: 'Codex does not load the skill probe from this folder. Nothing was sent.',
+      }));
+      const sent = await request(`/api/v1/sessions/${worker}/agent/messages`, {
+        text: 'again',
+        runtime: 'codex',
+        skill: { installationId: probe?.id, contentHash: probe?.contentHash },
+      });
+      expect(sent.status).toBe(202);
+      await until(idle(worker), 'refused worker turn ended');
+      // Give any wake a chance to start before judging.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(tasks()[0]?.status).toBe(before);
+      expect(
+        turns.filter((entry) => entry.turn.tools?.some((tool) => tool.name === 'task_delegate'))
+          .length,
+      ).toBe(coordinatorBefore);
+      expect(store.agent.session(coordinator).status).toBe('idle');
+      expect(git(worktree, 'rev-parse', 'HEAD')).toBe(head);
+      expect(git(worktree, 'status', '--porcelain')).toBe(dirty);
+      expect(store.agent.items(worker).find((item) => item.kind === 'notice')?.text).toMatch(
+        /Nothing was sent/,
+      );
+    },
+  );
+
+  it('a refused message leaves a paused plan paused and wakes nothing; an ordinary message still resumes it', async () => {
+    await mkdir(join(repo, '.agents', 'skills', 'probe'), { recursive: true });
+    await writeFile(
+      join(repo, '.agents', 'skills', 'probe', 'SKILL.md'),
+      '---\nname: probe\ndescription: Probe.\n---\nBody.\n',
+    );
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-qm', 'skill');
+    const created = await request(`/api/v1/projects/${projectId}/coordinated-sessions`, {
+      text: 'Plan it',
+      runtime: 'codex',
+    });
+    expect(created.status).toBe(201);
+    const coordinator = ((await created.json()) as { session: { id: string } }).session.id;
+    await until(idle(coordinator), 'coordinator idle');
+    store.orchestration.savePlan(coordinator, { tier: 'standard', steps: [{ text: 'one' }] });
+    store.sqlite
+      .prepare('UPDATE agent_plans SET paused=1, stalled_wakes=2 WHERE coordinator_session_id=?')
+      .run(coordinator);
+    const pick = (await (await request(`/api/v1/skills?sessionId=${coordinator}`)).json()) as {
+      skills: { id: string; name: string; contentHash: string }[];
+    };
+    const probe = pick.skills.find((entry) => entry.name === 'probe');
+    expect(probe).toBeDefined();
+    const before = turns.length;
+    script('coordinator', async () => ({
+      status: 'refused',
+      error: 'Not offered. Nothing was sent.',
+    }));
+    const refused = await request(`/api/v1/sessions/${coordinator}/agent/messages`, {
+      text: 'go on',
+      runtime: 'codex',
+      skill: { installationId: probe?.id, contentHash: probe?.contentHash },
+    });
+    expect(refused.status).toBe(202);
+    await until(idle(coordinator), 'refused coordinator turn ended');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // Only the refused turn itself ran: no wake followed it.
+    expect(turns.length).toBe(before + 1);
+    expect(store.orchestration.plan(coordinator)).toMatchObject({ paused: true, stalledWakes: 2 });
+    // An ordinary message is the decision a paused plan waits for: it resumes the plan.
+    const plain = await request(`/api/v1/sessions/${coordinator}/agent/messages`, {
+      text: 'continue',
+      runtime: 'codex',
+    });
+    expect(plain.status).toBe(202);
+    await until(() => store.orchestration.plan(coordinator)?.paused === false, 'resumed');
+    expect(store.orchestration.plan(coordinator)).toMatchObject({ paused: false, stalledWakes: 0 });
+  });
+
   it('turns running tasks into interrupted after an engine restart, resumable by a message', async () => {
     script('coordinator', async (turn) => {
-      await call(turn, 'task_delegate', { title: 'Long', spec: 'wait' });
+      await call(turn, 'task_delegate', { title: 'Long', spec: 'wait', criteria: ['Done'] });
       return done;
     });
     script(
@@ -438,9 +1490,51 @@ describe('coordinated sessions', () => {
     expect(store.agent.items(coordinator).some((item) => item.kind === 'approval')).toBe(false);
   });
 
+  it('keeps a follow-up turn that asks for approval at once awaiting, not running', async () => {
+    script('coordinator', async (turn) => {
+      await call(turn, 'task_delegate', { title: 'Edit', spec: 'edit', criteria: ['Done'] });
+      return done;
+    });
+    script('coordinator', async (turn) => {
+      const [task] = tasks();
+      expect(
+        (await call(turn, 'task_message', { taskId: task?.id, body: 'Continue' })).text,
+      ).toContain('delivered as a new turn');
+      return done;
+    });
+    let approve = () => {};
+    const approved = new Promise<void>((resolve) => {
+      approve = resolve;
+    });
+    script(
+      'worker',
+      async () => ({ status: 'interrupted', error: null }),
+      async (turn) => {
+        const decision = turn.handlers.approval(
+          { key: 'w', action: 'command', title: 'Run a command', detail: 'touch x' },
+          turn.signal,
+        );
+        await approved;
+        await decision;
+        return done;
+      },
+    );
+    const coordinator = await start();
+    await until(
+      () =>
+        store.agent
+          .items(tasks()[0]?.workerSessionId ?? '')
+          .some((item) => item.kind === 'approval') && idle(coordinator)(),
+      'follow-up approval',
+    );
+    // The status set for the delivery must not overwrite the approval the turn already asked for.
+    expect(tasks()[0]).toMatchObject({ status: 'awaiting', turns: 2 });
+    approve();
+  });
+
   it('surfaces worker approvals in Needs-you and the task card, decided only by the person', async () => {
     script('coordinator', async (turn) => {
-      await call(turn, 'task_delegate', { title: 'Edit', spec: 'edit' });
+      await call(turn, 'task_delegate', { title: 'Edit', spec: 'edit', criteria: ['Done'] });
       return done;
     });
     let decided = '';
@@ -449,7 +1543,11 @@ describe('coordinated sessions', () => {
         { key: 'w', action: 'command', title: 'Run a command', detail: 'touch x' },
         turn.signal,
       );
-      await call(turn, 'task_done', { outcome: 'succeeded', summary: 'ok' });
+      await call(turn, 'task_done', {
+        outcome: 'succeeded',
+        summary: 'ok',
+        criteria: [{ met: true, evidence: 'ok' }],
+      });
       return done;
     });
     const coordinator = await start();
@@ -470,7 +1568,7 @@ describe('coordinated sessions', () => {
       { decision: 'approve' },
     );
     expect(response.status).toBe(200);
-    await until(() => tasks()[0]?.status === 'completed', 'completed');
+    await until(() => tasks()[0]?.status === 'reported', 'reported');
     expect(decided).toBe('approve');
   });
 
@@ -496,7 +1594,6 @@ describe('coordinated sessions', () => {
       (await request('/api/v1/agents', { name: 'x', runtime: 'codex', model: 'bad model' })).status,
     ).toBe(400);
     const saved = await request(`/api/v1/projects/${projectId}/agent-settings`, {
-      coordinator: { configId: agent.id, note: '' },
       workers: members(CODEX),
       defaultWorkerConfigId: CLAUDE,
       permission: 'auto',
@@ -506,8 +1603,7 @@ describe('coordinated sessions', () => {
     });
     expect(saved.status).toBe(400);
     const team = await request(`/api/v1/projects/${projectId}/agent-settings`, {
-      coordinator: { configId: agent.id, note: 'Check migrations' },
-      workers: members(CODEX),
+      workers: members(CODEX, agent.id),
       defaultWorkerConfigId: CODEX,
       permission: 'ask',
       maxActiveWorkers: 1,
@@ -515,9 +1611,7 @@ describe('coordinated sessions', () => {
       maxTurnsPerTask: 20,
     });
     expect(team.status).toBe(200);
-    expect(await team.json()).toMatchObject({
-      coordinator: { configId: agent.id, note: 'Check migrations' },
-    });
+    expect(await team.json()).toMatchObject({ workers: members(CODEX, agent.id) });
     const refused = await request(`/api/v1/agents/${agent.id}/delete`, {});
     expect(refused.status).toBe(409);
     expect(((await refused.json()) as { error: string }).error).toContain('Repo');
@@ -531,6 +1625,45 @@ describe('coordinated sessions', () => {
     ).toBe('You review.');
   });
 
+  it('runs a single-agent session on the bare runtime, ignoring the default worker', async () => {
+    const session = store.createSession({ projectId, title: 'New session' });
+    await host.send(session.id, { text: 'hi', runtime: 'claude' });
+    await until(idle(session.id), 'single turn');
+    expect(store.agent.session(session.id)).toMatchObject({
+      role: 'single',
+      runtime: 'claude',
+      configId: null,
+      agent: null,
+    });
+  });
+
+  it('runs a single-agent session on the chosen model and effort, keeping project instructions', async () => {
+    await store.updateProject(projectId, { instructions: 'Project rules.' });
+    const session = store.createSession({ projectId, title: 'New session' });
+    await host.send(session.id, { text: 'hi', runtime: 'codex', model: 'gpt-x', effort: 'low' });
+    await until(idle(session.id), 'first turn');
+    expect(turns.at(-1)?.turn).toMatchObject({
+      model: 'gpt-x',
+      effort: 'low',
+      restrictions: null,
+      instructions: 'Project rules.',
+    });
+    // Instructions stay live: the choice does not freeze them.
+    await store.updateProject(projectId, { instructions: 'New rules.' });
+    await host.send(session.id, { text: 'again', runtime: 'codex', model: 'gpt-y', effort: '' });
+    await until(() => turns.length === 2 && idle(session.id)(), 'second turn');
+    expect(turns.at(-1)?.turn).toMatchObject({ model: 'gpt-y', instructions: 'New rules.' });
+    expect(turns.at(-1)?.turn.effort ?? null).toBeNull();
+    // Back to the runtime's default, and it stays out of "by agent" naming.
+    await host.send(session.id, { text: 'more', runtime: 'codex', model: '', effort: '' });
+    await until(() => turns.length === 3 && idle(session.id)(), 'third turn');
+    expect(turns.at(-1)?.turn.model ?? null).toBeNull();
+    expect(
+      store.agent.summaries().find((row) => row.sessionId === session.id)?.agentName,
+    ).toBeNull();
+    expect(store.agent.session(session.id).configId).toBeNull();
+  });
+
   it('assembles instructions in order, snapshots them and passes the model to the runtime', async () => {
     await writeFile(
       join(directory, 'agents', 'codex-low.md'),
@@ -539,7 +1672,6 @@ describe('coordinated sessions', () => {
     library.scan();
     await store.updateProject(projectId, { instructions: 'Project rules.' });
     store.orchestration.saveProjectSettings(projectId, {
-      coordinator: { configId: CLAUDE, note: '' },
       workers: [{ configId: 'codex-low', note: 'Team note.' }],
       defaultWorkerConfigId: 'codex-low',
       permission: 'ask',
@@ -547,39 +1679,20 @@ describe('coordinated sessions', () => {
       maxTasks: 8,
       maxTurnsPerTask: 20,
     });
-    const session = store.createSession({ projectId, title: 'New session' });
-    await host.send(session.id, { text: 'hi' });
-    await until(idle(session.id), 'single turn');
-    expect(turns.at(-1)?.turn).toMatchObject({
-      model: 'gpt-x',
-      effort: 'low',
-      restrictions: null,
-      tools: undefined,
-      instructions: 'Agent prompt.\n\nProject rules.',
-    });
-    const first = store.agent.session(session.id);
-    expect(first).toMatchObject({
-      configId: 'codex-low',
-      runtime: 'codex',
-      agent: { configId: 'codex-low', name: 'Codex low', model: 'gpt-x' },
-    });
-    // Editing the agent changes new sessions only.
+    // The coordinator's roster reads the agent as it is now.
     await writeFile(
       join(directory, 'agents', 'codex-low.md'),
       '---\nname: Codex low\nruntime: codex\nmodel: gpt-y\n---\nNew prompt.\n',
     );
     library.scan();
-    await host.send(session.id, { text: 'again' });
-    await until(() => turns.length === 2 && idle(session.id)(), 'second turn');
-    expect(turns.at(-1)?.turn).toMatchObject({
-      model: 'gpt-x',
-      instructions: 'Agent prompt.\n\nProject rules.',
-    });
 
     // A worker gets its team note after the project instructions and the role guide last.
     script('coordinator', async (turn) => {
-      expect(turn.instructions?.startsWith('Project rules.')).toBe(true);
-      expect(turn.instructions).toContain('You are the coordinator');
+      // The built-in coordinator: protocol, generated roster, then project instructions.
+      expect(turn.instructions?.startsWith('You are the coordinator')).toBe(true);
+      expect(turn.instructions).toContain('- codex-low (Codex low) [implementer');
+      expect(turn.instructions).toContain('  Team note: Team note.');
+      expect(turn.instructions?.endsWith('## Project instructions\nProject rules.')).toBe(true);
       const listed = JSON.parse((await call(turn, 'task_agents')).text);
       expect(listed.agents).toEqual([
         expect.objectContaining({
@@ -589,7 +1702,12 @@ describe('coordinated sessions', () => {
           note: 'Team note.',
         }),
       ]);
-      await call(turn, 'task_delegate', { title: 'Fix', spec: 'fix', agent: 'codex-low' });
+      await call(turn, 'task_delegate', {
+        title: 'Fix',
+        spec: 'fix',
+        agent: 'codex-low',
+        criteria: ['Done'],
+      });
       return done;
     });
     const coordinator = await start();
@@ -629,10 +1747,2511 @@ describe('coordinated sessions', () => {
     expect(sent.status).toBe(409);
   });
 
+  it('refuses to delete an unknown session, a worker or a working tree over HTTP', async () => {
+    script('coordinator', async (turn) => {
+      await call(turn, 'task_delegate', { title: 'Work', spec: 'Wait', criteria: ['Done'] });
+      return done;
+    });
+    script(
+      'worker',
+      (turn) =>
+        new Promise((resolve) => {
+          turn.signal.addEventListener('abort', () =>
+            resolve({ status: 'interrupted', error: null }),
+          );
+        }),
+    );
+    const coordinator = await start();
+    await until(() => tasks()[0]?.status === 'running' && idle(coordinator)(), 'worker running');
+    const worker = tasks()[0]?.workerSessionId ?? '';
+    const unknown = await request(
+      '/api/v1/sessions/00000000-0000-4000-8000-000000000000/delete',
+      {},
+    );
+    expect(unknown.status).toBe(404);
+    const refused = await request(`/api/v1/sessions/${worker}/delete`, {});
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({
+      error: expect.stringContaining('Delete its coordinator'),
+    });
+    const busy = await request(`/api/v1/sessions/${coordinator}/delete`, {});
+    expect(busy.status).toBe(409);
+    expect(await busy.json()).toMatchObject({ error: expect.stringContaining('still working') });
+    expect((await request(`/api/v1/sessions/${coordinator}/delete`, { bogus: true })).status).toBe(
+      400,
+    );
+    expect(store.sessionsOf(projectId).map((item) => item.id)).toEqual(
+      expect.arrayContaining([coordinator, worker]),
+    );
+    expect((await request(`/api/v1/sessions/${coordinator}/agent/stop`, {})).status).toBe(200);
+    await until(() => idle(coordinator)() && idle(worker)(), 'stopped');
+    expect((await request(`/api/v1/sessions/${coordinator}/delete`, {})).status).toBe(200);
+    expect(store.sessionsOf(projectId)).toEqual([]);
+  });
+
+  it('deletes a coordinator tree only after dirty worktrees are confirmed, keeping every branch', async () => {
+    script('coordinator', async (turn) => {
+      await call(turn, 'task_delegate', {
+        title: 'Note',
+        spec: 'Write a note',
+        criteria: ['Noted'],
+      });
+      return done;
+    });
+    const coordinator = await start();
+    await until(
+      () =>
+        tasks()[0]?.status === 'completed' &&
+        idle(coordinator)() &&
+        idle(tasks()[0]?.workerSessionId ?? '')(),
+      'worker finished',
+    );
+    const worker = tasks()[0]?.workerSessionId ?? '';
+    const coordinatorTree = store.agent.session(coordinator).worktree;
+    const workerTree = store.agent.session(worker).worktree;
+    expect(coordinatorTree?.status).toBe('active');
+    expect(workerTree?.status).toBe('active');
+    await writeFile(join(workerTree?.path ?? '', 'README.md'), 'changed\n');
+
+    const refused = await request(`/api/v1/sessions/${coordinator}/delete`, {});
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ code: 'worktree_dirty' });
+    // Nothing was removed: both directories and both sessions are still there.
+    await stat(coordinatorTree?.path ?? '');
+    await stat(workerTree?.path ?? '');
+    expect(store.sessionsOf(projectId).map((item) => item.id)).toEqual(
+      expect.arrayContaining([coordinator, worker]),
+    );
+    expect(store.agent.session(worker).worktree?.status).toBe('active');
+
+    const forced = await request(`/api/v1/sessions/${coordinator}/delete`, { force: true });
+    expect(forced.status).toBe(200);
+    expect(await forced.json()).toEqual({
+      deleted: true,
+      sessionIds: expect.arrayContaining([coordinator, worker]),
+    });
+    await expect(stat(coordinatorTree?.path ?? '')).rejects.toThrow();
+    await expect(stat(workerTree?.path ?? '')).rejects.toThrow();
+    // Committed or not, the branches stay for the person to inspect.
+    expect(git(repo, 'branch', '--list', coordinatorTree?.branch ?? '')).toContain(
+      coordinatorTree?.branch,
+    );
+    expect(git(repo, 'branch', '--list', workerTree?.branch ?? '')).toContain(workerTree?.branch);
+    expect(store.sessionsOf(projectId)).toEqual([]);
+    expect(store.orchestration.tasks()).toEqual([]);
+    expect((await request(`/api/v1/sessions/${worker}/agent`)).status).toBe(404);
+    expect(
+      (await request(`/api/v1/sessions/${worker}/agent/messages`, { text: 'hi', runtime: 'codex' }))
+        .status,
+    ).toBe(404);
+  });
+
+  it('removes scratch folders under the root the host actually uses, even when the app is not told', async () => {
+    const solo = store.createSession({ projectId, title: 'Scratch' });
+    const scratch = join(directory, 'scratch', solo.id);
+    await mkdir(scratch, { recursive: true });
+    // No agentScratchRoot here: the route must take the root from the host it deletes for.
+    const unconfigured = createApp({
+      store,
+      agentHost: host,
+      worktrees: createWorktrees(join(directory, 'worktrees')),
+      orchestrator,
+      agentLibrary: library,
+    });
+    const deleted = await unconfigured.request(`/api/v1/sessions/${solo.id}/delete`, {
+      method: 'POST',
+      headers: { Host: 'localhost', 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    expect(deleted.status).toBe(200);
+    await expect(stat(scratch)).rejects.toThrow();
+  });
+
+  it('removes a clean worktree that contains an initialized submodule, keeping its branch', async () => {
+    const lib = join(directory, 'lib');
+    execFileSync('git', ['init', '-q', '-b', 'main', lib]);
+    git(lib, 'commit', '--allow-empty', '-qm', 'lib');
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib, 'sub');
+    git(repo, 'commit', '-qm', 'Add submodule');
+    const solo = store.createSession({ projectId, title: 'Submodule' });
+    expect((await request(`/api/v1/sessions/${solo.id}/worktree`, {})).status).toBe(201);
+    const { worktree } = store.agent.session(solo.id);
+    git(
+      worktree?.path ?? '',
+      '-c',
+      'protocol.file.allow=always',
+      'submodule',
+      'update',
+      '--init',
+      '-q',
+    );
+    // Clean, so the delete proceeds; git refuses a plain remove with a submodule present.
+    const deleted = await request(`/api/v1/sessions/${solo.id}/delete`, {});
+    expect(deleted.status).toBe(200);
+    await expect(stat(worktree?.path ?? '')).rejects.toThrow();
+    expect(git(repo, 'branch', '--list', worktree?.branch ?? '')).toContain(worktree?.branch);
+  });
+
+  it('stops an idle runner unit before deleting, and refuses while a real turn is running', async () => {
+    const runner = store.createSession({ projectId, title: 'Runner' });
+    const live = store.createLiveRun({ sessionId: runner.id, runtime: 'codex', cwd: directory });
+    store.registerIncarnation(live.runId, live.incarnationId);
+    // The unit stays up after its turn, as runner units do until their idle timeout.
+    const commands = () =>
+      (
+        store.sqlite
+          .prepare('SELECT payload FROM live_commands WHERE run_id=?')
+          .all(live.runId) as { payload: string }[]
+      ).map((row) => JSON.parse(row.payload) as { type: string });
+    // A responsive runner exits on shutdown, which ends its run.
+    const exits = setInterval(() => {
+      if (commands().some((command) => command.type === 'shutdown'))
+        store.abandonLiveRun(live.runId, 'Runner exited');
+    }, 20);
+    try {
+      const deleted = await request(`/api/v1/sessions/${runner.id}/delete`, {});
+      expect(deleted.status).toBe(200);
+      expect(commands()).toEqual([]);
+    } finally {
+      clearInterval(exits);
+    }
+    expect(store.sessionsOf(projectId).map((item) => item.id)).not.toContain(runner.id);
+
+    // A session in a real turn is refused at once, whatever its runner does.
+    const busy = store.createSession({ projectId, title: 'Busy' });
+    const unit = store.createLiveRun({ sessionId: busy.id, runtime: 'codex', cwd: directory });
+    store.registerIncarnation(unit.runId, unit.incarnationId);
+    store.agent.beginTurn(busy.id, { text: 'Work', runtime: 'codex', permission: 'ask' });
+    const refused = await request(`/api/v1/sessions/${busy.id}/delete`, {});
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ error: expect.stringContaining('still working') });
+    store.agent.finishTurn(busy.id, 'interrupted', null);
+    store.abandonLiveRun(unit.runId, 'cleanup');
+  });
+
+  it('refuses with a shutting-down message when an idle runner unit does not exit', async () => {
+    const silent = store.createSession({ projectId, title: 'Silent runner' });
+    const live = store.createLiveRun({ sessionId: silent.id, runtime: 'codex', cwd: directory });
+    store.registerIncarnation(live.runId, live.incarnationId);
+    // While the first delete waits on the unit, a second one is refused at once.
+    const first = request(`/api/v1/sessions/${silent.id}/delete`, {});
+    const second = await request(`/api/v1/sessions/${silent.id}/delete`, {});
+    expect(second.status).toBe(409);
+    expect(await second.json()).toMatchObject({
+      error: expect.stringContaining('already being deleted'),
+    });
+    const refused = await first;
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({
+      error: expect.stringContaining('shutting down'),
+    });
+    // Nothing was removed.
+    expect(store.sessionsOf(projectId).map((item) => item.id)).toContain(silent.id);
+    store.abandonLiveRun(live.runId, 'cleanup');
+  });
+
+  it('refuses to delete while a queued task is still starting its worktree in the background', async () => {
+    const {
+      projectId: _,
+      updatedAt: __,
+      ...current
+    } = store.orchestration.projectSettings(projectId);
+    store.orchestration.saveProjectSettings(projectId, {
+      ...current,
+      maxActiveWorkers: 2,
+      maxTasks: 5,
+    });
+    // Worktree creation for the queued task waits on this gate, as a slow git would.
+    const tree = createWorktrees(join(directory, 'worktrees'));
+    let holding = false;
+    let engaged = false;
+    let release: () => void = () => {};
+    const gated: typeof tree = {
+      ...tree,
+      create: async (...args: Parameters<typeof tree.create>) => {
+        if (holding) {
+          engaged = true;
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        }
+        return tree.create(...args);
+      },
+    };
+    orchestrator = createOrchestrator({ store, host, worktrees: gated, maxWaitMs: 2000 });
+    app = createApp({
+      store,
+      agentHost: host,
+      worktrees: gated,
+      orchestrator,
+      agentLibrary: library,
+      agentScratchRoot: join(directory, 'scratch'),
+    });
+    script(
+      'coordinator',
+      async (turn) => {
+        await call(turn, 'task_plan', { tier: 'standard', steps: [{ text: 'Types, then A' }] });
+        await call(turn, 'task_delegate', {
+          title: 'Types',
+          spec: 'Types',
+          criteria: ['Done'],
+          paths: ['src/types.ts'],
+          contract: true,
+        });
+        await call(turn, 'task_delegate', {
+          title: 'A',
+          spec: 'A',
+          criteria: ['Done'],
+          paths: ['src/a.ts'],
+        });
+        return done;
+      },
+      // Accepting the contract starts the queued task, whose worktree creation is gated.
+      async (turn) => {
+        await call(turn, 'task_review', { taskId: tasks()[0]?.id, verdict: 'accept' });
+        return done;
+      },
+    );
+    script(
+      'worker',
+      async (turn) => {
+        // Holding now makes the queued task's worktree wait when the contract finishes.
+        holding = true;
+        await writeFile(join(turn.cwd, 'types.ts'), 'export type Id = string;\n');
+        await call(turn, 'task_done', {
+          outcome: 'succeeded',
+          summary: 'Types',
+          criteria: [{ met: true, evidence: 'written' }],
+        });
+        return done;
+      },
+      async () => done,
+    );
+    const coordinator = await start();
+    try {
+      await until(() => engaged, 'gate engaged');
+      const refused = await request(`/api/v1/sessions/${coordinator}/delete`, {});
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toMatchObject({
+        error: expect.stringContaining('still running'),
+      });
+      expect(store.sessionsOf(projectId).map((item) => item.id)).toContain(coordinator);
+    } finally {
+      holding = false;
+      release();
+    }
+    // Once the start finishes, the tree settles and no background step is left behind.
+    await until(
+      () =>
+        tasks().every((task) => ['reported', 'completed'].includes(task.status)) &&
+        idle(coordinator)(),
+      'settled',
+    );
+  });
+
+  it('refuses to remove a worktree whose submodule holds uncommitted work, even when the submodule is ignored', async () => {
+    const lib = join(directory, 'lib');
+    execFileSync('git', ['init', '-q', '-b', 'main', lib]);
+    git(lib, 'commit', '--allow-empty', '-qm', 'lib');
+    git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib, 'sub');
+    // The submodule's own changes are hidden from status unless the ignore setting is overridden.
+    await writeFile(
+      join(repo, '.gitmodules'),
+      `[submodule "sub"]\n\tpath = sub\n\turl = ${lib}\n\tignore = all\n`,
+    );
+    git(repo, 'add', '.gitmodules');
+    git(repo, 'commit', '-qm', 'Ignore submodule changes');
+    const solo = store.createSession({ projectId, title: 'Ignored submodule' });
+    expect((await request(`/api/v1/sessions/${solo.id}/worktree`, {})).status).toBe(201);
+    const { worktree } = store.agent.session(solo.id);
+    git(
+      worktree?.path ?? '',
+      '-c',
+      'protocol.file.allow=always',
+      'submodule',
+      'update',
+      '--init',
+      '-q',
+    );
+    // Uncommitted work inside the submodule: the superproject's status shows nothing for it.
+    await writeFile(join(worktree?.path ?? '', 'sub', 'new.txt'), 'unsaved\n');
+    const refused = await request(`/api/v1/sessions/${solo.id}/delete`, {});
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ code: 'worktree_dirty' });
+    await stat(join(worktree?.path ?? '', 'sub', 'new.txt'));
+    expect(store.sessionsOf(projectId).map((item) => item.id)).toContain(solo.id);
+  });
+
+  it('does not begin a turn that was waiting on the runtime probe while its worktree is removed', async () => {
+    const solo = store.createSession({ projectId, title: 'Racing turn' });
+    expect((await request(`/api/v1/sessions/${solo.id}/worktree`, {})).status).toBe(201);
+    let probing = false;
+    let openProbe!: () => void;
+    const probeGate = new Promise<void>((resolve) => {
+      openProbe = resolve;
+    });
+    let removing = false;
+    let openRemoval!: () => void;
+    const removalGate = new Promise<void>((resolve) => {
+      openRemoval = resolve;
+    });
+    const tree = createWorktrees(join(directory, 'worktrees'));
+    const gated: typeof tree = {
+      ...tree,
+      discard: async (worktree, force) => {
+        removing = true;
+        await removalGate;
+        return tree.discard(worktree, force);
+      },
+    };
+    const turns: string[] = [];
+    const racing = createAgentHost({
+      store,
+      scratchRoot: join(directory, 'scratch'),
+      createAgent: () => ({
+        turn: async (turn) => {
+          turns.push(turn.cwd);
+          return done;
+        },
+        close: async () => {},
+      }),
+      probe: async () => {
+        probing = true;
+        await probeGate;
+        return available;
+      },
+      flushMs: 10,
+    });
+    const racingApp = createApp({
+      store,
+      agentHost: racing,
+      worktrees: gated,
+      agentLibrary: library,
+      agentScratchRoot: join(directory, 'scratch'),
+    });
+    const send = racingApp.request(`/api/v1/sessions/${solo.id}/agent/messages`, {
+      method: 'POST',
+      headers: { Host: 'localhost', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'hi', runtime: 'codex' }),
+    });
+    try {
+      await until(() => probing, 'turn waiting on the probe');
+      const deleting = racingApp.request(`/api/v1/sessions/${solo.id}/delete`, {
+        method: 'POST',
+        headers: { Host: 'localhost', 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      await until(() => removing, 'worktree removal started');
+      // The turn resumes while the worktree is being removed; it must not begin.
+      openProbe();
+      const refused = await send;
+      expect(refused.status).toBe(409);
+      expect(turns).toEqual([]);
+      openRemoval();
+      expect((await deleting).status).toBe(200);
+    } finally {
+      openProbe();
+      openRemoval();
+      await racing.close();
+    }
+  });
+
+  it('answers a busy tree and a dirty worktree without asking any runner unit to stop', async () => {
+    const shutdowns = (runId: string) =>
+      (
+        store.sqlite
+          .prepare('SELECT COUNT(*) AS n FROM live_commands WHERE run_id=? AND payload=?')
+          .get(runId, JSON.stringify({ type: 'shutdown' })) as { n: number }
+      ).n;
+    const busy = store.createSession({ projectId, title: 'Busy tree' });
+    const unit = store.createLiveRun({ sessionId: busy.id, runtime: 'codex', cwd: directory });
+    store.registerIncarnation(unit.runId, unit.incarnationId);
+    store.agent.beginTurn(busy.id, { text: 'Work', runtime: 'codex', permission: 'ask' });
+    const started = Date.now();
+    const refused = await request(`/api/v1/sessions/${busy.id}/delete`, {});
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ error: expect.stringContaining('still working') });
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(shutdowns(unit.runId)).toBe(0);
+    store.agent.finishTurn(busy.id, 'interrupted', null);
+    store.abandonLiveRun(unit.runId, 'cleanup');
+
+    // A dirty worktree is refused first, even though its runner unit is idle and could stop.
+    const dirtySolo = store.createSession({ projectId, title: 'Dirty runner' });
+    expect((await request(`/api/v1/sessions/${dirtySolo.id}/worktree`, {})).status).toBe(201);
+    const { worktree } = store.agent.session(dirtySolo.id);
+    const dirtyUnit = store.createLiveRun({
+      sessionId: dirtySolo.id,
+      runtime: 'codex',
+      cwd: worktree?.path ?? directory,
+    });
+    store.registerIncarnation(dirtyUnit.runId, dirtyUnit.incarnationId);
+    await writeFile(join(worktree?.path ?? '', 'README.md'), 'changed\n');
+    const started2 = Date.now();
+    const dirty = await request(`/api/v1/sessions/${dirtySolo.id}/delete`, {});
+    expect(dirty.status).toBe(409);
+    expect(await dirty.json()).toMatchObject({ code: 'worktree_dirty' });
+    expect(Date.now() - started2).toBeLessThan(1000);
+    expect(shutdowns(dirtyUnit.runId)).toBe(0);
+    expect(store.liveRun(dirtyUnit.runId)?.status).toBe('running');
+    store.abandonLiveRun(dirtyUnit.runId, 'cleanup');
+  });
+
+  it('withdraws an unsent shutdown when a delete gives up, and refuses a message to an exiting unit visibly', async () => {
+    const silent = store.createSession({ projectId, title: 'Exiting unit' });
+    const live = store.createLiveRun({ sessionId: silent.id, runtime: 'codex', cwd: directory });
+    store.registerIncarnation(live.runId, live.incarnationId);
+    const refused = await request(`/api/v1/sessions/${silent.id}/delete`, {});
+    expect(refused.status).toBe(409);
+    // The unit never asked for its shutdown, so the refusal takes it back.
+    expect(
+      (
+        store.sqlite
+          .prepare('SELECT COUNT(*) AS n FROM live_commands WHERE run_id=?')
+          .get(live.runId) as { n: number }
+      ).n,
+    ).toBe(0);
+    // A unit already told to exit cannot take a new turn; the person is told, not left silent.
+    host.stopUnit(live.runId);
+    expect(store.hasLiveShutdown(live.runId)).toBe(true);
+    const sent = await request(`/api/v1/sessions/${silent.id}/agent/messages`, {
+      text: 'Again',
+      runtime: 'codex',
+    });
+    expect(sent.status).toBeLessThan(500);
+    expect(store.agent.session(silent.id).lastError).toContain('shutting down');
+    expect(
+      (
+        store.sqlite
+          .prepare(
+            "SELECT COUNT(*) AS n FROM live_commands WHERE run_id=? AND payload LIKE '%turn%'",
+          )
+          .get(live.runId) as { n: number }
+      ).n,
+    ).toBe(0);
+    store.abandonLiveRun(live.runId, 'cleanup');
+  });
+
+  it('deletes a plain session and its scratch folder, after which it is unknown everywhere', async () => {
+    const solo = store.createSession({ projectId, title: 'Solo' });
+    const scratch = join(directory, 'scratch', solo.id);
+    await mkdir(scratch, { recursive: true });
+    await writeFile(join(scratch, 'note.txt'), 'scratch\n');
+    const deleted = await request(`/api/v1/sessions/${solo.id}/delete`, {});
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toEqual({ deleted: true, sessionIds: [solo.id] });
+    await expect(stat(scratch)).rejects.toThrow();
+    expect((await request(`/api/v1/sessions/${solo.id}/agent`)).status).toBe(404);
+    expect((await request(`/api/v1/sessions/${solo.id}/delete`, {})).status).toBe(404);
+    expect(store.sessionsOf(projectId)).toEqual([]);
+  });
+
+  describe('bounded messages and prompts', () => {
+    const hang: Script = (turn) =>
+      new Promise((resolve) => {
+        const stop = () => resolve({ status: 'interrupted', error: null });
+        if (turn.signal.aborted) stop();
+        turn.signal.addEventListener('abort', stop);
+      });
+
+    it('wakes with whole messages, the question first, and keeps the rest queued', async () => {
+      let wakeText = '';
+      let queuedAtWake = 0;
+      let waited = '';
+      script(
+        'coordinator',
+        async (turn) => {
+          await call(turn, 'task_delegate', { title: 'Map', spec: 'Map it', criteria: ['Done'] });
+          return done;
+        },
+        async (turn) => {
+          wakeText = turn.text;
+          queuedAtWake = store.orchestration.undeliveredUp(
+            tasks()[0]?.coordinatorSessionId ?? '',
+          ).length;
+          const messageId = /messageId ([0-9a-f-]{36})/.exec(turn.text)?.[1];
+          await call(turn, 'task_message', {
+            taskId: tasks()[0]?.id,
+            inReplyTo: messageId,
+            body: 'Use snake_case',
+          });
+          waited = (await call(turn, 'task_wait', { timeoutSec: 1 })).text;
+          return done;
+        },
+      );
+      script('worker', async (turn) => {
+        for (const marker of ['F1', 'F2', 'F3'])
+          await call(turn, 'task_report', {
+            kind: 'finding',
+            body: `${marker} ${'x'.repeat(9000)}`,
+          });
+        await call(turn, 'task_ask', { question: 'Which name?' });
+        return hang(turn, 'codex');
+      });
+      const coordinator = await begin(another([20], true));
+      await until(() => waited !== '' && idle(coordinator)(), 'second coordinator turn');
+      expect(wakeText).toContain('Which name?');
+      expect(wakeText).toMatch(/messageId [0-9a-f-]{36}/);
+      expect(wakeText).toContain('more update');
+      expect(wakeText).toContain('First answer the progress check');
+      expect(wakeText.length).toBeLessThanOrEqual(12_000);
+      expect(wakeText).toContain('F1 ');
+      expect(wakeText).not.toContain('F3 ');
+      expect(queuedAtWake).toBeGreaterThan(0);
+      // What the wake left out arrives with the next call; nothing was lost.
+      expect(waited).toContain('F2 ');
+      expect(waited).toContain('F3 ');
+      expect(store.orchestration.undeliveredUp(coordinator)).toHaveLength(0);
+    });
+
+    it('cuts one message that alone exceeds the budget, keeping its messageId', async () => {
+      let wakeText = '';
+      script(
+        'coordinator',
+        async (turn) => {
+          await call(turn, 'task_delegate', { title: 'Map', spec: 'Map it', criteria: ['Done'] });
+          store.orchestration.addMessage({
+            taskId: tasks()[0]?.id ?? '',
+            direction: 'up',
+            kind: 'question',
+            origin: 'worker',
+            body: 'q'.repeat(14_000),
+          });
+          return done;
+        },
+        async (turn) => {
+          wakeText = turn.text;
+          return done;
+        },
+      );
+      script('worker', hang);
+      const coordinator = await begin(another([20], true));
+      await until(() => wakeText !== '' && idle(coordinator)(), 'wake');
+      expect(wakeText.length).toBeLessThanOrEqual(12_000);
+      expect(wakeText).toMatch(/messageId [0-9a-f-]{36}/);
+      expect(wakeText).toContain('Cut to fit');
+      expect(wakeText).toContain('openQuestion');
+      expect(wakeText).not.toContain('task_result(');
+      expect(wakeText).toContain('First answer the progress check');
+    });
+
+    it('lets a follow-up delegate without a new plan once earlier tasks have ended', async () => {
+      const results: string[] = [];
+      script(
+        'coordinator',
+        async (turn) => {
+          await call(turn, 'task_delegate', { title: 'One', spec: 'a', criteria: ['Done'] });
+          return done;
+        },
+        async () => done,
+        async (turn) => {
+          results.push(
+            (await call(turn, 'task_delegate', { title: 'Two', spec: 'b', criteria: ['Done'] }))
+              .text,
+          );
+          return done;
+        },
+      );
+      const coordinator = await start();
+      await until(() => tasks()[0]?.status === 'completed' && idle(coordinator)(), 'first task');
+      await host.send(coordinator, { text: 'One more question' });
+      await until(() => results.length === 1 && idle(coordinator)(), 'follow-up');
+      expect(results[0]).not.toContain('task_plan');
+      expect(tasks()).toHaveLength(2);
+      expect(store.orchestration.plan(coordinator)?.steps.map((step) => step.text)).toEqual([
+        'One',
+        'Two',
+      ]);
+    });
+
+    const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    const bytes = (text: string) => Buffer.byteLength(text);
+
+    it('points to task_result for a report and never splits an emoji or the byte budget', async () => {
+      let wakeText = '';
+      script(
+        'coordinator',
+        async (turn) => {
+          await call(turn, 'task_delegate', { title: 'Map', spec: 'Map it', criteria: ['Done'] });
+          return done;
+        },
+        async (turn) => {
+          wakeText = turn.text;
+          return done;
+        },
+      );
+      script('worker', async (turn) => {
+        await call(turn, 'task_done', {
+          outcome: 'succeeded',
+          summary: '\u{1F600}'.repeat(5000),
+          criteria: [{ met: true, evidence: 'ok' }],
+        });
+        return done;
+      });
+      const coordinator = await begin(another([20], true));
+      await until(() => wakeText !== '' && idle(coordinator)(), 'wake');
+      expect(wakeText).toContain('call task_result(');
+      expect(wakeText).not.toMatch(lone);
+      expect(bytes(wakeText)).toBeLessThanOrEqual(12_000);
+    });
+
+    it('keeps a wake of wide-script text within the byte budget', async () => {
+      let wakeText = '';
+      script(
+        'coordinator',
+        async (turn) => {
+          await call(turn, 'task_delegate', { title: 'Map', spec: 'Map it', criteria: ['Done'] });
+          for (const marker of ['a', 'b', 'c'])
+            store.orchestration.addMessage({
+              taskId: tasks()[0]?.id ?? '',
+              direction: 'up',
+              kind: 'question',
+              origin: 'worker',
+              body: `${marker}${'\u6F22'.repeat(3500)}`,
+            });
+          return done;
+        },
+        async (turn) => {
+          wakeText = turn.text;
+          return done;
+        },
+      );
+      script('worker', hang);
+      const coordinator = await begin(another([20], true));
+      await until(() => wakeText !== '' && idle(coordinator)(), 'wake');
+      expect(bytes(wakeText)).toBeLessThanOrEqual(12_000);
+      expect(wakeText).toContain('more update');
+    });
+
+    describe('when a wake turn fails', () => {
+      const failing: Script = async () => ({ status: 'failed', error: 'rate limited' });
+      const asker: Script = async (turn) => {
+        void call(turn, 'task_ask', { question: 'Which name?' });
+        return hang(turn, 'codex');
+      };
+      const delegate: Script = async (turn) => {
+        await call(turn, 'task_delegate', { title: 'Map', spec: 'Map it', criteria: ['Done'] });
+        return done;
+      };
+      const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      it('restores the question and redelivers it later, not at once', async () => {
+        const wakes: string[] = [];
+        const record =
+          (step: Script): Script =>
+          async (turn, runtime) => {
+            wakes.push(turn.text);
+            return step(turn, runtime);
+          };
+        script(
+          'coordinator',
+          delegate,
+          record(failing),
+          record(async () => done),
+        );
+        script('worker', asker);
+        const coordinator = await start();
+        await until(() => wakes.length === 2 && idle(coordinator)(), 'retried wake');
+        const id = (text: string) => /messageId ([0-9a-f-]{36})/.exec(text)?.[1];
+        expect(id(wakes[0] ?? '')).toBeDefined();
+        expect(id(wakes[1] ?? '')).toBe(id(wakes[0] ?? ''));
+        expect(wakes[1]).toContain('Which name?');
+      });
+
+      it('retries a bounded number of times and starts again after a successful turn', async () => {
+        const wakes: string[] = [];
+        const record =
+          (step: Script): Script =>
+          async (turn, runtime) => {
+            wakes.push(turn.text);
+            return step(turn, runtime);
+          };
+        // Initial wake plus three retries fail; the person's message then succeeds, its end
+        // delivers the question again, and that wake gets a fresh set of three retries.
+        script(
+          'coordinator',
+          delegate,
+          ...[1, 2, 3, 4].map(() => record(failing)),
+          async () => done,
+          ...[1, 2, 3, 4].map(() => record(failing)),
+        );
+        script('worker', asker);
+        const coordinator = await start();
+        await until(() => wakes.length === 4 && idle(coordinator)(), 'first streak');
+        await pause(150);
+        expect(wakes).toHaveLength(4);
+        await host.send(coordinator, { text: 'Carry on' });
+        await until(() => wakes.length === 8 && idle(coordinator)(), 'second streak');
+        await pause(150);
+        expect(wakes).toHaveLength(8);
+        expect(wakes[7]).toContain('Which name?');
+      });
+    });
+
+    it('delivers a worker message that did not fit after the turn that took the first', async () => {
+      const texts: string[] = [];
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      script('coordinator', async (turn) => {
+        await call(turn, 'task_delegate', { title: 'Map', spec: 'Map it', criteria: ['Done'] });
+        await until(() => texts.length === 1, 'worker started');
+        for (const marker of ['first', 'second'])
+          await call(turn, 'task_message', {
+            taskId: tasks()[0]?.id,
+            body: `${marker} ${'\u6F22'.repeat(5000)}`,
+          });
+        release();
+        return done;
+      });
+      script(
+        'worker',
+        async (turn) => {
+          texts.push(turn.text);
+          await gate;
+          return done;
+        },
+        async (turn) => {
+          texts.push(turn.text);
+          return done;
+        },
+        async (turn) => {
+          texts.push(turn.text);
+          return done;
+        },
+      );
+      const coordinator = await start();
+      await until(() => texts.length === 3 && idle(coordinator)(), 'three worker turns');
+      expect(texts[1]).toContain('first ');
+      expect(texts[1]).not.toContain('second ');
+      expect(texts[2]).toContain('second ');
+      for (const text of texts.slice(1)) expect(bytes(text)).toBeLessThanOrEqual(19_000);
+    });
+
+    it('says so when an accept leaves queued instructions undelivered', async () => {
+      let accepted = '';
+      script(
+        'coordinator',
+        async (turn) => {
+          await call(turn, 'task_delegate', { title: 'Docs', spec: 'a', criteria: ['Done'] });
+          return done;
+        },
+        async (turn) => {
+          store.orchestration.addMessage({
+            taskId: tasks()[0]?.id ?? '',
+            direction: 'down',
+            kind: 'instruction',
+            origin: 'coordinator',
+            body: 'Also do B',
+          });
+          accepted = (
+            await call(turn, 'task_review', { taskId: tasks()[0]?.id, verdict: 'accept' })
+          ).text;
+          return done;
+        },
+      );
+      script('worker', async (turn) => {
+        await call(turn, 'task_done', {
+          outcome: 'succeeded',
+          summary: 'Done',
+          criteria: [{ met: true, evidence: 'ok' }],
+        });
+        return done;
+      });
+      const coordinator = await start();
+      await until(() => accepted !== '' && idle(coordinator)(), 'accept');
+      expect(accepted).toContain('1 queued message to its worker was never delivered');
+    });
+
+    it('wakes again through turnEnded for an urgent remainder, without task_wait', async () => {
+      const wakes: string[] = [];
+      script(
+        'coordinator',
+        async (turn) => {
+          await call(turn, 'task_delegate', { title: 'Map', spec: 'Map it', criteria: ['Done'] });
+          return done;
+        },
+        async (turn) => {
+          wakes.push(turn.text);
+          return done;
+        },
+        async (turn) => {
+          wakes.push(turn.text);
+          return done;
+        },
+      );
+      script('worker', async (turn) => {
+        for (const marker of ['Q1', 'Q2'])
+          void call(turn, 'task_ask', { question: `${marker} ${'x'.repeat(9000)}` });
+        return hang(turn, 'codex');
+      });
+      const coordinator = await begin(another([20], true));
+      await until(() => wakes.length === 2 && idle(coordinator)(), 'two wakes');
+      expect(wakes[0]).toContain('Q1 ');
+      expect(wakes[0]).not.toContain('Q2 ');
+      expect(wakes[1]).toContain('Q2 ');
+    });
+
+    /** An orchestrator over the same store, with its own retry delays and, optionally, a runner host. */
+    const another = (retryDelaysMs: number[], runner = false, setupTimeoutMs?: number) => {
+      const target = runner
+        ? Object.assign(Object.create(host), { hosted: () => 'runner' as const })
+        : host;
+      return createOrchestrator({
+        store,
+        host: target,
+        worktrees: createWorktrees(join(directory, 'worktrees')),
+        maxWaitMs: 2000,
+        retryDelaysMs,
+        setupTimeoutMs,
+        coordinatorGuidance: guidance,
+      });
+    };
+    const begin = async (orch: ReturnType<typeof createOrchestrator>) =>
+      ((await orch.startCoordinated(projectId, { text: 'Go' })) as { session: { id: string } })
+        .session.id;
+    const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    const reviewerTeam = () => {
+      const reviewer = library.create({ name: 'Reviewer', role: 'reviewer', runtime: 'claude' });
+      const {
+        projectId: _,
+        updatedAt: __,
+        ...current
+      } = store.orchestration.projectSettings(projectId);
+      store.orchestration.saveProjectSettings(projectId, {
+        ...current,
+        workers: members(CODEX, reviewer.id),
+      });
+    };
+    const reviewScripts = (briefs: string[]) => {
+      script('coordinator', async (turn) => {
+        await call(turn, 'task_delegate', {
+          title: 'Docs',
+          spec: 'Edit README',
+          criteria: ['Done'],
+        });
+        return done;
+      });
+      script(
+        'worker',
+        async (turn) => {
+          const lines = Array.from({ length: 1500 }, (_, i) => `line ${i} of the long change`);
+          await writeFile(join(turn.cwd, 'README.md'), `${lines.join('\n')}\nEND-OF-DIFF-MARKER\n`);
+          await call(turn, 'task_done', {
+            outcome: 'succeeded',
+            summary: 'Edited',
+            criteria: [{ met: true, evidence: 'diff' }],
+          });
+          return done;
+        },
+        async (turn) => {
+          briefs.push(turn.text);
+          await call(turn, 'task_done', {
+            outcome: 'succeeded',
+            summary: 'Fine',
+            criteria: [{ met: true, evidence: 'diff' }],
+          });
+          return done;
+        },
+      );
+    };
+
+    it('gives a reviewer on the engine host the whole diff and the closing instruction', async () => {
+      reviewerTeam();
+      const briefs: string[] = [];
+      reviewScripts(briefs);
+      await start();
+      await until(() => briefs.length === 1, 'reviewer brief');
+      expect(bytes(briefs[0] ?? '')).toBeGreaterThan(30_000);
+      expect(briefs[0]).toContain('END-OF-DIFF-MARKER');
+      expect(briefs[0]).toContain('Report met only for a criterion the diff shows is met.');
+      expect(briefs[0]).not.toContain('cut to fit a message limit');
+    });
+
+    it('cuts a reviewer brief on a runner host but keeps its instructions and names the worktree', async () => {
+      reviewerTeam();
+      const briefs: string[] = [];
+      reviewScripts(briefs);
+      const id = await begin(another([20], true));
+      await until(() => briefs.length === 1 && idle(id)(), 'reviewer brief');
+      const text = briefs[0] ?? '';
+      expect(bytes(text)).toBeLessThanOrEqual(19_000);
+      expect(text).toContain('(The diff is cut to fit a message limit.');
+      expect(text).toContain("the implementer's worktree at ");
+      expect(text).toContain('Report met only for a criterion the diff shows is met.');
+      expect(text).toContain('Acceptance criteria:\n1. Done');
+      expect(text).not.toContain('END-OF-DIFF-MARKER');
+    });
+
+    it('sends the whole retry brief on the engine host', async () => {
+      script(
+        'coordinator',
+        async (turn) => {
+          await call(turn, 'task_delegate', {
+            title: 'Docs',
+            spec: `START ${'s'.repeat(7900)}`,
+            criteria: ['Done'],
+          });
+          return done;
+        },
+        async (turn) => {
+          await call(turn, 'task_retry', { taskId: tasks()[0]?.id, notes: 'NOTES-KEPT' });
+          return done;
+        },
+      );
+      const briefs: string[] = [];
+      script(
+        'worker',
+        async (turn) => {
+          briefs.push(turn.text);
+          await call(turn, 'task_done', {
+            outcome: 'failed',
+            summary: `${'\u6F22'.repeat(9000)}END`,
+          });
+          return done;
+        },
+        async (turn) => {
+          briefs.push(turn.text);
+          return done;
+        },
+      );
+      await start();
+      await until(() => briefs.length === 2, 'retry brief');
+      expect(bytes(briefs[1] ?? '')).toBeGreaterThan(19_000);
+      expect(briefs[1]).toContain('END');
+      expect(briefs[1]).toContain('NOTES-KEPT');
+    });
+
+    it('bounds a runner-host brief, keeping the spec and notes over the previous summary', async () => {
+      script(
+        'coordinator',
+        async (turn) => {
+          await call(turn, 'task_delegate', {
+            title: 'Docs',
+            spec: `START ${'s'.repeat(7900)}`,
+            criteria: Array.from({ length: 20 }, () => 'c'.repeat(1000)),
+          });
+          return done;
+        },
+        async (turn) => {
+          await call(turn, 'task_retry', { taskId: tasks()[0]?.id, notes: 'NOTES-KEPT' });
+          return done;
+        },
+      );
+      const briefs: string[] = [];
+      script(
+        'worker',
+        async (turn) => {
+          briefs.push(turn.text);
+          await call(turn, 'task_done', { outcome: 'failed', summary: '\u6F22'.repeat(9000) });
+          return done;
+        },
+        async (turn) => {
+          briefs.push(turn.text);
+          return done;
+        },
+      );
+      await begin(another([20], true));
+      await until(() => briefs.length === 2, 'retry brief');
+      for (const text of briefs) {
+        expect(bytes(text)).toBeLessThanOrEqual(19_000);
+        expect(text).not.toMatch(lone);
+      }
+      expect(briefs[0]).toContain('[cut to fit]');
+      expect(briefs[0]).toContain('START ');
+      expect(briefs[1]).toContain('START ');
+      expect(briefs[1]).toContain('NOTES-KEPT');
+    });
+
+    it('says a cut finding cannot be retrieved rather than pointing to task_result', async () => {
+      let waited = '';
+      script('coordinator', async (turn) => {
+        await call(turn, 'task_delegate', { title: 'Map', spec: 'Map it', criteria: ['Done'] });
+        store.orchestration.addMessage({
+          taskId: tasks()[0]?.id ?? '',
+          direction: 'up',
+          kind: 'finding',
+          origin: 'worker',
+          body: '\u6F22'.repeat(13_000),
+        });
+        waited = (await call(turn, 'task_wait', { timeoutSec: 1 })).text;
+        return done;
+      });
+      script('worker', hang);
+      const coordinator = await start();
+      await until(() => waited !== '' && idle(coordinator)(), 'wait');
+      expect(waited).toContain('not retrievable');
+      expect(waited).not.toContain('task_result(');
+      expect(waited).not.toMatch(lone);
+    });
+
+    describe('wake bookkeeping', () => {
+      const failing: Script = async () => ({ status: 'failed', error: 'rate limited' });
+      const asker: Script = async (turn) => {
+        void call(turn, 'task_ask', { question: 'Which name?' });
+        return hang(turn, 'codex');
+      };
+      const delegatePlan: Script = async (turn) => {
+        await call(turn, 'task_plan', { tier: 'standard', steps: [{ text: 'Map' }] });
+        await call(turn, 'task_delegate', { title: 'Map', spec: 'Map it', criteria: ['Done'] });
+        return done;
+      };
+
+      it('does not redeliver before the first delay, then does', async () => {
+        const wakes: string[] = [];
+        script(
+          'coordinator',
+          delegatePlan,
+          async (turn) => {
+            wakes.push(turn.text);
+            return failing(turn, 'codex');
+          },
+          async (turn) => {
+            wakes.push(turn.text);
+            return done;
+          },
+        );
+        script('worker', asker);
+        const id = await begin(another([400, 400, 400]));
+        await until(() => wakes.length === 1 && idle(id)(), 'failed wake');
+        await pause(150);
+        expect(wakes).toHaveLength(1);
+        await until(() => wakes.length === 2 && idle(id)(), 'delayed retry');
+        expect(wakes[1]).toContain('Which name?');
+      });
+
+      it('cancels a pending retry on stop and on forget', async () => {
+        for (const how of ['stop', 'forget'] as const) {
+          const wakes: string[] = [];
+          script(
+            'coordinator',
+            delegatePlan,
+            async (turn) => {
+              wakes.push(turn.text);
+              return failing(turn, 'codex');
+            },
+            async (turn) => {
+              wakes.push(turn.text);
+              return done;
+            },
+          );
+          script('worker', asker);
+          const orch = another([300, 300, 300]);
+          const id = await begin(orch);
+          await until(() => wakes.length === 1 && idle(id)(), `failed wake (${how})`);
+          if (how === 'stop') {
+            try {
+              orch.stop(id, { workers: false });
+            } catch {
+              /* Nothing is running; the pending retry is cleared first. */
+            }
+          } else orch.forget([id]);
+          await pause(600);
+          expect(wakes).toHaveLength(1);
+          scripts.clear();
+        }
+      });
+
+      it('lets a retry find a paused session and leave the messages queued', async () => {
+        const wakes: string[] = [];
+        script(
+          'coordinator',
+          delegatePlan,
+          async (turn) => {
+            wakes.push(turn.text);
+            return failing(turn, 'codex');
+          },
+          async (turn) => {
+            wakes.push(turn.text);
+            return done;
+          },
+        );
+        script('worker', asker);
+        const id = await begin(another([200, 200, 200]));
+        await until(() => wakes.length === 1 && idle(id)(), 'failed wake');
+        store.orchestration.restorePlanPause(id, { paused: 1, stalledWakes: 3 });
+        await pause(500);
+        expect(wakes).toHaveLength(1);
+        expect(store.orchestration.undeliveredUp(id).length).toBeGreaterThan(0);
+      });
+
+      it('does not ask a question again once it was answered', async () => {
+        const wakes: string[] = [];
+        script(
+          'coordinator',
+          delegatePlan,
+          async (turn) => {
+            wakes.push(turn.text);
+            const messageId = /messageId ([0-9a-f-]{36})/.exec(turn.text)?.[1];
+            await call(turn, 'task_message', {
+              taskId: tasks()[0]?.id,
+              inReplyTo: messageId,
+              body: 'snake_case',
+            });
+            return failing(turn, 'codex');
+          },
+          async (turn) => {
+            wakes.push(turn.text);
+            return done;
+          },
+        );
+        script('worker', asker);
+        const id = await begin(another([50, 50, 50]));
+        await until(() => wakes.length === 1 && idle(id)(), 'failed wake');
+        await pause(300);
+        expect(wakes).toHaveLength(1);
+      });
+
+      it('does not let two overlapping wakes lose a question or leave a carry behind', async () => {
+        const wakes: string[] = [];
+        script(
+          'coordinator',
+          delegatePlan,
+          async (turn) => {
+            wakes.push(turn.text);
+            return done;
+          },
+          async (turn) => {
+            wakes.push(turn.text);
+            return done;
+          },
+          async (turn) => {
+            wakes.push(turn.text);
+            return done;
+          },
+          async (turn) => {
+            wakes.push(turn.text);
+            return done;
+          },
+        );
+        script('worker', async (turn) => {
+          // Both questions arrive in one tick while the coordinator is idle, so two wakes overlap.
+          await until(() => {
+            const coordinatorId = tasks()[0]?.coordinatorSessionId;
+            return !!coordinatorId && idle(coordinatorId)();
+          }, 'idle coordinator');
+          void call(turn, 'task_ask', { question: 'Q1 first' });
+          void call(turn, 'task_ask', { question: 'Q2 second' });
+          return hang(turn, 'codex');
+        });
+        const original = host.deliver;
+        let engineDelivers = 0;
+        host.deliver = ((sessionId, text, origin) => {
+          if (origin === 'engine') engineDelivers += 1;
+          return original(sessionId, text, origin);
+        }) as typeof host.deliver;
+        const id = await begin(another([20]));
+        await until(() => wakes.length === 2 && idle(id)(), 'two wakes');
+        host.deliver = original;
+        // The second wake never tried to deliver while the first turn carried its message.
+        expect(engineDelivers).toBe(2);
+        const all = wakes.join('\n');
+        expect(all.match(/Q1 first/g)).toHaveLength(1);
+        expect(all.match(/Q2 second/g)).toHaveLength(1);
+        // A later question still wakes the coordinator: nothing was left carried.
+        store.orchestration.addMessage({
+          taskId: tasks()[0]?.id ?? '',
+          direction: 'up',
+          kind: 'question',
+          origin: 'worker',
+          body: 'Q3 third',
+        });
+        await host.send(id, { text: 'Carry on' });
+        await until(() => wakes.length === 4 && idle(id)(), 'third wake');
+        expect(wakes[3]).toContain('Q3 third');
+      });
+
+      it('does not let a thrown deliver block later wakes', async () => {
+        const wakes: string[] = [];
+        script(
+          'coordinator',
+          delegatePlan,
+          async () => done,
+          async (turn) => {
+            wakes.push(turn.text);
+            return done;
+          },
+        );
+        script('worker', asker);
+        const original = host.deliver;
+        let thrown = false;
+        host.deliver = ((sessionId, text, origin) => {
+          if (origin === 'engine' && !thrown) {
+            thrown = true;
+            throw new Error('busy');
+          }
+          return original(sessionId, text, origin);
+        }) as typeof host.deliver;
+        try {
+          const id = await begin(another([20]));
+          await until(() => thrown && idle(id)(), 'thrown deliver');
+          expect(store.orchestration.undeliveredUp(id).length).toBeGreaterThan(0);
+          await host.send(id, { text: 'Carry on' });
+          await until(() => wakes.length === 1 && idle(id)(), 'later wake');
+          expect(wakes[0]).toContain('Which name?');
+        } finally {
+          host.deliver = original;
+        }
+      });
+    });
+
+    const settingsWith = (patch: Record<string, unknown>) => {
+      const {
+        projectId: _,
+        updatedAt: __,
+        ...current
+      } = store.orchestration.projectSettings(projectId);
+      store.orchestration.saveProjectSettings(projectId, { ...current, ...patch });
+    };
+    const makeExplorer = () => {
+      const codex = library.get(CODEX);
+      library.update(CODEX, { role: 'explorer', useFor: 'Finding code', sha256: codex.sha256 });
+      settingsWith({ maxActiveWorkers: 3 });
+    };
+    const finishExplorer = async (turn: LiveTurnOptions, summary = 'The answer') =>
+      call(turn, 'task_done', {
+        outcome: 'succeeded',
+        summary,
+        criteria: [{ met: true, evidence: 'src/a.ts:1' }],
+      });
+
+    describe('explorers', () => {
+      it('delegates explorers without a plan and keeps every step under concurrent calls', async () => {
+        makeExplorer();
+        const results: string[] = [];
+        script('coordinator', async (turn) => {
+          const texts = await Promise.all(
+            ['Area one', 'Area two', 'Area three'].map((title) =>
+              call(turn, 'task_delegate', { title, spec: title, criteria: ['Answered'] }),
+            ),
+          );
+          results.push(...texts.map((item) => item.text));
+          return done;
+        });
+        script('worker', hang, hang, hang);
+        const id = await start();
+        await until(() => results.length === 3 && idle(id)(), 'three delegations');
+        for (const text of results) expect(text).not.toContain('task_plan');
+        expect(
+          store.orchestration
+            .plan(id)
+            ?.steps.map((step) => step.text)
+            .sort(),
+        ).toEqual(['Area one', 'Area three', 'Area two']);
+      });
+
+      it('does not let open explorers block an implementer, but an open implementer still does', async () => {
+        const claude = library.get(CLAUDE);
+        library.update(CLAUDE, { role: 'implementer', useFor: 'Changes', sha256: claude.sha256 });
+        makeExplorer();
+        const results: string[] = [];
+        script('coordinator', async (turn) => {
+          await call(turn, 'task_delegate', {
+            title: 'Look',
+            spec: 'x',
+            criteria: ['Done'],
+            agent: CODEX,
+          });
+          results.push(
+            (
+              await call(turn, 'task_delegate', {
+                title: 'Edit one',
+                spec: 'x',
+                criteria: ['Done'],
+                agent: CLAUDE,
+                paths: ['a'],
+              })
+            ).text,
+            (
+              await call(turn, 'task_delegate', {
+                title: 'Edit two',
+                spec: 'x',
+                criteria: ['Done'],
+                agent: CLAUDE,
+                paths: ['b'],
+              })
+            ).text,
+          );
+          return done;
+        });
+        script('worker', hang, hang, hang);
+        const id = await start();
+        await until(() => results.length === 2 && idle(id)(), 'delegations');
+        expect(results[0]).not.toContain('task_plan');
+        expect(results[1]).toContain('task_plan');
+      });
+
+      it('accepts a succeeded explorer report itself and wakes once, after the last explorer', async () => {
+        makeExplorer();
+        const wakes: string[] = [];
+        let secondDone = false;
+        let release: () => void = () => {};
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let reply = '';
+        script(
+          'coordinator',
+          async (turn) => {
+            for (const title of ['One', 'Two'])
+              await call(turn, 'task_delegate', { title, spec: title, criteria: ['Answered'] });
+            return done;
+          },
+          async (turn) => {
+            wakes.push(turn.text);
+            reply = (await call(turn, 'task_review', { taskId: tasks()[0]?.id, verdict: 'accept' }))
+              .text;
+            return done;
+          },
+        );
+        script(
+          'worker',
+          async (turn) => {
+            await gate;
+            const answer = await finishExplorer(turn, 'First answer');
+            reply = answer.text;
+            return done;
+          },
+          async (turn) => {
+            await finishExplorer(turn, 'Second answer');
+            secondDone = true;
+            return done;
+          },
+        );
+        const id = await start();
+        await until(() => secondDone && tasks()[1]?.status === 'completed', 'second report');
+        await pause(100);
+        // The first explorer is still running: the accepted report waits for it.
+        expect(wakes).toHaveLength(0);
+        release();
+        await until(() => wakes.length === 1 && idle(id)(), 'one wake');
+        expect(wakes[0]).toContain('First answer');
+        expect(wakes[0]).toContain('Second answer');
+        expect(wakes[0]).toContain('These reports are accepted. Answer the person now');
+        expect(wakes[0]).not.toContain('task_progress');
+        expect(wakes[0]).not.toContain('task_review');
+        expect(tasks().map((task) => task.status)).toEqual(['completed', 'completed']);
+        expect(store.orchestration.plan(id)?.stalledWakes ?? 0).toBe(0);
+        expect(reply).toContain('not waiting for review');
+      });
+
+      it('tells an accepted explorer so, and keeps the old flow with a check command or a failure', async () => {
+        makeExplorer();
+        const answers: string[] = [];
+        script('coordinator', async (turn) => {
+          await call(turn, 'task_delegate', {
+            title: 'With check',
+            spec: 'x',
+            criteria: ['Done'],
+            check: 'true',
+          });
+          return done;
+        });
+        script('worker', async (turn) => {
+          answers.push((await finishExplorer(turn)).text);
+          return done;
+        });
+        const id = await start();
+        await until(() => answers.length === 1 && idle(id)(), 'report');
+        expect(answers[0]).toContain('Reported for review');
+        expect(tasks()[0]?.status).toBe('reported');
+      });
+
+      it('wakes at once for a failed explorer even while another still runs', async () => {
+        makeExplorer();
+        const wakes: string[] = [];
+        script(
+          'coordinator',
+          async (turn) => {
+            for (const title of ['One', 'Two'])
+              await call(turn, 'task_delegate', { title, spec: title, criteria: ['Answered'] });
+            return done;
+          },
+          async (turn) => {
+            wakes.push(turn.text);
+            return done;
+          },
+        );
+        script('worker', hang, async (turn) => {
+          await call(turn, 'task_done', { outcome: 'failed', summary: 'Could not find it' });
+          return done;
+        });
+        const id = await start();
+        await until(() => wakes.length === 1 && idle(id)(), 'wake');
+        expect(wakes[0]).toContain('Could not find it');
+        expect(wakes[0]).toContain('task_progress');
+      });
+    });
+
+    describe('project setup command', () => {
+      const claudeImplementer = () => {
+        const claude = library.get(CLAUDE);
+        library.update(CLAUDE, { role: 'implementer', useFor: 'Changes', sha256: claude.sha256 });
+      };
+      const delegateOne = (agent = CLAUDE) =>
+        script('coordinator', async (turn) => {
+          await call(turn, 'task_delegate', {
+            title: 'Edit',
+            spec: 'x',
+            criteria: ['Done'],
+            agent,
+          });
+          return done;
+        });
+
+      it('is empty by default and runs nothing', async () => {
+        expect(store.orchestration.projectSettings(projectId).setupCommand).toBe('');
+        claudeImplementer();
+        delegateOne();
+        let cwd = '';
+        script('worker', async (turn) => {
+          cwd = turn.cwd;
+          return done;
+        });
+        await start();
+        await until(() => cwd !== '', 'worker');
+        expect(await stat(join(cwd, 'setup-ran.txt')).catch(() => null)).toBeNull();
+      });
+
+      it('runs once in a new implementer worktree without blocking, then sends the brief', async () => {
+        claudeImplementer();
+        settingsWith({ setupCommand: 'sleep 0.4; echo ok > setup-ran.txt' });
+        let delegated = '';
+        let statusAfter = '';
+        script('coordinator', async (turn) => {
+          delegated = (
+            await call(turn, 'task_delegate', {
+              title: 'Edit',
+              spec: 'x',
+              criteria: ['Done'],
+              agent: CLAUDE,
+            })
+          ).text;
+          statusAfter = tasks()[0]?.status ?? '';
+          return done;
+        });
+        const briefs: { text: string; ran: boolean }[] = [];
+        script('worker', async (turn) => {
+          briefs.push({
+            text: turn.text,
+            ran: (await stat(join(turn.cwd, 'setup-ran.txt')).catch(() => null)) !== null,
+          });
+          return done;
+        });
+        await start();
+        await until(() => delegated !== '', 'delegate returned');
+        // Delegating returned while the setup was still running.
+        expect(statusAfter).toBe('queued');
+        expect(briefs).toHaveLength(0);
+        await until(() => briefs.length === 1, 'brief after setup');
+        expect(briefs[0]?.ran).toBe(true);
+        expect(briefs[0]?.text).not.toContain('setup command');
+      });
+
+      it('starts the worker anyway after a failure and puts the output tail in the brief', async () => {
+        claudeImplementer();
+        settingsWith({ setupCommand: 'echo boom-output; exit 3' });
+        delegateOne();
+        const briefs: string[] = [];
+        script('worker', async (turn) => {
+          briefs.push(turn.text);
+          return done;
+        });
+        await start();
+        await until(() => briefs.length === 1, 'brief');
+        expect(briefs[0]).toContain('setup command `echo boom-output; exit 3` failed');
+        expect(briefs[0]).toContain('> boom-output');
+      });
+
+      it('reports a timeout the same way', async () => {
+        claudeImplementer();
+        settingsWith({ setupCommand: 'sleep 5' });
+        delegateOne();
+        const briefs: string[] = [];
+        script('worker', async (turn) => {
+          briefs.push(turn.text);
+          return done;
+        });
+        await begin(another([20], false, 150));
+        await until(() => briefs.length === 1, 'brief');
+        expect(briefs[0]).toContain('timed out');
+      });
+
+      it('kills the command on cancel and never sends the brief', async () => {
+        claudeImplementer();
+        settingsWith({ setupCommand: 'echo $$ > setup.pid; sleep 30' });
+        let worktreePath = '';
+        let cancelled = '';
+        script('coordinator', async (turn) => {
+          await call(turn, 'task_delegate', {
+            title: 'Edit',
+            spec: 'x',
+            criteria: ['Done'],
+            agent: CLAUDE,
+          });
+          const task = tasks()[0];
+          worktreePath = store.agent.session(task?.workerSessionId ?? '').worktree?.path ?? '';
+          await until(() => existsSync(join(worktreePath, 'setup.pid')), 'setup started');
+          cancelled = (await call(turn, 'task_cancel', { taskId: task?.id })).text;
+          return done;
+        });
+        let started = false;
+        script('worker', async () => {
+          started = true;
+          return done;
+        });
+        const id = await start();
+        await until(() => cancelled !== '' && idle(id)(), 'cancel');
+        const pid = Number((await readFile(join(worktreePath, 'setup.pid'), 'utf8')).trim());
+        await pause(200);
+        expect(() => process.kill(pid, 0)).toThrow();
+        expect(started).toBe(false);
+        expect(tasks()[0]?.status).toBe('cancelled');
+      });
+
+      it('skips explorers', async () => {
+        makeExplorer();
+        settingsWith({ setupCommand: 'echo ok > setup-ran.txt' });
+        delegateOne(CODEX);
+        let ran: boolean | null = null;
+        script('worker', async (turn) => {
+          ran = (await stat(join(turn.cwd, 'setup-ran.txt')).catch(() => null)) !== null;
+          return done;
+        });
+        await start();
+        await until(() => ran !== null, 'explorer');
+        expect(ran).toBe(false);
+      });
+
+      it('is saved only through the settings, trimmed, and kept when a save leaves it out', async () => {
+        settingsWith({ setupCommand: '  pnpm install --offline  ' });
+        expect(store.orchestration.projectSettings(projectId).setupCommand).toBe(
+          'pnpm install --offline',
+        );
+        settingsWith({ setupCommand: undefined });
+        expect(store.orchestration.projectSettings(projectId).setupCommand).toBe(
+          'pnpm install --offline',
+        );
+        expect(() => settingsWith({ setupCommand: 'x'.repeat(1001) })).toThrow();
+      });
+    });
+
+    describe('review fixes for explorers and setup', () => {
+      const implementerClaude = () => {
+        const claude = library.get(CLAUDE);
+        library.update(CLAUDE, { role: 'implementer', useFor: 'Changes', sha256: claude.sha256 });
+      };
+
+      it('refuses to delete a session while its setup runs, then deletes after a cancel', async () => {
+        implementerClaude();
+        settingsWith({ setupCommand: 'echo $$ > setup.pid; sleep 30' });
+        let worktreePath = '';
+        script('coordinator', async (turn) => {
+          await call(turn, 'task_delegate', {
+            title: 'Edit',
+            spec: 'x',
+            criteria: ['Done'],
+            agent: CLAUDE,
+          });
+          worktreePath =
+            store.agent.session(tasks()[0]?.workerSessionId ?? '').worktree?.path ?? '';
+          return done;
+        });
+        let started = false;
+        script('worker', async () => {
+          started = true;
+          return done;
+        });
+        const id = await start();
+        await until(
+          () => worktreePath !== '' && existsSync(join(worktreePath, 'setup.pid')),
+          'setup',
+        );
+        const refused = await request(`/api/v1/sessions/${id}/delete`, {});
+        expect(refused.status).toBe(409);
+        orchestrator.stop(id, {});
+        await until(() => !orchestrator.busy([id]), 'setup ended');
+        const deleted = await request(`/api/v1/sessions/${id}/delete`, { force: true });
+        expect(deleted.status).toBe(200);
+        await pause(200);
+        expect(started).toBe(false);
+      });
+
+      it('ends quietly when the session vanishes under a running setup', async () => {
+        implementerClaude();
+        settingsWith({ setupCommand: 'sleep 0.3' });
+        const rejections: unknown[] = [];
+        const onRejection = (reason: unknown) => rejections.push(reason);
+        process.on('unhandledRejection', onRejection);
+        try {
+          let coordinatorId = '';
+          script('coordinator', async (turn) => {
+            await call(turn, 'task_delegate', {
+              title: 'Edit',
+              spec: 'x',
+              criteria: ['Done'],
+              agent: CLAUDE,
+            });
+            coordinatorId = tasks()[0]?.coordinatorSessionId ?? '';
+            return done;
+          });
+          let started = false;
+          script('worker', async () => {
+            started = true;
+            return done;
+          });
+          const id = await start();
+          await until(() => coordinatorId !== '' && idle(id)(), 'delegated');
+          // The rows go away while the command still runs, as if deleted behind its back.
+          store.deleteSession(id, () => false);
+          orchestrator.forget([id]);
+          await pause(700);
+          expect(started).toBe(false);
+          expect(rejections).toEqual([]);
+        } finally {
+          process.off('unhandledRejection', onRejection);
+        }
+      });
+
+      it('does not let an interrupted explorer hold back a later explorer report', async () => {
+        makeExplorer();
+        const wakes: string[] = [];
+        script(
+          'coordinator',
+          async (turn) => {
+            await call(turn, 'task_delegate', { title: 'B', spec: 'b', criteria: ['Answered'] });
+            return done;
+          },
+          async (turn) => {
+            wakes.push(turn.text);
+            await call(turn, 'task_delegate', { title: 'C', spec: 'c', criteria: ['Answered'] });
+            return done;
+          },
+          async (turn) => {
+            wakes.push(turn.text);
+            return done;
+          },
+        );
+        script(
+          'worker',
+          async () => ({ status: 'interrupted', error: null }),
+          async (turn) => {
+            await finishExplorer(turn, 'C answer');
+            return done;
+          },
+        );
+        const id = await start();
+        await until(() => wakes.length === 2 && idle(id)(), 'C report');
+        expect(wakes[0]).toContain('interrupted');
+        expect(wakes[1]).toContain('C answer');
+      });
+
+      it('starts the final review when an explorer is the last task to end, but not for explorers alone', async () => {
+        const reviewer = library.create({ name: 'Reviewer', role: 'reviewer', runtime: 'claude' });
+        const codex = library.get(CODEX);
+        library.update(CODEX, { role: 'explorer', useFor: 'Finding code', sha256: codex.sha256 });
+        implementerClaude();
+        settingsWith({ workers: members(CODEX, CLAUDE, reviewer.id), maxActiveWorkers: 4 });
+        let release: () => void = () => {};
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        script(
+          'coordinator',
+          async (turn) => {
+            await call(turn, 'task_plan', { tier: 'standard', steps: [{ text: 'Both' }] });
+            await call(turn, 'task_delegate', {
+              title: 'Look',
+              spec: 'x',
+              criteria: ['Done'],
+              agent: CODEX,
+            });
+            await call(turn, 'task_delegate', {
+              title: 'Edit',
+              spec: 'x',
+              criteria: ['Done'],
+              agent: CLAUDE,
+              paths: ['n.md'],
+            });
+            return done;
+          },
+          async (turn) => {
+            const edit = tasks().find((task) => task.title === 'Edit');
+            await call(turn, 'task_review', { taskId: edit?.id, verdict: 'accept' });
+            release();
+            return done;
+          },
+        );
+        script(
+          'worker',
+          async (turn) => {
+            await gate;
+            await finishExplorer(turn);
+            return done;
+          },
+          async (turn) => {
+            await writeFile(join(turn.cwd, 'n.md'), 'hi\n');
+            await call(turn, 'task_done', {
+              outcome: 'succeeded',
+              summary: 'Wrote it',
+              criteria: [{ met: true, evidence: 'cat n.md' }],
+            });
+            return done;
+          },
+          async (turn) => {
+            await call(turn, 'task_done', {
+              outcome: 'succeeded',
+              summary: 'Fine',
+              criteria: [{ met: true, evidence: '+hi' }],
+            });
+            return done;
+          },
+          async (turn) => {
+            await call(turn, 'task_done', {
+              outcome: 'succeeded',
+              summary: 'Fits',
+              criteria: [1, 2, 3].map(() => ({ met: true, evidence: 'diff' })),
+            });
+            return done;
+          },
+        );
+        await start();
+        await until(() => tasks().some((task) => task.title === 'Final review'), 'final review');
+      });
+
+      it('skips the reviewer and the final review when a task changed no files', async () => {
+        const reviewer = library.create({ name: 'Reviewer', role: 'reviewer', runtime: 'claude' });
+        implementerClaude();
+        settingsWith({
+          workers: members(CLAUDE, reviewer.id),
+          defaultWorkerConfigId: CLAUDE,
+          maxActiveWorkers: 3,
+        });
+        const wakes: string[] = [];
+        script(
+          'coordinator',
+          async (turn) => {
+            await call(turn, 'task_delegate', {
+              title: 'Answer',
+              spec: 'x',
+              criteria: ['Done'],
+              agent: CLAUDE,
+            });
+            return done;
+          },
+          async (turn) => {
+            wakes.push(turn.text);
+            const task = tasks().find((item) => item.title === 'Answer');
+            await call(turn, 'task_review', { taskId: task?.id, verdict: 'accept' });
+            return done;
+          },
+        );
+        script('worker', async (turn) => {
+          await call(turn, 'task_done', {
+            outcome: 'succeeded',
+            summary: 'Nothing to change',
+            criteria: [{ met: true, evidence: 'read it' }],
+          });
+          return done;
+        });
+        const id = await start();
+        await until(() => tasks()[0]?.status === 'completed' && idle(id)(), 'accepted');
+        await pause(200);
+        expect(wakes[0]).toContain('No files changed, so the reviewer did not get this report');
+        expect(tasks()).toHaveLength(1);
+      });
+
+      it('gives explorer-only sessions no final review', async () => {
+        const reviewer = library.create({ name: 'Reviewer', role: 'reviewer', runtime: 'claude' });
+        const codex = library.get(CODEX);
+        library.update(CODEX, { role: 'explorer', useFor: 'Finding code', sha256: codex.sha256 });
+        settingsWith({ workers: members(CODEX, reviewer.id), maxActiveWorkers: 3 });
+        script('coordinator', async (turn) => {
+          await call(turn, 'task_delegate', { title: 'Look', spec: 'x', criteria: ['Done'] });
+          return done;
+        });
+        script('worker', async (turn) => {
+          await finishExplorer(turn);
+          return done;
+        });
+        const id = await start();
+        await until(() => tasks()[0]?.status === 'completed' && idle(id)(), 'accepted');
+        await pause(200);
+        expect(tasks()).toHaveLength(1);
+      });
+
+      const planCases = async (setup: 'plain' | 'plan' | 'implementer') => {
+        makeExplorer();
+        implementerClaude();
+        settingsWith({ maxActiveWorkers: 4 });
+        let wake = '';
+        script(
+          'coordinator',
+          async (turn) => {
+            if (setup === 'plan')
+              await call(turn, 'task_plan', {
+                tier: 'standard',
+                steps: [{ text: 'Explore, then edit' }],
+              });
+            if (setup === 'implementer') {
+              await call(turn, 'task_plan', { tier: 'standard', steps: [{ text: 'Edit' }] });
+              await call(turn, 'task_delegate', {
+                title: 'Edit',
+                spec: 'x',
+                criteria: ['Done'],
+                agent: CLAUDE,
+                paths: ['q'],
+              });
+            }
+            await call(turn, 'task_delegate', {
+              title: 'Look',
+              spec: 'x',
+              criteria: ['Done'],
+              agent: CODEX,
+            });
+            return done;
+          },
+          async (turn) => {
+            wake = turn.text;
+            return done;
+          },
+        );
+        script('worker', ...(setup === 'implementer' ? [hang] : []), async (turn) => {
+          await finishExplorer(turn, 'Found it');
+          return done;
+        });
+        const id = await start();
+        await until(() => wake !== '' && idle(id)(), 'wake');
+        return wake;
+      };
+
+      it('tells a coordinator with no plan of its own to answer now', async () => {
+        const wake = await planCases('plain');
+        expect(wake).toContain('Answer the person now');
+        expect(wake).not.toContain('task_progress');
+      });
+
+      it('tells a coordinator with a plan to carry on, with the progress check', async () => {
+        const wake = await planCases('plan');
+        expect(wake).toContain('Use them and continue your plan.');
+        expect(wake).toContain('task_progress');
+        expect(wake).not.toContain('Answer the person now');
+      });
+
+      it('does the same while an implementer is still running', async () => {
+        const wake = await planCases('implementer');
+        expect(wake).toContain('Use them and continue your plan.');
+        expect(wake).not.toContain('Answer the person now');
+      });
+
+      for (const runner of [false, true]) {
+        it(`says to call task_wait when reports do not all fit (${runner ? 'runner' : 'engine'} host)`, async () => {
+          makeExplorer();
+          let wake = '';
+          script(
+            'coordinator',
+            async (turn) => {
+              await call(turn, 'task_delegate', { title: 'Look', spec: 'x', criteria: ['Done'] });
+              for (let i = 0; i < 7; i++)
+                store.orchestration.addMessage({
+                  taskId: tasks()[0]?.id ?? '',
+                  direction: 'up',
+                  kind: 'status',
+                  origin: 'worker',
+                  body: `Reported and accepted automatically (succeeded).\nR${i} ${'x'.repeat(9500)}`,
+                });
+              store.orchestration.setStatus(tasks()[0]?.id ?? '', 'completed');
+              return done;
+            },
+            async (turn) => {
+              wake = turn.text;
+              return done;
+            },
+          );
+          script('worker', hang);
+          const id = await begin(another([20], runner));
+          await until(() => wake !== '' && idle(id)(), 'wake');
+          expect(wake).toContain('Call task_wait to read');
+          expect(wake).toContain('call task_wait for the rest before you answer');
+          expect(wake).not.toContain('Answer the person now');
+          // The engine host holds about four full reports, the runner host only one.
+          const reports = wake.match(/R\d /g)?.length ?? 0;
+          expect(reports).toBeGreaterThanOrEqual(runner ? 1 : 4);
+          expect(reports).toBeLessThanOrEqual(runner ? 1 : 6);
+        });
+      }
+
+      it('tells the coordinator when an accepted explorer left instructions undelivered', async () => {
+        makeExplorer();
+        let wake = '';
+        let release: () => void = () => {};
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        script(
+          'coordinator',
+          async (turn) => {
+            await call(turn, 'task_delegate', { title: 'Look', spec: 'x', criteria: ['Done'] });
+            await call(turn, 'task_message', { taskId: tasks()[0]?.id, body: 'Also check B' });
+            release();
+            return done;
+          },
+          async (turn) => {
+            wake = turn.text;
+            return done;
+          },
+        );
+        script('worker', async (turn) => {
+          await gate;
+          await finishExplorer(turn);
+          return done;
+        });
+        const id = await start();
+        await until(() => wake !== '' && idle(id)(), 'wake');
+        expect(wake).toContain('1 queued message to this worker was never delivered');
+      });
+
+      it('refuses a message to a task that never got its brief and retries with the full brief', async () => {
+        implementerClaude();
+        settingsWith({ setupCommand: 'sleep 30' });
+        let refused = '';
+        const briefs: string[] = [];
+        script(
+          'coordinator',
+          async (turn) => {
+            await call(turn, 'task_delegate', {
+              title: 'Edit',
+              spec: 'SPEC-TEXT',
+              criteria: ['Done'],
+              agent: CLAUDE,
+            });
+            return done;
+          },
+          async (turn) => {
+            refused = (await call(turn, 'task_message', { taskId: tasks()[0]?.id, body: 'hi' }))
+              .text;
+            await call(turn, 'task_retry', { taskId: tasks()[0]?.id });
+            return done;
+          },
+        );
+        script('worker', async (turn) => {
+          briefs.push(turn.text);
+          return done;
+        });
+        const id = await start();
+        await until(() => tasks().length === 1 && idle(id)(), 'delegated');
+        // As after a restart: the setup is gone and the task is marked interrupted.
+        orchestrator.forget([id]);
+        store.orchestration.recover();
+        await host.send(id, { text: 'What happened?' });
+        await until(() => briefs.length === 1, 'retry brief');
+        expect(refused).toContain('task_retry');
+        expect(briefs[0]).toContain('SPEC-TEXT');
+        expect(briefs[0]).toContain('setup command may not have finished');
+      });
+
+      it('resolves a setup even when the command leaves a process holding its output', async () => {
+        const wt = createWorktrees(join(directory, 'wt-setup'));
+        const started = Date.now();
+        const result = await wt.setup(
+          { path: directory, branch: 'x', baseRevision: 'y' },
+          'sleep 3 & echo started',
+        );
+        expect(Date.now() - started).toBeLessThan(2000);
+        expect(result.passed).toBe(true);
+        expect(result.output).toContain('started');
+      });
+    });
+
+    describe('coordinator guidance and repository instructions for workers', () => {
+      const asRole = (id: string, role: 'explorer' | 'implementer' | 'reviewer') => {
+        const config = library.get(id);
+        library.update(id, { role, useFor: 'Work', sha256: config.sha256 });
+      };
+      const oneWorker = async (agent: string, role: 'explorer' | 'implementer' | 'reviewer') => {
+        asRole(agent, role);
+        settingsWith({ maxActiveWorkers: 3 });
+        script('coordinator', async (turn) => {
+          await call(turn, 'task_delegate', { title: 'Do', spec: 'x', criteria: ['Done'], agent });
+          return done;
+        });
+        let seen: LiveTurnOptions | undefined;
+        script('worker', async (turn) => {
+          seen = turn;
+          return done;
+        });
+        await start();
+        await until(() => !!seen, 'worker turn');
+        return seen as LiveTurnOptions;
+      };
+
+      it('puts the standing guidance in the preview and in the stored coordinator prompt', async () => {
+        await writeFile(join(directory, 'coordinator.md'), 'Always ask for tests.');
+        const preview = (await (
+          await request(`/api/v1/projects/${projectId}/coordinator-prompt`)
+        ).json()) as { prompt: string };
+        expect(preview.prompt).toContain('## Standing guidance from the person');
+        expect(preview.prompt).toContain('Always ask for tests.');
+        let coordinator: LiveTurnOptions | undefined;
+        script('coordinator', async (turn) => {
+          coordinator = turn;
+          return done;
+        });
+        const id = await start();
+        await until(() => !!coordinator && idle(id)(), 'coordinator turn');
+        expect(coordinator?.instructions).toContain('Always ask for tests.');
+        expect(store.agent.instructions(id)).toContain('Always ask for tests.');
+        // A later edit applies to new sessions only.
+        await writeFile(join(directory, 'coordinator.md'), 'Changed.');
+        expect(store.agent.instructions(id)).toContain('Always ask for tests.');
+      });
+
+      it('gives a Claude explorer the repository instructions in its prompt and says so', async () => {
+        await writeFile(join(repo, 'AGENTS.md'), 'Use tabs here.');
+        const turn = await oneWorker(CLAUDE, 'explorer');
+        expect(turn.instructions).toContain('## Repository instructions');
+        expect(turn.instructions).toContain('Use tabs here.');
+        expect(turn.text).toContain(
+          "The repository's instructions (AGENTS.md) are part of your instructions.",
+        );
+        expect(turn.text).not.toContain('Read CLAUDE.md or AGENTS.md');
+      });
+
+      const commit = (file: string, text: string) => {
+        execFileSync('sh', ['-c', `printf %s '${text}' > ${file}`], { cwd: repo });
+        git(repo, 'add', file);
+        git(repo, 'commit', '-qm', `add ${file}`);
+      };
+
+      it('leaves a committed AGENTS.md to Codex, which finds it in its own worktree', async () => {
+        commit('AGENTS.md', 'Use tabs here.');
+        const turn = await oneWorker(CODEX, 'implementer');
+        expect(existsSync(join(turn.cwd, 'AGENTS.md'))).toBe(true);
+        expect(turn.instructions).not.toContain('Use tabs here.');
+        expect(turn.text).toContain(
+          "Your runtime loads the repository's instructions (AGENTS.md) itself.",
+        );
+      });
+
+      it('injects an AGENTS.md the worktree does not have: untracked, ignored or new', async () => {
+        await writeFile(join(repo, 'AGENTS.md'), 'Untracked rules.');
+        const untracked = await oneWorker(CODEX, 'implementer');
+        expect(existsSync(join(untracked.cwd, 'AGENTS.md'))).toBe(false);
+        expect(untracked.instructions).toContain('Untracked rules.');
+        expect(untracked.text).toContain('(AGENTS.md) are part of your instructions');
+      });
+
+      it('injects an ignored AGENTS.md', async () => {
+        commit('.gitignore', 'AGENTS.md\n');
+        await writeFile(join(repo, 'AGENTS.md'), 'Ignored rules.');
+        const turn = await oneWorker(CODEX, 'implementer');
+        expect(existsSync(join(turn.cwd, 'AGENTS.md'))).toBe(false);
+        expect(turn.instructions).toContain('Ignored rules.');
+      });
+
+      it('injects the edited text when AGENTS.md has uncommitted changes', async () => {
+        commit('AGENTS.md', 'Committed rules.');
+        await writeFile(join(repo, 'AGENTS.md'), 'Edited rules.');
+        const turn = await oneWorker(CODEX, 'implementer');
+        expect(await readFile(join(turn.cwd, 'AGENTS.md'), 'utf8')).toBe('Committed rules.');
+        expect(turn.instructions).toContain('Edited rules.');
+        expect(turn.text).toContain('(AGENTS.md) are part of your instructions');
+      });
+
+      it('still injects a CLAUDE.md-only repository for Codex', async () => {
+        commit('CLAUDE.md', 'Claude-only rules.');
+        const turn = await oneWorker(CODEX, 'implementer');
+        expect(turn.instructions).toContain('Claude-only rules.');
+        expect(turn.text).toContain('(CLAUDE.md) are part of your instructions');
+      });
+
+      it('always injects for Claude: every worker is restricted to the user setting source', async () => {
+        commit('CLAUDE.md', 'Claude rules.');
+        for (const role of ['implementer', 'explorer'] as const) {
+          scripts.clear();
+          const turn = await oneWorker(CLAUDE, role);
+          expect(turn.instructions).toContain('Claude rules.');
+          expect(turn.text).toContain('(CLAUDE.md) are part of your instructions');
+          expect(turn.text).not.toContain('loads the repository');
+          // The assumption behind it: Claude Code reads no repository settings for these turns.
+          expect(turn.restrictions).not.toBeNull();
+          expect(claudeSessionOptions(turn, new AbortController().signal).settingSources).toEqual([
+            'user',
+          ]);
+        }
+      });
+
+      it('points the worker at the file when there is no room to put it in the prompt', async () => {
+        commit('AGENTS.md', 'Use tabs here.');
+        await store.updateProject(projectId, { path: repo, instructions: 'i'.repeat(8000) });
+        const long = library.create({
+          name: 'Huge prompt',
+          role: 'explorer',
+          runtime: 'claude',
+          prompt: 'p'.repeat(32_000),
+        });
+        settingsWith({ workers: members(long.id), defaultWorkerConfigId: long.id });
+        let seen: LiveTurnOptions | undefined;
+        script('coordinator', async (turn) => {
+          await call(turn, 'task_delegate', { title: 'Do', spec: 'x', criteria: ['Done'] });
+          return done;
+        });
+        script('worker', async (turn) => {
+          seen = turn;
+          return done;
+        });
+        await start();
+        await until(() => !!seen, 'worker');
+        expect(seen?.instructions).not.toContain('Use tabs here.');
+        expect(seen?.text).toContain(
+          `The repository's instructions are in ${join(repo, 'AGENTS.md')}`,
+        );
+      });
+
+      it('says nothing about instructions when the repository has none', async () => {
+        const turn = await oneWorker(CLAUDE, 'implementer');
+        expect(turn.text).not.toContain("repository's instructions");
+        expect(turn.text).not.toContain('Read CLAUDE.md');
+        expect(turn.instructions).not.toContain('## Repository instructions');
+      });
+
+      it('keeps project instructions in worker prompts and cuts the file to the limit', async () => {
+        await writeFile(join(repo, 'AGENTS.md'), 'r'.repeat(16_000));
+        await store.updateProject(projectId, { path: repo, instructions: 'PROJECT-RULE' });
+        const long = library.create({
+          name: 'Big prompt',
+          role: 'explorer',
+          runtime: 'claude',
+          prompt: 'p'.repeat(30_000),
+        });
+        settingsWith({ workers: members(long.id), defaultWorkerConfigId: long.id });
+        let seen: LiveTurnOptions | undefined;
+        script('coordinator', async (turn) => {
+          await call(turn, 'task_delegate', { title: 'Do', spec: 'x', criteria: ['Done'] });
+          return done;
+        });
+        script('worker', async (turn) => {
+          seen = turn;
+          return done;
+        });
+        await start();
+        await until(() => !!seen, 'worker');
+        expect(Buffer.byteLength(seen?.instructions ?? '')).toBeLessThanOrEqual(36 * 1024);
+        expect(seen?.instructions).toContain('[Cut to fit the instructions limit]');
+        expect(seen?.instructions).toContain('PROJECT-RULE');
+      });
+
+      it('gives a reviewer and a retried worker the repository instructions too', async () => {
+        await writeFile(join(repo, 'AGENTS.md'), 'Use tabs here.');
+        const reviewer = library.create({ name: 'Reviewer', role: 'reviewer', runtime: 'claude' });
+        asRole(CODEX, 'explorer');
+        settingsWith({ workers: members(CODEX, CLAUDE, reviewer.id), maxActiveWorkers: 3 });
+        asRole(CLAUDE, 'implementer');
+        const turnsSeen: LiveTurnOptions[] = [];
+        script(
+          'coordinator',
+          async (turn) => {
+            await call(turn, 'task_delegate', {
+              title: 'Edit',
+              spec: 'x',
+              criteria: ['Done'],
+              agent: CLAUDE,
+            });
+            return done;
+          },
+          async (turn) => {
+            await call(turn, 'task_retry', { taskId: tasks().find((t) => t.title === 'Edit')?.id });
+            return done;
+          },
+        );
+        script(
+          'worker',
+          async (turn) => {
+            turnsSeen.push(turn);
+            await call(turn, 'task_done', { outcome: 'failed', summary: 'Could not' });
+            return done;
+          },
+          async (turn) => {
+            turnsSeen.push(turn);
+            return done;
+          },
+        );
+        await start();
+        await until(() => turnsSeen.length === 2, 'retry');
+        // The implementer's own file is the AGENTS.md (Claude does not load it natively).
+        for (const turn of turnsSeen) expect(turn.instructions).toContain('Use tabs here.');
+      });
+    });
+
+    it('shows a live task its worker latest step and nothing once it ends', async () => {
+      script('coordinator', async (turn) => {
+        await call(turn, 'task_delegate', { title: 'Map', spec: 'Map it', criteria: ['Done'] });
+        return done;
+      });
+      script('worker', hang);
+      const id = await start();
+      await until(() => tasks().length === 1 && idle(id)(), 'task');
+      const [task] = tasks();
+      const worker = task?.workerSessionId ?? '';
+      const turnId = store.agent.session(worker).activeTurnId ?? 'turn';
+      store.agent.addItem(worker, turnId, {
+        kind: 'command',
+        status: 'complete',
+        text: `sed -n 1,80p ${'x'.repeat(300)}`,
+      });
+      const live = tasks()[0]?.latestActivity;
+      expect(live?.kind).toBe('command');
+      expect(live?.text.length).toBeLessThanOrEqual(160);
+      expect(live?.text.startsWith('sed -n 1,80p')).toBe(true);
+      store.orchestration.setStatus(task?.id ?? '', 'cancelled');
+      expect(tasks()[0]?.latestActivity).toBeNull();
+    });
+
+    describe('a lost or never-started runner', () => {
+      const lostTurn: Script = async () => ({
+        status: 'interrupted',
+        error: 'The runner unit stopped during this turn. Nothing was replayed.',
+      });
+      const asker2: Script = async (turn) => {
+        void call(turn, 'task_ask', { question: 'First?' });
+        void call(turn, 'task_ask', { question: 'Second?' });
+        return hang(turn, 'codex');
+      };
+      const delegatePlan: Script = async (turn) => {
+        await call(turn, 'task_plan', { tier: 'standard', steps: [{ text: 'Map' }] });
+        await call(turn, 'task_delegate', { title: 'Map', spec: 'Map it', criteria: ['Done'] });
+        return done;
+      };
+
+      it('restores what the turn carried, minus an answered question, and retries later', async () => {
+        const wakes: string[] = [];
+        script(
+          'coordinator',
+          delegatePlan,
+          async (turn) => {
+            wakes.push(turn.text);
+            const first =
+              /messageId ([0-9a-f-]{36})\]\n> First\?/.exec(turn.text)?.[1] ??
+              /\[question from worker, messageId ([0-9a-f-]{36})\]\n> First\?/.exec(turn.text)?.[1];
+            await call(turn, 'task_message', {
+              taskId: tasks()[0]?.id,
+              inReplyTo: first,
+              body: 'a',
+            });
+            return lostTurn(turn, 'claude');
+          },
+          async (turn) => {
+            wakes.push(turn.text);
+            return done;
+          },
+        );
+        script('worker', asker2);
+        const id = await begin(another([20, 20, 20]));
+        await until(() => wakes.length === 2 && idle(id)(), 'retried wake');
+        expect(wakes[0]).toContain('First?');
+        expect(wakes[0]).toContain('Second?');
+        expect(wakes[1]).toContain('Second?');
+        expect(wakes[1]).not.toContain('First?');
+      });
+
+      it('keeps the messages queued but starts no retry when the person stopped the turn', async () => {
+        const wakes: string[] = [];
+        script(
+          'coordinator',
+          delegatePlan,
+          async (turn) => {
+            wakes.push(turn.text);
+            return { status: 'interrupted', error: STOPPED_BEFORE_START };
+          },
+          async (turn) => {
+            wakes.push(turn.text);
+            return done;
+          },
+        );
+        script('worker', asker2);
+        const id = await begin(another([20, 20, 20]));
+        await until(() => wakes.length === 1 && idle(id)(), 'stopped wake');
+        await pause(200);
+        expect(wakes).toHaveLength(1);
+        expect(store.orchestration.undeliveredUp(id).length).toBeGreaterThan(0);
+      });
+
+      it('leaves an ordinary stop as it was: delivered, no restore, no retry', async () => {
+        const wakes: string[] = [];
+        script(
+          'coordinator',
+          delegatePlan,
+          async (turn) => {
+            wakes.push(turn.text);
+            return { status: 'interrupted', error: null };
+          },
+          async (turn) => {
+            wakes.push(turn.text);
+            return done;
+          },
+        );
+        script('worker', asker2);
+        const id = await begin(another([20, 20, 20]));
+        await until(() => wakes.length === 1 && idle(id)(), 'stopped wake');
+        await pause(200);
+        expect(wakes).toHaveLength(1);
+        expect(store.orchestration.undeliveredUp(id)).toHaveLength(0);
+      });
+
+      it('restores a worker message the lost turn carried, and a retry hands it over', async () => {
+        const texts: string[] = [];
+        let release: () => void = () => {};
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        script(
+          'coordinator',
+          async (turn) => {
+            await call(turn, 'task_delegate', { title: 'Map', spec: 'Map it', criteria: ['Done'] });
+            await until(() => texts.length === 1, 'worker started');
+            await call(turn, 'task_message', { taskId: tasks()[0]?.id, body: 'Do B' });
+            release();
+            return done;
+          },
+          async (turn) => {
+            await call(turn, 'task_retry', { taskId: tasks()[0]?.id });
+            return done;
+          },
+        );
+        script(
+          'worker',
+          async (turn) => {
+            texts.push(turn.text);
+            await gate;
+            return done;
+          },
+          async (turn) => {
+            texts.push(turn.text);
+            return lostTurn(turn, 'codex');
+          },
+          async (turn) => {
+            texts.push(turn.text);
+            return done;
+          },
+        );
+        await start();
+        await until(() => texts.length === 3, 'retry brief');
+        expect(texts[1]).toContain('Do B');
+        expect(texts[2]).toContain('did not receive');
+        expect(texts[2]).toContain('Do B');
+      });
+    });
+
+    it('says where a turn would run: the configured host, or a runner when one is active', async () => {
+      expect(host.hosted()).toBe('engine');
+      const runnerHost = createAgentHost({
+        store,
+        scratchRoot: join(directory, 'scratch2'),
+        createAgent: () => ({ turn: async () => done, close: async () => {} }),
+        probe: async () => available,
+        liveHost: 'runner',
+      });
+      expect(runnerHost.hosted()).toBe('runner');
+      expect(runnerHost.hosted('missing')).toBe('runner');
+      await runnerHost.close();
+      const solo = store.createSession({ projectId, title: 'Solo' });
+      expect(host.hosted(solo.id)).toBe('engine');
+      store.createLiveRun({ sessionId: solo.id, runtime: 'codex', cwd: directory });
+      expect(host.hosted(solo.id)).toBe('runner');
+    });
+
+    it('returns task_wait results in parts under the tool result limit', async () => {
+      const results: string[] = [];
+      script('coordinator', async (turn) => {
+        await call(turn, 'task_delegate', { title: 'Map', spec: 'Map it', criteria: ['Done'] });
+        const [task] = tasks();
+        for (const marker of ['A', 'B', 'C'])
+          store.orchestration.addMessage({
+            taskId: task?.id ?? '',
+            direction: 'up',
+            kind: 'finding',
+            origin: 'worker',
+            body: marker.repeat(13_000),
+          });
+        for (let i = 0; i < 3; i++)
+          results.push((await call(turn, 'task_wait', { timeoutSec: 1 })).text);
+        return done;
+      });
+      script('worker', hang);
+      const coordinator = await start();
+      await until(() => results.length === 3 && idle(coordinator)(), 'three waits');
+      for (const text of results) expect(text.length).toBeLessThan(25_000);
+      expect(results[0]).toContain('A'.repeat(13_000));
+      expect(results[0]).toContain('2 more updates are waiting');
+      expect(results[1]).toContain('B'.repeat(13_000));
+      expect(results[1]).toContain('1 more update is waiting');
+      expect(results[2]).toContain('C'.repeat(13_000));
+      expect(results[2]).not.toContain('waiting: call task_wait');
+    });
+
+    it('puts repository instructions in the preview and the stored coordinator prompt', async () => {
+      await writeFile(join(repo, 'AGENTS.md'), 'Use tabs here.');
+      const preview = (await (
+        await request(`/api/v1/projects/${projectId}/coordinator-prompt`)
+      ).json()) as { prompt: string };
+      expect(preview.prompt).toContain('## Repository instructions');
+      expect(preview.prompt).toContain('Use tabs here.');
+      let coordinator: LiveTurnOptions | undefined;
+      script('coordinator', async (turn) => {
+        coordinator = turn;
+        return done;
+      });
+      const id = await start();
+      await until(() => !!coordinator && idle(id)(), 'coordinator turn');
+      expect(coordinator?.instructions).toContain('## Repository instructions');
+      expect(coordinator?.instructions).toContain('Use tabs here.');
+      expect(store.agent.instructions(id)).toContain('Use tabs here.');
+    });
+
+    it('asks an explorer for its full answer and an implementer for a short summary', async () => {
+      const codex = library.get(CODEX);
+      library.update(CODEX, { role: 'explorer', useFor: 'Finding code', sha256: codex.sha256 });
+      const claude = library.get(CLAUDE);
+      library.update(CLAUDE, { role: 'implementer', useFor: 'Changes', sha256: claude.sha256 });
+      const briefs: string[] = [];
+      script('coordinator', async (turn) => {
+        for (const agent of [CODEX, CLAUDE])
+          await call(turn, 'task_delegate', {
+            title: agent,
+            spec: 'Do it',
+            criteria: ['Done'],
+            agent,
+          });
+        return done;
+      });
+      script(
+        'worker',
+        async (turn) => {
+          briefs.push(turn.text);
+          return done;
+        },
+        async (turn) => {
+          briefs.push(turn.text);
+          return done;
+        },
+      );
+      await start();
+      await until(() => briefs.length === 2, 'both briefs');
+      const explorer = briefs.find((text) => text.includes(`Task from your coordinator: ${CODEX}`));
+      const implementer = briefs.find((text) =>
+        text.includes(`Task from your coordinator: ${CLAUDE}`),
+      );
+      expect(explorer).toContain('your full written answer in the summary');
+      expect(explorer).not.toContain('a short summary');
+      expect(implementer).toContain('a short summary, the files you changed');
+    });
+  });
+
   describe('parallel workers', () => {
     const parallel = (maxActiveWorkers: number) =>
       store.orchestration.saveProjectSettings(projectId, {
-        coordinator: { configId: CLAUDE, note: '' },
         workers: members(CODEX, CLAUDE),
         defaultWorkerConfigId: CODEX,
         permission: 'ask',
@@ -651,6 +4270,7 @@ describe('coordinated sessions', () => {
           outcome: 'succeeded',
           summary: 'done',
           files: Object.keys(files),
+          criteria: [{ met: true, evidence: 'ok' }],
         });
         return done;
       };
@@ -665,11 +4285,14 @@ describe('coordinated sessions', () => {
       let coordinatorTurn: LiveTurnOptions | undefined;
       script('coordinator', async (turn) => {
         coordinatorTurn = turn;
+        await call(turn, 'task_plan', { tier: 'standard', steps: [{ text: 'Split the work' }] });
         for (const title of ['A', 'B', 'C', 'D'])
-          results.push((await call(turn, 'task_delegate', { title, spec: title })).text);
+          results.push(
+            (await call(turn, 'task_delegate', { title, spec: title, criteria: ['Done'] })).text,
+          );
         // Every worker finishes while this turn is still running.
         release();
-        await until(() => tasks().filter((task) => task.status === 'completed').length === 3);
+        await until(() => tasks().filter((task) => task.status === 'reported').length === 3);
         return done;
       });
       script(
@@ -722,7 +4345,10 @@ describe('coordinated sessions', () => {
         created.push(
           ...(await Promise.all(
             ['1', '2', '3', '4', '5', '6'].map(
-              async (title) => (await call(turn, 'task_delegate', { title, spec: title })).text,
+              async (title) =>
+                (
+                  await call(turn, 'task_delegate', { title, spec: title, criteria: ['Done'] })
+                ).text,
             ),
           )),
         );
@@ -731,7 +4357,8 @@ describe('coordinated sessions', () => {
       const coordinator = await start();
       await until(() => created.length === 6 && idle(coordinator)(), 'delegations');
       expect(created.every((text) => text.includes('taskId'))).toBe(true);
-      expect(git(repo, 'worktree', 'list').split('\n')).toHaveLength(7);
+      // The project, the integration worktree and six task worktrees.
+      expect(git(repo, 'worktree', 'list').split('\n')).toHaveLength(8);
     });
 
     it('broadcasts to every live worker and stops all of them with the coordinator', async () => {
@@ -744,8 +4371,9 @@ describe('coordinated sessions', () => {
         });
       let asked: Promise<unknown> | undefined;
       script('coordinator', async (turn) => {
+        await call(turn, 'task_plan', { tier: 'standard', steps: [{ text: 'Split the work' }] });
         for (const title of ['Ask', 'Run', 'Idle'])
-          await call(turn, 'task_delegate', { title, spec: title });
+          await call(turn, 'task_delegate', { title, spec: title, criteria: ['Done'] });
         return done;
       });
       script(
@@ -785,5 +4413,69 @@ describe('coordinated sessions', () => {
       );
       expect(tasks()[2]?.status).toBe('completed');
     });
+  });
+});
+
+describe('readRepositoryInstructions', () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'instructions-'));
+  });
+  afterEach(() => rm(dir, { recursive: true, force: true }));
+
+  it('prefers AGENTS.md over CLAUDE.md', async () => {
+    await writeFile(join(dir, 'CLAUDE.md'), 'claude');
+    await writeFile(join(dir, 'AGENTS.md'), 'agents');
+    expect(await readRepositoryInstructions([dir])).toEqual({
+      file: join(dir, 'AGENTS.md'),
+      body: 'agents',
+    });
+  });
+
+  it('skips symlinks, directories and missing files, then tries the next directory', async () => {
+    const top = join(dir, 'top');
+    const sub = join(top, 'sub');
+    await mkdir(sub, { recursive: true });
+    await writeFile(join(dir, 'secret.md'), 'secret');
+    await symlink(join(dir, 'secret.md'), join(sub, 'AGENTS.md'));
+    await mkdir(join(sub, 'CLAUDE.md'));
+    await writeFile(join(top, 'CLAUDE.md'), 'top rules');
+    expect(await readRepositoryInstructions([sub, top, null])).toEqual({
+      file: join(top, 'CLAUDE.md'),
+      body: 'top rules',
+    });
+    expect(await readRepositoryInstructions([sub])).toBeUndefined();
+    expect(await readRepositoryInstructions([join(dir, 'missing'), null])).toBeUndefined();
+  });
+
+  it('finds AGENTS.md when CLAUDE.md is a symlink to it or only imports it', async () => {
+    await writeFile(join(dir, 'AGENTS.md'), 'shared rules');
+    await symlink(join(dir, 'AGENTS.md'), join(dir, 'CLAUDE.md'));
+    expect((await readRepositoryInstructions([dir]))?.file).toBe(join(dir, 'AGENTS.md'));
+    await rm(join(dir, 'CLAUDE.md'));
+    await writeFile(join(dir, 'CLAUDE.md'), '@AGENTS.md\n');
+    expect(await readRepositoryInstructions([dir])).toEqual({
+      file: join(dir, 'AGENTS.md'),
+      body: 'shared rules',
+    });
+  });
+
+  it('ignores a symlinked AGENTS.md and does not resolve imports itself', async () => {
+    await writeFile(join(dir, 'real.md'), 'secret');
+    await symlink(join(dir, 'real.md'), join(dir, 'AGENTS.md'));
+    await writeFile(join(dir, 'CLAUDE.md'), '@AGENTS.md\n');
+    // The link is skipped, so the import line is all there is: it is not followed.
+    expect(await readRepositoryInstructions([dir])).toEqual({
+      file: join(dir, 'CLAUDE.md'),
+      body: '@AGENTS.md\n',
+    });
+  });
+
+  it('caps the body at 16 KB and says so', async () => {
+    await writeFile(join(dir, 'AGENTS.md'), 'x'.repeat(40_000));
+    const found = await readRepositoryInstructions([dir]);
+    expect(found?.body.startsWith('x'.repeat(16 * 1024))).toBe(true);
+    expect(found?.body).not.toContain('x'.repeat(16 * 1024 + 1));
+    expect(found?.body).toContain('Truncated at 16 KB');
   });
 });

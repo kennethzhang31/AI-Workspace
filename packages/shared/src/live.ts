@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ORCHESTRATION_LIMITS } from './agent.js';
+import { tokenUsageSchema } from './agent.js';
 
 /**
  * Live session agents in runner units. The engine queues commands that the runner long-polls;
@@ -39,6 +39,15 @@ export const liveTurnCommand = z
     restrictions: z.object({ readOnly: z.boolean() }).strict().nullable(),
     threadId: z.string().min(1).max(200).nullable(),
     tools: toolSet.nullable(),
+    /**
+     * Only on turns that pick a skill. An older runner's strict parse rejects the whole poll
+     * response, not just this command, so it retries the same cursor and stops receiving commands
+     * (stop included). Upgrade runner units before enabling skills on runner-hosted sessions.
+     */
+    skill: z
+      .object({ name: z.string().min(1).max(100), path: z.string().min(1).max(4096) })
+      .strict()
+      .optional(),
   })
   .strict();
 export const liveCommandInput = z.discriminatedUnion('type', [
@@ -107,8 +116,11 @@ export const liveEventInput = z.discriminatedUnion('type', [
     .object({
       type: z.literal('turnEnded'),
       turnId: z.string().uuid(),
-      outcome: z.enum(['completed', 'interrupted', 'failed']),
+      /** `refused`: a picked skill was not offered, so nothing was sent. Not a failure. */
+      outcome: z.enum(['completed', 'interrupted', 'failed', 'refused']),
       error: unicode.max(2000).nullable(),
+      /** Absent from older runner units. */
+      usage: tokenUsageSchema.optional(),
     })
     .strict(),
   /** The runner exits on idle or shutdown; its run ends. */
@@ -139,7 +151,7 @@ export const liveToolCallInput = z
   .strict();
 export const liveToolResultInput = z
   .object({
-    text: z.string().max(ORCHESTRATION_LIMITS.summaryChars * 8),
+    text: z.string().max(32_000),
     isError: z.boolean().optional(),
   })
   .strict();

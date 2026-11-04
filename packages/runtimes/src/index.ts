@@ -24,25 +24,33 @@ export {
   type LivePermission,
   type LiveRestrictions,
   type LiveRuntimeStatus,
+  type LiveSkill,
+  type LiveTokenUsage,
   type LiveTool,
   type LiveToolResult,
   type LiveTurnOptions,
   type LiveTurnResult,
   probeLiveRuntimes,
+  SkillRefusedError,
+  untilAborted,
 } from './live.js';
 export {
   CLAUDE_DELEGATION_TOOLS,
   CLAUDE_WRITE_TOOLS,
   claudeModelList,
   claudeSessionOptions,
+  claudeTokenUsage,
   createClaudeLiveAgent,
+  gateClaudeSkill,
   listClaudeModels,
 } from './live-claude.js';
 export {
   codexDynamicTools,
   codexModelList,
+  codexTokenUsage,
   createCodexLiveAgent,
   listCodexModels,
+  requireCodexSkill,
 } from './live-codex.js';
 export {
   REPO_TOOL_NAMES,

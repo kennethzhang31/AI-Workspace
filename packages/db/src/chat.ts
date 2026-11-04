@@ -15,7 +15,7 @@ import type Database from 'better-sqlite3';
 const conversationColumns =
   'id, project_id AS projectId, title, model_id AS modelId, active_response_id AS activeResponseId, created_at AS createdAt, updated_at AS updatedAt';
 const messageColumns =
-  'id, conversation_id AS conversationId, sequence, role, status, content, model_id AS modelId, error_code AS errorCode, created_at AS createdAt, updated_at AS updatedAt';
+  'id, conversation_id AS conversationId, sequence, role, status, content, thinking, model_id AS modelId, error_code AS errorCode, created_at AS createdAt, updated_at AS updatedAt';
 export class ChatStore {
   constructor(
     private readonly sql: Database.Database,
@@ -69,6 +69,15 @@ export class ChatStore {
   private model(id: string, models: readonly string[]) {
     if (!models.length) throw new WorkspaceError(503, 'Chat provider is not configured');
     if (!models.includes(id)) throw new WorkspaceError(400, 'Unknown chat model');
+  }
+  /** Deletes a conversation and its messages; a response still streaming keeps it. */
+  delete(id: string) {
+    this.transaction(() => {
+      if (this.conversation(id).activeResponseId)
+        throw new WorkspaceError(409, 'Chat response active');
+      this.sql.prepare('DELETE FROM chat_messages WHERE conversation_id=?').run(id);
+      this.sql.prepare('DELETE FROM chat_conversations WHERE id=?').run(id);
+    });
   }
   move(id: string, input: unknown) {
     const { projectId } = chatMoveInput.parse(input);
@@ -126,6 +135,7 @@ export class ChatStore {
         role: 'user',
         status: 'complete',
         content,
+        thinking: '',
         modelId,
         errorCode: null,
         createdAt: time,
@@ -140,7 +150,7 @@ export class ChatStore {
         content: '',
       };
       const insert = this.sql.prepare(
-        'INSERT INTO chat_messages VALUES (@id,@conversationId,@sequence,@role,@status,@content,@modelId,@errorCode,@createdAt,@updatedAt)',
+        'INSERT INTO chat_messages (id,conversation_id,sequence,role,status,content,thinking,model_id,error_code,created_at,updated_at) VALUES (@id,@conversationId,@sequence,@role,@status,@content,@thinking,@modelId,@errorCode,@createdAt,@updatedAt)',
       );
       insert.run(userMessage);
       insert.run(assistantMessage);
@@ -161,8 +171,12 @@ export class ChatStore {
     content: string,
     status: ChatMessage['status'] = 'streaming',
     errorCode: ChatErrorCode | null = null,
+    thinking?: string,
   ): ChatMessage {
     if (Buffer.byteLength(content) > CHAT_LIMITS.assistantBytes)
+      throw new WorkspaceError(413, 'Response limit');
+    // Omitted thinking leaves the saved column untouched.
+    if (Buffer.byteLength(thinking ?? '') > CHAT_LIMITS.thinkingBytes)
       throw new WorkspaceError(413, 'Response limit');
     return this.transaction(() => {
       if (this.conversation(id).activeResponseId !== responseId)
@@ -170,9 +184,9 @@ export class ChatStore {
       const time = this.timestamp();
       const result = this.sql
         .prepare(
-          "UPDATE chat_messages SET content=?,status=?,error_code=?,updated_at=? WHERE id=? AND conversation_id=? AND status='streaming'",
+          "UPDATE chat_messages SET content=?,thinking=COALESCE(?,thinking),status=?,error_code=?,updated_at=? WHERE id=? AND conversation_id=? AND status='streaming'",
         )
-        .run(content, status, errorCode, time, responseId, id);
+        .run(content, thinking ?? null, status, errorCode, time, responseId, id);
       if (result.changes !== 1) throw new WorkspaceError(409, 'Stale response');
       this.sql
         .prepare(

@@ -54,6 +54,7 @@ export const chatMessages = sqliteTable(
     role: text('role').$type<'user' | 'assistant'>().notNull(),
     status: text('status').$type<'complete' | 'streaming' | 'interrupted' | 'failed'>().notNull(),
     content: text('content').notNull(),
+    thinking: text('thinking').notNull().default(''),
     modelId: text('model_id').notNull(),
     errorCode: text('error_code'),
     createdAt: text('created_at').notNull(),

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { skillSelectionInput } from './skills.js';
 
 /** Session agents talk to the owner's installed Codex / Claude Code with their native tools. */
 export const agentRuntimeSchema = z.enum(['codex', 'claude']);
@@ -17,13 +18,22 @@ export const AGENT_LIMITS = {
 const unicode = z.string().refine((s) => !/[\uD800-\uDFFF]/u.test(s), 'Invalid Unicode');
 /** Agent file name stems: a slug of the agent's first name, or a legacy UUID. */
 export const agentIdSchema = z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$/);
+const modelId = z
+  .string()
+  .trim()
+  .max(120)
+  .regex(/^[A-Za-z0-9._:/@[\]-]*$/, 'Model IDs use letters, digits and . _ : / @ [ ] -');
+export const agentEffortSchema = z.enum(['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 export const agentSendInput = z
   .object({
     text: unicode.refine((s) => s.trim().length > 0 && s.length <= AGENT_LIMITS.userChars),
     runtime: agentRuntimeSchema.optional(),
-    /** An agent from the library; its runtime wins over `runtime`. */
-    configId: agentIdSchema.optional(),
     permission: agentPermissionSchema.optional(),
+    /** Single and built-in coordinator sessions: the model and effort for this and later turns. */
+    model: modelId.optional(),
+    effort: agentEffortSchema.optional(),
+    /** A skill picked with `/`; resolved and checked against a fresh scan before the turn. */
+    skill: skillSelectionInput.optional(),
   })
   .strict();
 export const agentStopInput = z.object({ workers: z.boolean().optional() }).strict();
@@ -38,6 +48,10 @@ export interface AgentConfig {
   name: string;
   /** What the agent is for; coordinators pick workers by it. */
   description: string;
+  /** What the worker may do; null until the person confirms one, and run as an implementer. */
+  role: WorkerRole | null;
+  /** Short routing text for the coordinator; the description is used when empty. */
+  useFor: string;
   runtime: AgentRuntime;
   /** Opaque provider model ID; empty uses the runtime's default. */
   model: string;
@@ -52,23 +66,28 @@ export interface AgentConfig {
   createdAt: string;
   updatedAt: string;
 }
+/**
+ * What a worker may do. Explorers and reviewers are read-only; implementers write in their own
+ * worktree under the team's permission. An agent without a role runs as an implementer.
+ */
+export const WORKER_ROLES = ['explorer', 'implementer', 'reviewer'] as const;
+export type WorkerRole = (typeof WORKER_ROLES)[number];
+export const workerRoleSchema = z.enum(WORKER_ROLES);
+export const effectiveRole = (agent: { role?: WorkerRole | null }): WorkerRole =>
+  agent.role ?? 'implementer';
 /** An agent as workspace state lists it: no prompt, plus how many project teams include it. */
 export type AgentListing = Omit<AgentConfig, 'prompt'> & { usedBy: number };
 export const AGENT_FILE_LIMITS = {
   nameChars: 80,
   descriptionChars: 500,
+  useForChars: 300,
   promptBytes: 32 * 1024,
   fileBytes: 48 * 1024,
   noteChars: 2000,
+  instructionsChars: 4000,
   files: 500,
 } as const;
 const configName = unicode.pipe(z.string().trim().min(1).max(AGENT_FILE_LIMITS.nameChars));
-const modelId = z
-  .string()
-  .trim()
-  .max(120)
-  .regex(/^[A-Za-z0-9._:/@[\]-]*$/, 'Model IDs use letters, digits and . _ : / @ [ ] -');
-export const agentEffortSchema = z.enum(['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const agentPrompt = unicode.refine(
   (s) => new TextEncoder().encode(s).length <= AGENT_FILE_LIMITS.promptBytes,
   `The prompt is limited to ${AGENT_FILE_LIMITS.promptBytes / 1024} KB`,
@@ -80,6 +99,8 @@ export const agentConfigInput = z
     description: unicode
       .pipe(z.string().trim().max(AGENT_FILE_LIMITS.descriptionChars))
       .default(''),
+    role: workerRoleSchema.nullable().default(null),
+    useFor: unicode.pipe(z.string().trim().max(AGENT_FILE_LIMITS.useForChars)).default(''),
     runtime: agentRuntimeSchema,
     model: modelId.default(''),
     effort: agentEffortSchema.default(''),
@@ -97,15 +118,45 @@ export const ORCHESTRATION_LIMITS = {
   maxTasks: 64,
   maxTurnsPerTask: 200,
   specChars: 8000,
+  criteria: 20,
+  criterionChars: 1000,
+  checkChars: 1000,
+  paths: 50,
+  evidenceChars: 1000,
+  /** Default times reported work can be sent back before the task fails; teams set 1 to maxRevisions. */
+  revisions: 3,
+  maxRevisions: 10,
+  /** Engine wakes in a row without progress before a session pauses for the person. */
+  stalls: 3,
+  maxStalls: 10,
+  planSteps: 30,
+  planStepChars: 500,
+  factsChars: 4000,
+  /** Project memory: one note, all approved notes in a coordinator prompt, waiting proposals. */
+  memoryNoteChars: 500,
+  memoryChars: 4000,
+  memoryPending: 10,
+  /** A session summary written by the coordinator at a rebuild. */
+  sessionSummaryChars: 4000,
+  /** A reviewer's brief: the implementer's diff and its new files, bounded. */
+  reviewDiffChars: 150_000,
+  reviewNewFileChars: 40_000,
+  /** Attempts per task, counting the first; each retry starts a fresh worker session. */
+  attempts: 3,
   titleChars: 120,
-  messageChars: 8000,
-  summaryChars: 4000,
+  messageChars: 14_000,
+  summaryChars: 10_000,
+  setupCommandChars: 1000,
   files: 200,
 } as const;
 export interface OrchestrationCaps {
   maxActiveWorkers: number;
   maxTasks: number;
   maxTurnsPerTask: number;
+  /** Times reported work can be sent back before the task fails. Snapshots from before teams set it read the default. */
+  maxRevisions?: number;
+  /** Wakes in a row without progress before the session pauses; the default when absent. */
+  maxStalls?: number;
 }
 /** A library agent on a project's team, with project-specific additions to its prompt. */
 export interface TeamMember {
@@ -115,7 +166,15 @@ export interface TeamMember {
 /** A project's team, worker permission and caps, edited on the project settings page. */
 export interface ProjectAgentSettings extends OrchestrationCaps {
   projectId: string;
-  coordinator: TeamMember | null;
+  /** A shared team whose roster the project uses; null for the project's own roster. */
+  teamId: string | null;
+  /** The team's coordinator instructions: the linked team's, or the project's own. */
+  instructions: string;
+  /**
+   * Runs in every new implementer worktree before the worker starts, such as `pnpm install
+   * --offline`. Empty by default; only the person sets it, here.
+   */
+  setupCommand: string;
   /** None means every usable agent in the library may be delegated to. */
   workers: TeamMember[];
   defaultWorkerConfigId: string | null;
@@ -127,7 +186,14 @@ const caps = {
   maxActiveWorkers: z.number().int().min(1).max(ORCHESTRATION_LIMITS.maxActiveWorkers),
   maxTasks: z.number().int().min(1).max(ORCHESTRATION_LIMITS.maxTasks),
   maxTurnsPerTask: z.number().int().min(1).max(ORCHESTRATION_LIMITS.maxTurnsPerTask),
+  /** Left out of a save, the current value is kept. */
+  maxRevisions: z.number().int().min(1).max(ORCHESTRATION_LIMITS.maxRevisions).optional(),
+  maxStalls: z.number().int().min(1).max(ORCHESTRATION_LIMITS.maxStalls).optional(),
 };
+/** Left out of a save, the current instructions are kept. */
+const teamInstructions = unicode
+  .pipe(z.string().trim().max(AGENT_FILE_LIMITS.instructionsChars))
+  .optional();
 const teamMember = z
   .object({
     configId: agentIdSchema,
@@ -136,11 +202,85 @@ const teamMember = z
   .strict();
 export const projectAgentSettingsInput = z
   .object({
-    coordinator: teamMember.nullable(),
+    teamId: z.string().uuid().nullable().default(null),
+    instructions: teamInstructions,
+    /** Left out of a save, the current command is kept. */
+    setupCommand: unicode
+      .pipe(z.string().trim().max(ORCHESTRATION_LIMITS.setupCommandChars))
+      .optional(),
     workers: z.array(teamMember).max(32),
     defaultWorkerConfigId: agentIdSchema.nullable(),
     permission: agentPermissionSchema,
     ...caps,
+  })
+  .strict();
+/** Ready-made coordinator instructions, added to a team's instructions from the team editor. */
+export const ORCHESTRATOR_PRESETS = [
+  {
+    id: 'plan-first',
+    name: 'Plan first',
+    text: 'Before delegating, write a short plan: the tasks, their order, and which can run in parallel. Share it in your first reply.',
+  },
+  {
+    id: 'small-tasks',
+    name: 'Small tasks',
+    text: 'Keep each task small enough to review in one sitting: one concern and a handful of files. Split anything larger.',
+  },
+  {
+    id: 'tests',
+    name: 'Tests required',
+    text: 'Have workers add or update tests for every behaviour change, and give each task a check command that runs them.',
+  },
+  {
+    id: 'minimal',
+    name: 'Minimal diffs',
+    text: 'Tell workers to make the smallest change that meets the criteria: no refactors, renames or formatting outside the task.',
+  },
+  {
+    id: 'strict-review',
+    name: 'Strict review',
+    text: 'Accept a report only when every criterion has evidence, such as a command and its result. Otherwise revise with specific notes.',
+  },
+  {
+    id: 'ask-first',
+    name: 'Ask on big decisions',
+    text: 'Ask the person before choosing between designs, adding dependencies or changing public interfaces.',
+  },
+  {
+    id: 'parallel',
+    name: 'Maximise parallelism',
+    text: 'Run independent tasks in parallel up to the active-worker cap; keep dependent tasks in sequence.',
+  },
+  {
+    id: 'merge-summary',
+    name: 'Merge summary',
+    text: 'Finish with a list of tasks, each with its branch, files changed, and anything the person must check, in the order to merge them.',
+  },
+] as const;
+
+/** A reusable roster of workers with the coordinator's instructions, shared by any number of projects. */
+export interface AgentTeam {
+  id: string;
+  name: string;
+  description: string;
+  /** Added to the built-in coordinator's prompt. */
+  instructions: string;
+  workers: TeamMember[];
+  defaultWorkerConfigId: string | null;
+  /** Projects using this team. */
+  projectIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+export const agentTeamInput = z
+  .object({
+    name: configName,
+    description: unicode
+      .pipe(z.string().trim().max(AGENT_FILE_LIMITS.descriptionChars))
+      .default(''),
+    instructions: teamInstructions,
+    workers: z.array(teamMember).max(32),
+    defaultWorkerConfigId: agentIdSchema.nullable(),
   })
   .strict();
 /** What a coordinated session snapshots at start; it can only narrow the project's settings. */
@@ -150,10 +290,16 @@ export interface OrchestrationSnapshot extends OrchestrationCaps {
   permission: AgentPermission;
   /** Team notes by worker agent ID, added to each worker's instructions. */
   workerNotes?: Record<string, string>;
+  /** The team's reviewer, which the engine sends every implementer report to. */
+  reviewerConfigId?: string | null;
 }
 export const coordinatedSessionInput = z
   .object({
     text: unicode.refine((s) => s.trim().length > 0 && s.length <= AGENT_LIMITS.userChars),
+    /** The built-in coordinator's runtime, model and effort; Claude Code with its defaults when left out. */
+    runtime: agentRuntimeSchema.optional(),
+    model: modelId.optional(),
+    effort: agentEffortSchema.optional(),
     workerConfigIds: z.array(agentIdSchema).min(1).max(32).optional(),
     permission: agentPermissionSchema.optional(),
     maxActiveWorkers: caps.maxActiveWorkers.optional(),
@@ -162,6 +308,8 @@ export const coordinatedSessionInput = z
   })
   .strict();
 export const worktreeDiscardInput = z.object({ force: z.boolean().optional() }).strict();
+/** Deleting a session with a worktree that has uncommitted changes needs `force`. */
+export const sessionDeleteInput = z.object({ force: z.boolean().optional() }).strict();
 
 export type AgentRole = 'single' | 'coordinator' | 'worker';
 export interface AgentWorktree {
@@ -174,11 +322,30 @@ export type AgentTaskStatus =
   | 'queued'
   | 'running'
   | 'awaiting'
+  /** The worker reported success; the coordinator has not accepted or revised it yet. */
+  | 'reported'
   | 'completed'
   | 'failed'
   | 'cancelled'
   | 'interrupted';
 export const FINAL_TASK_STATUSES: readonly AgentTaskStatus[] = ['completed', 'failed', 'cancelled'];
+/** An earlier attempt at a task, kept when the coordinator retried it. */
+export interface AgentTaskAttempt {
+  attempt: number;
+  workerSessionId: string;
+  status: AgentTaskStatus;
+  outcome: AgentTaskOutcome | null;
+  summary: string | null;
+  files: string[];
+  criteriaResults: AgentCriterionResult[];
+  turns: number;
+  revisions: number;
+  endedAt: string;
+}
+export interface AgentCriterionResult {
+  met: boolean;
+  evidence: string;
+}
 export type AgentTaskOutcome = 'succeeded' | 'failed' | 'unreported';
 export interface AgentTask {
   id: string;
@@ -187,6 +354,26 @@ export interface AgentTask {
   configId: string;
   title: string;
   spec: string;
+  /** What the result must satisfy, set by the coordinator; workers cannot change it. */
+  criteria: string[];
+  /** A command that checks the result, as the coordinator wrote it; null when none. */
+  check: string | null;
+  /** Files or folders the task is limited to, as the coordinator wrote them; empty when unstated. */
+  paths: string[];
+  /** The worker's last report against each criterion, in order; empty before a report. */
+  criteriaResults: AgentCriterionResult[];
+  /** Times the coordinator sent reported work back. */
+  revisions: number;
+  /** Defines an interface: later implementer tasks wait for it and may not change its paths. */
+  contract: boolean;
+  /** Set while the task waits to start: an overlapping implementer or an open contract task. */
+  blockedBy: string | null;
+  /** For a review task: the task it reviews. */
+  reviewOf: string | null;
+  /** The latest review of this task's report, when the team has a reviewer. */
+  reviewTaskId: string | null;
+  /** Which attempt is current, from 1; a retry starts the next one. */
+  attempt: number;
   status: AgentTaskStatus;
   outcome: AgentTaskOutcome | null;
   summary: string | null;
@@ -199,6 +386,8 @@ export interface AgentTask {
   /** The worker's branch and the revision it started from; null before its worktree exists. */
   branch: string | null;
   baseRevision: string | null;
+  /** The worker's latest step while the task is live (null once it ends), for the activity row. */
+  latestActivity?: { kind: string; text: string; at: string } | null;
   /** Latest upward message, for task cards. */
   lastMessage: { kind: AgentMessageKind; body: string; createdAt: string } | null;
   /** An upward question the coordinator has not answered yet. */
@@ -220,6 +409,21 @@ export interface AgentMessage {
 export type NeedsYouItem =
   | { kind: 'approval'; sessionId: string; sessionTitle: string; item: AgentItem }
   | {
+      /** The coordinator stopped making progress and waits for the person's message. */
+      kind: 'stalled';
+      sessionId: string;
+      sessionTitle: string;
+      wakes: number;
+      next: string | null;
+    }
+  | {
+      /** A note the coordinator proposed for project memory. */
+      kind: 'memory';
+      sessionId: string;
+      sessionTitle: string;
+      memory: ProjectMemory;
+    }
+  | {
       kind: 'question';
       sessionId: string;
       sessionTitle: string;
@@ -228,6 +432,52 @@ export type NeedsYouItem =
       body: string;
       createdAt: string;
     };
+/** A short dated note every new coordinator on the project reads, once the person approves it. */
+export interface ProjectMemory {
+  id: string;
+  projectId: string;
+  body: string;
+  status: 'pending' | 'approved';
+  sessionId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+export const projectMemoryInput = z
+  .object({ body: z.string().trim().min(1).max(ORCHESTRATION_LIMITS.memoryNoteChars) })
+  .strict();
+export type PlanTier = 'quick' | 'standard' | 'complex';
+/** One step of a coordinator's plan, with the tasks that carry it out. */
+export interface PlanStep {
+  text: string;
+  taskIds: string[];
+}
+/** The coordinator's answer to the engine's check on each wake. */
+export interface PlanProgress {
+  done: boolean;
+  looping: boolean;
+  progressing: boolean;
+  next: string;
+  at: string;
+}
+/**
+ * A coordinator's plan ledger, kept by the engine rather than in the model's context, so the plan
+ * survives long sessions and rebuilds. Written with task_plan; required before delegating.
+ */
+export interface AgentPlan {
+  coordinatorSessionId: string;
+  tier: PlanTier;
+  facts: string;
+  steps: PlanStep[];
+  progress: PlanProgress | null;
+  /** Engine wakes in a row whose progress check reported no progress or looping. */
+  stalledWakes: number;
+  /** Set once stalledWakes reaches the team's limit; the person's next message clears it. */
+  paused: boolean;
+  /** Written by the engine for a single QUICK task; delegating more needs the coordinator's own plan. */
+  auto: boolean;
+  updatedAt: string;
+}
+
 /** A file changed by more than one of a coordinator's tasks. Advisory: the engine never merges. */
 export interface TaskOverlap {
   file: string;
@@ -266,6 +516,12 @@ export type AgentItemStatus =
   | 'approved'
   | 'denied'
   | 'expired';
+/** The skill a person's message was sent with; stored on the user item, never in its text. */
+export interface AgentItemSkill {
+  id: string;
+  name: string;
+  contentHash: string;
+}
 export interface AgentItem {
   id: string;
   sessionId: string;
@@ -277,7 +533,7 @@ export interface AgentItem {
   text: string;
   /** Command output, diff, tool input/output or approval detail. */
   detail: string | null;
-  data: Record<string, string | number | boolean | null>;
+  data: Record<string, string | number | boolean | null | AgentItemSkill>;
   createdAt: string;
   updatedAt: string;
 }
@@ -290,6 +546,8 @@ export interface AgentSnapshot {
   runtime: AgentRuntime;
   model: string;
   effort: string;
+  /** Absent in snapshots from before roles; read as an implementer. */
+  role?: WorkerRole | null;
 }
 export interface AgentSession {
   sessionId: string;
@@ -312,11 +570,15 @@ export interface AgentSummary {
   sessionId: string;
   role?: AgentRole;
   runtime: AgentRuntime | null;
+  /** The session's agent name; absent from older engines. */
+  agentName?: string | null;
   status: AgentStatus;
   pendingApprovals: number;
   turns: number;
   lastActivityAt: string | null;
   lastError: string | null;
+  /** Whether the session has an active worktree, whose directory a delete removes. */
+  worktree: boolean;
 }
 /** A model an installed runtime offers, listed in the agent form. */
 export interface RuntimeModel {
@@ -352,3 +614,30 @@ export type AgentEvent =
   | { type: 'session'; session: AgentSession }
   | { type: 'item'; item: AgentItem }
   | { type: 'delta'; itemId: string; text: string };
+
+/**
+ * Tokens one agent turn used, as the runtime adapter normalized them. `input` is fresh input
+ * only (cached tokens excluded). `turn` scope is this turn alone; `thread` scope is the thread's
+ * cumulative total, so the store records the difference from the previous total.
+ */
+export const tokenUsageSchema = z
+  .object({
+    scope: z.enum(['turn', 'thread']),
+    input: z.number().int().min(0).max(1e12),
+    output: z.number().int().min(0).max(1e12),
+    cacheRead: z.number().int().min(0).max(1e12),
+    cacheWrite: z.number().int().min(0).max(1e12),
+  })
+  .strict();
+export type TokenUsage = z.infer<typeof tokenUsageSchema>;
+/** Usage summed by UTC hour, session and runtime, for the project page. */
+export interface TokenUsageBucket {
+  sessionId: string;
+  runtime: AgentRuntime;
+  /** Start of the UTC hour, as an ISO string. */
+  hour: string;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}

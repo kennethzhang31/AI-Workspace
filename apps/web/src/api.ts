@@ -8,19 +8,33 @@ import type {
   AgentRuntimeStatus,
   AgentSession,
   AgentTask,
+  AgentTeam,
   Appearance,
   Approval,
+  CoordinatorGuidanceState,
+  MailAccount,
+  MailAccountInput,
+  MailFolderRole,
+  MailMessage,
+  MailMessageSummary,
+  MailSettings,
+  MailUpload,
   NeedsYouItem,
   Project,
   ProjectAgentSettings,
+  ProjectMemory,
   Run,
   Runtime,
   RuntimeModels,
   Session,
+  SkillDetail,
+  SkillMetadata,
+  SkillSelectionInput,
   TaskOverlap,
   WorkspaceState,
 } from '@ai-workspace/shared';
 import {
+  CHAT_LIMITS,
   type ChatConfig,
   type ChatConversation,
   type ChatEvent,
@@ -32,13 +46,19 @@ import {
 
 type AgentFields = Pick<
   AgentConfig,
-  'name' | 'description' | 'runtime' | 'model' | 'effort' | 'prompt'
+  'name' | 'description' | 'role' | 'useFor' | 'runtime' | 'model' | 'effort' | 'prompt'
+>;
+type AgentTeamFields = Pick<
+  AgentTeam,
+  'name' | 'description' | 'instructions' | 'workers' | 'defaultWorkerConfigId'
 >;
 
 export class ApiError extends Error {
   constructor(
     public readonly status: number,
     message: string,
+    /** A stable code from the engine, for the cases the UI must tell apart. */
+    public readonly code?: string,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -69,6 +89,32 @@ export interface RuntimeConfig {
   codex: { enabled: boolean; mode: 'text-only' };
   claude: { enabled: false };
 }
+
+export interface MailConfig {
+  accounts: MailAccount[];
+  settings: MailSettings;
+  models: string[];
+  drafting: boolean;
+}
+export interface MailCompose {
+  accountId: string;
+  to: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject?: string;
+  text?: string;
+  replyTo?: string;
+  forward?: string;
+  uploads?: string[];
+  draftId?: string;
+}
+export type MailFilter = {
+  folder: MailFolderRole;
+  accountId?: string;
+  q?: string;
+  starred?: boolean;
+  before?: string;
+};
 
 export function createApi() {
   async function request<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -109,7 +155,11 @@ export function createApi() {
         data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
           ? data.error
           : `Engine request failed (${response.status})`;
-      throw new ApiError(response.status, message);
+      const code =
+        data && typeof data === 'object' && 'code' in data && typeof data.code === 'string'
+          ? data.code
+          : undefined;
+      throw new ApiError(response.status, message, code);
     }
     return response.json() as Promise<T>;
   }
@@ -205,6 +255,8 @@ export function createApi() {
     chat: (id: string, signal?: AbortSignal) =>
       request<ChatTranscript>(`chat/conversations/${encodeURIComponent(id)}`, undefined, signal),
     createChat: (modelId: string) => request<ChatConversation>('chat/conversations', { modelId }),
+    deleteChat: (id: string) =>
+      request<{ deleted: true }>(`chat/conversations/${encodeURIComponent(id)}/delete`, {}),
     moveChat: (id: string, projectId: string) =>
       request<ChatConversation>(`chat/conversations/${encodeURIComponent(id)}/project`, {
         projectId,
@@ -242,8 +294,9 @@ export function createApi() {
         throw new Error('Invalid chat stream');
       let responseId = '',
         terminal = false,
-        outputBytes = 0;
-      for await (const frame of readSSE(response.body, 512 * 1024)) {
+        outputBytes = 0,
+        thinkingBytes = 0;
+      for await (const frame of readSSE(response.body, CHAT_LIMITS.streamFrameBytes)) {
         const event = chatEventSchema.parse(JSON.parse(frame.data));
         if (frame.event !== event.event || terminal) throw new Error('Invalid chat stream');
         if (event.event === 'response.started') {
@@ -265,7 +318,11 @@ export function createApi() {
             throw new Error('Invalid response identity');
           if (event.event === 'response.delta') {
             outputBytes += new TextEncoder().encode(event.text).length;
-            if (outputBytes > 64 * 1024) throw new Error('Response limit');
+            if (outputBytes > CHAT_LIMITS.assistantBytes) throw new Error('Response limit');
+          } else if (event.event === 'response.thinking') {
+            // Thinking has its own budget, so it never counts against the answer.
+            thinkingBytes += new TextEncoder().encode(event.text).length;
+            if (thinkingBytes > CHAT_LIMITS.thinkingBytes) throw new Error('Response limit');
           } else {
             if (
               event.message.id !== responseId ||
@@ -288,6 +345,69 @@ export function createApi() {
         throw new Error('Response interrupted. Saved state refreshed; nothing was resent.');
     },
     state: (signal?: AbortSignal) => request<WorkspaceState>('state', undefined, signal),
+    mail: {
+      config: (signal?: AbortSignal) => request<MailConfig>('mail/config', undefined, signal),
+      saveSettings: (value: MailSettings) => request<MailSettings>('mail/settings', value),
+      addAccount: (value: MailAccountInput) => request<MailAccount>('mail/accounts', value),
+      removeAccount: (id: string) => request(`mail/accounts/${encodeURIComponent(id)}/remove`, {}),
+      sync: () => request<{ accounts: MailAccount[] }>('mail/sync', {}),
+      list(filter: MailFilter, signal?: AbortSignal) {
+        const query = new URLSearchParams({ folder: filter.folder });
+        if (filter.accountId) query.set('accountId', filter.accountId);
+        if (filter.q) query.set('q', filter.q);
+        if (filter.starred) query.set('starred', '1');
+        if (filter.before) query.set('before', filter.before);
+        return request<{ messages: MailMessageSummary[]; nextCursor: string | null }>(
+          `mail/messages?${query}`,
+          undefined,
+          signal,
+        );
+      },
+      thread: (threadId: string, signal?: AbortSignal) =>
+        request<{ messages: MailMessage[] }>(
+          `mail/threads/${encodeURIComponent(threadId)}`,
+          undefined,
+          signal,
+        ),
+      flags: (id: string, flags: { seen?: boolean; flagged?: boolean }) =>
+        request<MailMessage>(`mail/messages/${encodeURIComponent(id)}/flags`, flags),
+      move: (id: string, to: 'archive' | 'trash' | 'inbox') =>
+        request(`mail/messages/${encodeURIComponent(id)}/move`, { to }),
+      loadOlder: (accountId: string, folder: MailFolderRole) =>
+        request(`mail/accounts/${encodeURIComponent(accountId)}/older`, { folder }),
+      searchServer: (q: string) => request('mail/search', { q }),
+      draftReply: (id: string, instruction: string) =>
+        request<{ text: string }>(`mail/messages/${encodeURIComponent(id)}/draft-reply`, {
+          instruction,
+        }),
+      send: (value: MailCompose) => request<{ sent: true }>('mail/send', value),
+      saveDraft: (value: MailCompose) => request<{ draftId: string | null }>('mail/drafts', value),
+      attachmentUrl: (id: string, index: number) =>
+        `/api/v1/mail/messages/${encodeURIComponent(id)}/attachments/${index}`,
+      async upload(file: File): Promise<MailUpload> {
+        const response = await fetch(
+          `/api/v1/mail/uploads?${new URLSearchParams({ filename: file.name })}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': file.type || 'application/octet-stream' },
+            body: file,
+            credentials: 'omit',
+            cache: 'no-store',
+            redirect: 'error',
+            referrerPolicy: 'no-referrer',
+          },
+        );
+        const data: unknown = await response.json().catch(() => null);
+        if (!response.ok)
+          throw new ApiError(
+            response.status,
+            data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
+              ? data.error
+              : `Upload failed (${response.status})`,
+          );
+        return data as MailUpload;
+      },
+    },
     appearance: (signal?: AbortSignal) =>
       request<Appearance>('settings/appearance', undefined, signal),
     saveAppearance: (value: Appearance) => request<Appearance>('settings/appearance', value),
@@ -308,13 +428,38 @@ export function createApi() {
         undefined,
         signal,
       ),
+    /** The skills a session can run: its own folder's, as the engine derives it. */
+    sessionSkills: (sessionId: string, signal?: AbortSignal) =>
+      request<{ skills: SkillMetadata[] }>(
+        `skills?sessionId=${encodeURIComponent(sessionId)}`,
+        undefined,
+        signal,
+      ).then((result) => result.skills),
+    /** Installed skills for the workspace, plus the project's when a project is given. */
+    skills: (projectId?: string, signal?: AbortSignal) =>
+      request<{ skills: SkillMetadata[] }>(
+        `skills${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ''}`,
+        undefined,
+        signal,
+      ).then((result) => result.skills),
+    /** One scanned skill with its SKILL.md text; the ID must come from the list. */
+    skill: (id: string, projectId?: string, signal?: AbortSignal) =>
+      request<{ skill: SkillDetail }>(
+        `skills/${encodeURIComponent(id)}${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ''}`,
+        undefined,
+        signal,
+      ).then((result) => result.skill),
     sendAgent: (
       sessionId: string,
       body: {
         text: string;
         runtime?: AgentRuntime;
-        configId?: string;
         permission?: AgentPermission;
+        /** Single and built-in coordinator sessions: the model and effort from this turn on. */
+        model?: string;
+        effort?: string;
+        /** A picked skill; the engine checks it against a fresh scan before the turn. */
+        skill?: SkillSelectionInput;
       },
     ) =>
       request<{ session: AgentSession; item: AgentItem; title: string | null }>(
@@ -332,6 +477,11 @@ export function createApi() {
     createAgent: (body: AgentFields) => request<AgentConfig>('agents', body),
     updateAgent: (id: string, body: Partial<AgentFields> & { sha256: string }) =>
       request<AgentConfig>(`agents/${encodeURIComponent(id)}`, body),
+    /** The standing guidance every coordinator starts with (coordinator.md). */
+    coordinatorGuidance: (signal?: AbortSignal) =>
+      request<CoordinatorGuidanceState>('coordinator-guidance', undefined, signal),
+    saveCoordinatorGuidance: (body: string) =>
+      request<CoordinatorGuidanceState>('coordinator-guidance', { body }),
     deleteAgent: (id: string) =>
       request<{ deleted: true }>(`agents/${encodeURIComponent(id)}/delete`, {}),
     saveAgentSettings: (
@@ -342,10 +492,18 @@ export function createApi() {
         `projects/${encodeURIComponent(projectId)}/agent-settings`,
         body,
       ),
+    createTeam: (body: AgentTeamFields) => request<AgentTeam>('agent-teams', body),
+    updateTeam: (id: string, body: AgentTeamFields) =>
+      request<AgentTeam>(`agent-teams/${encodeURIComponent(id)}`, body),
+    deleteTeam: (id: string) =>
+      request<{ deleted: true }>(`agent-teams/${encodeURIComponent(id)}/delete`, {}),
     startCoordinated: (
       projectId: string,
       body: {
         text: string;
+        runtime?: AgentRuntime;
+        model?: string;
+        effort?: string;
         workerConfigIds?: string[];
         permission?: AgentPermission;
         maxActiveWorkers?: number;
@@ -377,10 +535,33 @@ export function createApi() {
         undefined,
         signal,
       ),
+    memories: (projectId: string, signal?: AbortSignal) =>
+      request<{ memories: ProjectMemory[] }>(
+        `projects/${encodeURIComponent(projectId)}/memories`,
+        undefined,
+        signal,
+      ),
+    /** Adds a note, or edits or approves one when `id` is given. */
+    saveMemory: (projectId: string, id: string | null, body: string) =>
+      request<ProjectMemory>(
+        `projects/${encodeURIComponent(projectId)}/memories${id ? `/${encodeURIComponent(id)}` : ''}`,
+        { body },
+      ),
+    deleteMemory: (projectId: string, id: string) =>
+      request<{ deleted: true }>(
+        `projects/${encodeURIComponent(projectId)}/memories/${encodeURIComponent(id)}/delete`,
+        {},
+      ),
     diff: (sessionId: string, signal?: AbortSignal) =>
       request<AgentDiff>(`sessions/${encodeURIComponent(sessionId)}/diff`, undefined, signal),
     createWorktree: (sessionId: string) =>
       request<{ session: AgentSession }>(`sessions/${encodeURIComponent(sessionId)}/worktree`, {}),
+    /** Permanently deletes a session; a coordinator takes its workers with it. */
+    deleteSession: (sessionId: string, force = false) =>
+      request<{ deleted: true; sessionIds: string[] }>(
+        `sessions/${encodeURIComponent(sessionId)}/delete`,
+        force ? { force } : {},
+      ),
     discardWorktree: (sessionId: string, force = false) =>
       request<{ session: AgentSession }>(
         `sessions/${encodeURIComponent(sessionId)}/worktree/discard`,

@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Store } from '@ai-workspace/db';
@@ -6,24 +7,39 @@ import {
   type AgentEvent,
   agentRuntimeSchema,
   LIVE_LIMITS,
+  MAIL_LIMITS,
   MAX_BODY_BYTES,
+  mailOlderInput,
+  mailSearchInput,
+  projectMemoryInput,
   rejectForbiddenJsonKeys,
   runnerMessageInput,
+  sessionDeleteInput,
+  skillIdSchema,
+  skillListQuery,
   WorkspaceError,
   worktreeDiscardInput,
 } from '@ai-workspace/shared';
 import { type Context, Hono, type MiddlewareHandler } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { ZodError } from 'zod';
-import { type AgentHost, createAgentHost } from './agent.js';
+import { type AgentHost, createAgentHost, STOPPED_BEFORE_START } from './agent.js';
 import { type AgentLibrary, createAgentLibrary } from './agents.js';
 import { type ChatProvider, createChatEngine } from './chat.js';
+import { type CoordinatorGuidanceFile, createCoordinatorGuidance } from './coordinator-guidance.js';
+import { createMailEngine, type MailEngine } from './mail.js';
 import {
   createFolderOpener,
   createNativeDirectoryPicker,
   validDirectoryPath,
 } from './native-directory.js';
 import { createOrchestrator, type Orchestrator } from './orchestrator.js';
+import {
+  defaultSkillEnvironment,
+  listSkills,
+  readSkillDetail,
+  type SkillEnvironment,
+} from './skills.js';
 import { createWorktrees, type Worktrees } from './worktrees.js';
 
 export interface EngineOptions {
@@ -43,8 +59,14 @@ export interface EngineOptions {
   /** Managed session worktrees; defaults under the agent scratch root. */
   worktrees?: Worktrees;
   orchestrator?: Orchestrator;
+  /** The coordinators' standing guidance; defaults to `coordinator.md` next to the database file. */
+  coordinatorGuidance?: CoordinatorGuidanceFile;
   /** The shared agent library; defaults to `agents/` next to the database file. */
   agentLibrary?: AgentLibrary;
+  /** Linked mail accounts; created on demand when omitted. */
+  mail?: MailEngine;
+  /** Where skills are read from; the real home directory and environment when omitted. */
+  skills?: SkillEnvironment;
 }
 export function createApp(options: EngineOptions) {
   if (options.supervisorToken !== undefined && !/^[a-f0-9]{64}$/.test(options.supervisorToken))
@@ -65,21 +87,24 @@ export function createApp(options: EngineOptions) {
   }
   const { store } = options;
   const chat = createChatEngine(store, options.chatProvider);
+  const mail = options.mail ?? createMailEngine({ store, chatProvider: options.chatProvider });
   const pickDirectory = options.nativeDirectoryPicker ?? createNativeDirectoryPicker();
   const openFolder = options.folderOpener ?? createFolderOpener();
+  const scratchRoot = options.agentScratchRoot ?? join(tmpdir(), 'ai-workspace-agents');
+  /** How long a delete waits for an idle runner unit to exit before it refuses. */
+  const LIVE_STOP_MS = 3000;
+  const skillEnvironment = options.skills ?? defaultSkillEnvironment();
+  const dataFolder = store.sqlite.memory
+    ? join(tmpdir(), 'ai-workspace-memory')
+    : dirname(store.sqlite.name);
+  const guidance =
+    options.coordinatorGuidance ?? createCoordinatorGuidance(join(dataFolder, 'coordinator.md'));
   const agents =
-    options.agentHost ??
-    createAgentHost({
-      store,
-      scratchRoot: options.agentScratchRoot ?? join(tmpdir(), 'ai-workspace-agents'),
-    });
-  const worktrees =
-    options.worktrees ??
-    createWorktrees(
-      join(options.agentScratchRoot ?? join(tmpdir(), 'ai-workspace-agents'), 'worktrees'),
-    );
+    options.agentHost ?? createAgentHost({ store, scratchRoot, skills: skillEnvironment });
+  const worktrees = options.worktrees ?? createWorktrees(join(scratchRoot, 'worktrees'));
   const orchestrator =
-    options.orchestrator ?? createOrchestrator({ store, host: agents, worktrees });
+    options.orchestrator ??
+    createOrchestrator({ store, host: agents, worktrees, coordinatorGuidance: guidance });
   const library =
     options.agentLibrary ??
     createAgentLibrary({
@@ -93,7 +118,11 @@ export function createApp(options: EngineOptions) {
   type Env = { Variables: { requestBody: string; runnerToken: string } };
   const app = new Hono<Env>();
   app.onError((error, c) => {
-    if (error instanceof WorkspaceError) return c.json({ error: error.message }, error.status);
+    if (error instanceof WorkspaceError)
+      return c.json(
+        error.code ? { error: error.message, code: error.code } : { error: error.message },
+        error.status,
+      );
     if (error instanceof ZodError) return c.json({ error: 'Invalid request' }, 400);
     if (error instanceof SyntaxError) return c.json({ error: 'Invalid JSON' }, 400);
     const code = (error as { code?: string }).code;
@@ -163,6 +192,8 @@ export function createApp(options: EngineOptions) {
     await next();
   });
   const bodyBoundary: MiddlewareHandler<Env> = async (c, next) => {
+    // Attachment uploads are binary and larger; their route reads its own body.
+    if (c.req.path === '/api/v1/mail/uploads') return next();
     const contentLength = c.req.header('Content-Length');
     if (contentLength && (!/^\d+$/.test(contentLength) || Number(contentLength) > MAX_BODY_BYTES))
       throw new WorkspaceError(413, 'Request body too large');
@@ -302,6 +333,11 @@ export function createApp(options: EngineOptions) {
   app.post('/api/v1/chat/conversations/:id/project', (c) =>
     c.json(chat.move(c.req.param('id'), input(c))),
   );
+  app.post('/api/v1/chat/conversations/:id/delete', (c) => {
+    input(c);
+    chat.delete(c.req.param('id'));
+    return c.json({ deleted: true });
+  });
   app.post('/api/v1/chat/conversations/:id/stop', (c) =>
     c.json(chat.stop(c.req.param('id'), input(c))),
   );
@@ -325,6 +361,79 @@ export function createApp(options: EngineOptions) {
       }
     });
   });
+  app.get('/api/v1/mail/config', (c) => c.json(mail.config()));
+  app.post('/api/v1/mail/settings', (c) => c.json(mail.setSettings(input(c))));
+  app.post('/api/v1/mail/accounts', async (c) => c.json(await mail.addAccount(input(c)), 201));
+  app.post('/api/v1/mail/accounts/:id/remove', (c) => {
+    mail.removeAccount(c.req.param('id'));
+    return c.json({ removed: true });
+  });
+  app.post('/api/v1/mail/sync', async (c) => c.json(await mail.sync()));
+  app.post('/api/v1/mail/accounts/:id/older', async (c) => {
+    const { folder } = mailOlderInput.parse(input(c));
+    return c.json(await mail.loadOlder(c.req.param('id'), folder));
+  });
+  app.post('/api/v1/mail/search', async (c) => {
+    const { q } = mailSearchInput.parse(input(c));
+    return c.json(await mail.searchServer(q));
+  });
+  app.get('/api/v1/mail/messages', (c) => c.json(mail.list(c.req.query())));
+  app.get('/api/v1/mail/threads/:threadId', async (c) =>
+    c.json(await mail.thread(c.req.param('threadId'))),
+  );
+  app.post('/api/v1/mail/messages/:id/flags', async (c) =>
+    c.json(await mail.flags(c.req.param('id'), input(c))),
+  );
+  app.post('/api/v1/mail/messages/:id/move', async (c) =>
+    c.json(await mail.move(c.req.param('id'), input(c))),
+  );
+  app.post('/api/v1/mail/messages/:id/draft-reply', async (c) =>
+    c.json(await mail.draftReply(c.req.param('id'), input(c))),
+  );
+  app.get('/api/v1/mail/messages/:id/attachments/:index', async (c) => {
+    const index = Number(c.req.param('index'));
+    if (!Number.isInteger(index) || index < 0) throw new WorkspaceError(400, 'Invalid attachment');
+    const item = await mail.attachment(c.req.param('id'), index);
+    // Downloads only: never render mail content on the engine origin.
+    return new Response(new Uint8Array(item.content), {
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(item.filename)}`,
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': 'sandbox',
+      },
+    });
+  });
+  app.post('/api/v1/mail/uploads', async (c) => {
+    const filename = (c.req.query('filename') ?? '').trim();
+    if (
+      !filename ||
+      filename.length > 255 ||
+      [...filename].some((ch) => ch === '/' || ch === '\\' || ch.charCodeAt(0) < 32)
+    )
+      throw new WorkspaceError(400, 'Invalid file name');
+    const contentType = c.req.header('Content-Type') || 'application/octet-stream';
+    if (contentType.length > 200) throw new WorkspaceError(400, 'Invalid content type');
+    const declared = Number(c.req.header('Content-Length') ?? 0);
+    if (declared > MAIL_LIMITS.uploadBytes)
+      throw new WorkspaceError(413, 'Attachment is larger than 25 MB');
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    const reader = c.req.raw.body?.getReader();
+    while (reader) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAIL_LIMITS.uploadBytes) {
+        await reader.cancel();
+        throw new WorkspaceError(413, 'Attachment is larger than 25 MB');
+      }
+      chunks.push(value);
+    }
+    return c.json(mail.upload(filename, contentType, Buffer.concat(chunks)), 201);
+  });
+  app.post('/api/v1/mail/send', async (c) => c.json(await mail.send(input(c))));
+  app.post('/api/v1/mail/drafts', async (c) => c.json(await mail.saveDraft(input(c))));
   app.get('/api/v1/agent/runtimes', async (c) => c.json({ runtimes: await agents.runtimes() }));
   app.get('/api/v1/agent/runtimes/:runtime/models', async (c) => {
     const runtime = agentRuntimeSchema.safeParse(c.req.param('runtime'));
@@ -352,6 +461,9 @@ export function createApp(options: EngineOptions) {
   );
   app.post('/api/v1/projects/:id/coordinated-sessions', async (c) =>
     c.json(await orchestrator.startCoordinated(c.req.param('id'), input(c)), 201),
+  );
+  app.get('/api/v1/projects/:id/coordinator-prompt', async (c) =>
+    c.json({ prompt: await orchestrator.coordinatorPrompt(c.req.param('id')) }),
   );
   app.post('/api/v1/sessions/:id/worktree', async (c) => {
     const sessionId = c.req.param('id');
@@ -385,13 +497,153 @@ export function createApp(options: EngineOptions) {
     if (session.worktree.status === 'active') await worktrees.discard(session.worktree, force);
     return c.json({ session: store.agent.markWorktreeDiscarded(sessionId) });
   });
+  /**
+   * Deletes a session and, for a coordinator, its workers. Worktrees are checked first, then
+   * discarded (their branches kept) and marked discarded, so a retry after a failure still works.
+   */
+  /**
+   * Asks idle runner units of a session tree to exit, and waits a bounded time for them. A unit
+   * still up after that keeps the delete refused; a shutdown it has not taken yet is withdrawn.
+   */
+  async function stopIdleUnits(sessionIds: string[]) {
+    const units = store.idleLiveRuns(sessionIds);
+    if (!units.length) return;
+    for (const unit of units) {
+      if (unit.status === 'created') store.abandonLiveRun(unit.runId, STOPPED_BEFORE_START);
+      else agents.stopUnit(unit.runId);
+    }
+    const deadline = Date.now() + LIVE_STOP_MS;
+    while (store.idleLiveRuns(sessionIds).length && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    const stillUp = store.idleLiveRuns(sessionIds);
+    if (!stillUp.length) return;
+    for (const unit of stillUp) store.withdrawLiveShutdown(unit.runId);
+    throw new WorkspaceError(
+      409,
+      'This session is shutting down its runner. Try again when it has stopped.',
+    );
+  }
+  /**
+   * Deletes a session and, for a coordinator, its workers. The tree is claimed before anything
+   * awaits, so no turn or background step starts in it while the delete runs. Refusals that do
+   * not need a stop come first: a busy tree, then a dirty worktree. Only then are idle runner
+   * units asked to exit. Worktrees are discarded (their branches kept) and marked, so a retry
+   * after a failure still works.
+   */
+  app.post('/api/v1/sessions/:id/delete', async (c) => {
+    const sessionId = c.req.param('id');
+    const { force = false } = sessionDeleteInput.parse(input(c));
+    const running = (id: string) => agents.running(id);
+    const tree = store.sessionTree(sessionId);
+    const release = agents.reserve(tree);
+    try {
+      store.sessionDeletion(sessionId, running, { runnerUnits: 'ignore' });
+      if (orchestrator.busy(tree))
+        throw new WorkspaceError(
+          409,
+          'Background work for this session is still running. Try again when it finishes.',
+        );
+      const active = tree.flatMap((id) => {
+        const worktree = store.agent.session(id).worktree;
+        return worktree?.status === 'active' ? [{ sessionId: id, worktree }] : [];
+      });
+      if (!force)
+        for (const { worktree } of active)
+          if (await worktrees.dirty(worktree))
+            return c.json(
+              {
+                error: 'A worktree has uncommitted changes. Confirm to delete them.',
+                code: 'worktree_dirty',
+              },
+              409,
+            );
+      await stopIdleUnits(tree);
+      store.sessionDeletion(sessionId, running);
+      for (const { sessionId: id, worktree } of active) {
+        store.sessionDeletion(sessionId, running);
+        await worktrees.discard(worktree, force);
+        store.agent.markWorktreeDiscarded(id);
+      }
+      const deleted = store.deleteSession(sessionId, running);
+      agents.forget(deleted);
+      orchestrator.forget(deleted);
+      // Best effort: the rows are gone, so a leftover scratch folder must not fail the delete.
+      await Promise.all(
+        deleted.map((id) =>
+          rm(join(agents.scratchRoot, id), { recursive: true, force: true }).catch(() => {}),
+        ),
+      );
+      return c.json({ deleted: true, sessionIds: deleted });
+    } finally {
+      release();
+    }
+  });
+  /** Skills are read-only: the directory of the project, when it has one, is scanned too. */
+  const skillScope = (c: Context<Env>) => {
+    const { projectId, sessionId } = skillListQuery.parse({
+      projectId: c.req.query('projectId'),
+      sessionId: c.req.query('sessionId'),
+    });
+    if (projectId !== undefined && sessionId !== undefined)
+      throw new WorkspaceError(400, 'Use projectId or sessionId, not both');
+    return {
+      environment: skillEnvironment,
+      // A session's folder is derived here, from the session, never taken from the caller.
+      projectDirectory:
+        sessionId !== undefined
+          ? agents.skillRoot(sessionId)
+          : projectId === undefined
+            ? null
+            : store.project(projectId).path,
+    };
+  };
+  app.get('/api/v1/skills', async (c) => c.json({ skills: await listSkills(skillScope(c)) }));
+  app.get('/api/v1/skills/:id', async (c) => {
+    const id = skillIdSchema.parse(c.req.param('id'));
+    return c.json({ skill: await readSkillDetail({ ...skillScope(c), id }) });
+  });
   app.get('/api/v1/agents', (c) => c.json({ agents: store.orchestration.listing() }));
+  // The standing guidance for every coordinator: plain Markdown, edited here or by hand.
+  app.get('/api/v1/coordinator-guidance', (c) => c.json(guidance.read()));
+  app.post('/api/v1/coordinator-guidance', (c) => c.json(guidance.save(input(c))));
   app.get('/api/v1/agents/:id', (c) => c.json(library.get(c.req.param('id'))));
   app.post('/api/v1/agents', (c) => c.json(library.create(input(c)), 201));
   app.post('/api/v1/agents/:id', (c) => c.json(library.update(c.req.param('id'), input(c))));
   app.post('/api/v1/agents/:id/delete', (c) => {
     input(c);
     library.remove(c.req.param('id'));
+    return c.json({ deleted: true });
+  });
+  app.get('/api/v1/projects/:id/memories', (c) =>
+    c.json({ memories: store.orchestration.memories(store.project(c.req.param('id')).id) }),
+  );
+  app.post('/api/v1/projects/:id/memories', (c) => {
+    const { body } = projectMemoryInput.parse(input(c));
+    return c.json(
+      store.orchestration.saveMemory(store.project(c.req.param('id')).id, null, body),
+      201,
+    );
+  });
+  /** Edits a note, or approves a proposal, possibly edited. */
+  app.post('/api/v1/projects/:id/memories/:memoryId', (c) => {
+    const { body } = projectMemoryInput.parse(input(c));
+    return c.json(store.orchestration.saveMemory(c.req.param('id'), c.req.param('memoryId'), body));
+  });
+  /** Rejects a proposal or deletes a note. */
+  app.post('/api/v1/projects/:id/memories/:memoryId/delete', (c) => {
+    input(c);
+    store.orchestration.deleteMemory(c.req.param('id'), c.req.param('memoryId'));
+    return c.json({ deleted: true });
+  });
+  app.get('/api/v1/agent-teams', (c) => c.json({ teams: store.orchestration.teams() }));
+  app.get('/api/v1/agent-teams/:id', (c) => c.json(store.orchestration.team(c.req.param('id'))));
+  app.post('/api/v1/agent-teams', (c) => c.json(store.orchestration.saveTeam(null, input(c)), 201));
+  app.post('/api/v1/agent-teams/:id', (c) =>
+    c.json(store.orchestration.saveTeam(c.req.param('id'), input(c))),
+  );
+  app.post('/api/v1/agent-teams/:id/delete', (c) => {
+    input(c);
+    store.orchestration.deleteTeam(c.req.param('id'));
     return c.json({ deleted: true });
   });
   app.get('/api/v1/projects/:id/agent-settings', (c) =>

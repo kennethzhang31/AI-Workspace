@@ -7,7 +7,9 @@ import {
   CLAUDE_DELEGATION_TOOLS,
   claudeModelList,
   claudeSessionOptions,
+  claudeTokenUsage,
   codexDynamicTools,
+  codexTokenUsage,
   createCodexLiveAgent,
   type LiveItemUpdate,
   type LiveTool,
@@ -32,6 +34,7 @@ describe('workspace tools on live sessions', () => {
     delete process.env.FAKE_CODEX_TOOL;
     delete process.env.FAKE_CODEX_ARGS;
     delete process.env.FAKE_CODEX_LOG;
+    delete process.env.FAKE_CODEX_USAGE;
     await rm(directory, { recursive: true, force: true });
   });
   let turns = 0;
@@ -109,6 +112,87 @@ describe('workspace tools on live sessions', () => {
     });
   });
 
+  it('reports Codex thread totals, keeping an update that arrives after the turn ended', async () => {
+    const total = (input: number, cached: number, output: number) => ({
+      inputTokens: input,
+      cachedInputTokens: cached,
+      outputTokens: output,
+      reasoningOutputTokens: 5,
+      totalTokens: input + output,
+    });
+    process.env.FAKE_CODEX_USAGE = JSON.stringify([
+      { before: total(100, 40, 10), child: total(9000, 0, 9000), after: total(130, 50, 12) },
+      { before: total(200, 80, 30) },
+    ]);
+    process.env.FAKE_CODEX_LOG = join(directory, 'usage.jsonl');
+    const agent = createCodexLiveAgent(fake);
+    const run = () =>
+      agent.turn({
+        cwd: directory,
+        text: 'go',
+        permission: 'ask',
+        threadId: null,
+        instructions: '',
+        tools: [report],
+        signal: new AbortController().signal,
+        handlers: {
+          thread: () => {},
+          item: () => {},
+          delta: () => {},
+          approval: async () => 'deny',
+        },
+      });
+    const first = await run();
+    const second = await run();
+    await agent.close();
+    // A child thread's update (9000) never replaces the session thread's total. The late update
+    // (130/50/12) is not in the first result; the second turn's total includes it.
+    expect(first.usage).toEqual({
+      scope: 'thread',
+      input: 60,
+      output: 10,
+      cacheRead: 40,
+      cacheWrite: 0,
+    });
+    expect(second.usage).toEqual({
+      scope: 'thread',
+      input: 120,
+      output: 30,
+      cacheRead: 80,
+      cacheWrite: 0,
+    });
+  });
+
+  it('normalizes usage: cached tokens sit inside Codex input, reasoning inside output', () => {
+    expect(
+      codexTokenUsage({
+        inputTokens: 1000,
+        cachedInputTokens: 600,
+        cacheWriteInputTokens: 100,
+        outputTokens: 50,
+        reasoningOutputTokens: 30,
+        totalTokens: 1050,
+      }),
+    ).toEqual({ scope: 'thread', input: 300, output: 50, cacheRead: 600, cacheWrite: 100 });
+    // Cached larger than input never goes negative; junk counts become 0.
+    expect(codexTokenUsage({ inputTokens: 10, cachedInputTokens: 50, outputTokens: 'x' })).toEqual({
+      scope: 'thread',
+      input: 0,
+      output: 0,
+      cacheRead: 50,
+      cacheWrite: 0,
+    });
+    expect(codexTokenUsage(undefined)).toBeUndefined();
+    expect(
+      claudeTokenUsage({
+        input_tokens: 7,
+        output_tokens: 9,
+        cache_read_input_tokens: 100,
+        cache_creation_input_tokens: 3,
+      }),
+    ).toEqual({ scope: 'turn', input: 7, output: 9, cacheRead: 100, cacheWrite: 3 });
+  });
+
   it('rejects invalid arguments and unknown tools without calling them, and keeps a coordinator read-only', async () => {
     process.env.FAKE_CODEX_ARGS = '{"kind":"nope"}';
     const invalid = await turn({ tools: [report], restrictions: { readOnly: true } });
@@ -128,7 +212,9 @@ describe('workspace tools on live sessions', () => {
     expect(plain.log.find((m) => m.method === 'thread/start')?.params).not.toHaveProperty(
       'dynamicTools',
     );
-    expect(plain.log.find((m) => m.method === 'thread/start')?.params).not.toHaveProperty('config');
+    expect(plain.log.find((m) => m.method === 'thread/start')?.params).toMatchObject({
+      config: { agents: { enabled: false } },
+    });
   });
 
   it('builds Claude options: an in-process tool server, no delegation, no repository settings', () => {
@@ -162,7 +248,10 @@ describe('workspace tools on live sessions', () => {
     );
     expect(worker.disallowedTools).toEqual(CLAUDE_DELEGATION_TOOLS);
     expect(worker).not.toHaveProperty('effort');
-    expect(claudeSessionOptions({}, new AbortController().signal)).toEqual({});
+    // A single-agent session keeps its native settings but cannot delegate.
+    expect(claudeSessionOptions({}, new AbortController().signal)).toEqual({
+      disallowedTools: CLAUDE_DELEGATION_TOOLS,
+    });
     expect(codexDynamicTools([report])[0]).not.toHaveProperty('inputSchema.$schema');
   });
 });
