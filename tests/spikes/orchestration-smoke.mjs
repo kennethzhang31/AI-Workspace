@@ -43,7 +43,7 @@ library.init();
 const observed = { approvalsDeclined: 0 };
 const started = Date.now();
 try {
-  const coordinator = library.create({
+  library.create({
     name: 'Claude haiku',
     description: 'Plans and delegates',
     runtime: 'claude',

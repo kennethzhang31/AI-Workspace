@@ -1,6 +1,12 @@
 import { expect, type Page, test } from '@playwright/test';
 import type { WorkspaceState } from '../../packages/shared/src/index.js';
 
+function first<T>(items: T[]): T {
+  const item = items[0];
+  if (item === undefined) throw new Error('expected at least one item');
+  return item;
+}
+
 async function refresh(page: Page) {
   const details = page.locator('.engine-details');
   if (!(await details.evaluate((element) => (element as HTMLDetailsElement).open)))
@@ -190,7 +196,7 @@ for (const runtime of ['codex', 'claude'] as const) {
     page,
   }) => {
     const state = workspace();
-    state.projects[0]!.path = '/srv/projects/sample';
+    first(state.projects).path = '/srv/projects/sample';
     state.sessions.push({
       id: 'other',
       projectId: 'p',
@@ -274,7 +280,7 @@ test('repository write preview stays escaped and an uncertain apply never looks 
   page,
 }, testInfo) => {
   const state = workspace();
-  state.projects[0]!.path = '/srv/projects/sample';
+  first(state.projects).path = '/srv/projects/sample';
   const createdAt = '2026-10-25T01:00:00Z';
   state.runs.push({
     id: 'r',
@@ -326,7 +332,7 @@ test('repository write preview stays escaped and an uncertain apply never looks 
       fingerprint: 'f'.repeat(64),
       decision: 'approve',
     });
-    state.approvals[0]!.status = 'approved';
+    first(state.approvals).status = 'approved';
     await route.fulfill({ json: state.approvals[0] });
   });
   await page.goto('/approvals');
@@ -339,7 +345,7 @@ test('repository write preview stays escaped and an uncertain apply never looks 
   await expect(
     page.getByRole('button', { name: 'Approve exact request', exact: true }),
   ).toBeDisabled();
-  state.runs[0]!.status = 'failed';
+  first(state.runs).status = 'failed';
   state.activity.push({
     id: 2,
     runId: 'r',

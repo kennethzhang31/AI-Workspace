@@ -1,9 +1,4 @@
-import type {
-  AgentSummary,
-  AgentTask,
-  ProjectAgentSettings,
-  WorkspaceState,
-} from '@ai-workspace/shared';
+import type { AgentSummary, AgentTask, WorkspaceState } from '@ai-workspace/shared';
 import { describe, expect, it } from 'vitest';
 import { resolveMode } from './appearance';
 import { guessRole } from './orchestration';
@@ -74,9 +69,8 @@ describe('project overview sessions', () => {
     const coord = groups.find((group) => group.item.session.id === 'coord');
     expect(coord?.workers.map((item) => item.session.id).sort()).toEqual(['w1', 'w2', 'w3']);
     expect(coord?.summary).toEqual({ workers: 3, needsYou: 1, active: 1, done: 1 });
-    expect(workerSummaryLabel(coord!.summary!)).toBe(
-      '3 workers · 1 needs you · 1 working · 1 done',
-    );
+    if (!coord?.summary) throw new Error('missing coordinator summary');
+    expect(workerSummaryLabel(coord.summary)).toBe('3 workers · 1 needs you · 1 working · 1 done');
     expect(groups.find((group) => group.item.session.id === 'solo')?.summary).toBeNull();
   });
 });
