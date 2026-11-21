@@ -105,7 +105,7 @@ export function createRepositoryController(options: RepositoryControllerOptions)
         if (signal.aborted || poisoned)
           return { success: false, text: 'Write was not applied. Task stopped.' };
         await options.drain();
-        let observation;
+        let observation: Awaited<ReturnType<typeof options.client.observeApproval>>;
         try {
           observation = await options.client.observeApproval(requestId, fingerprint);
         } catch {
@@ -138,7 +138,7 @@ export function createRepositoryController(options: RepositoryControllerOptions)
             success: false,
             text: 'Task stopped after the grant was spent. No write was started.',
           };
-        let result;
+        let result: Awaited<ReturnType<typeof prepared.apply>>;
         try {
           result = await prepared.apply();
         } catch (error) {
