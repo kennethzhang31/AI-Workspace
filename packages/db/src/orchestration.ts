@@ -5,6 +5,7 @@ import {
   type AgentListing,
   type AgentMessage,
   type AgentMessageKind,
+  type AgentOutcomeSummary,
   type AgentPermission,
   type AgentPlan,
   type AgentRuntime,
@@ -23,14 +24,21 @@ import {
   type ProjectAgentSettings,
   type ProjectMemory,
   projectAgentSettingsInput,
+  type ReviewPass,
+  type ReviewProposal,
+  type SessionOutcome,
+  type TaskCheckResult,
+  type TaskOutcome,
+  type TaskOutcomeKind,
   WorkspaceError,
 } from '@ai-workspace/shared';
 import type Database from 'better-sqlite3';
+import { EVAL_COORDINATORS } from './evals.js';
 
 const configColumns =
   "id, name, description, role, use_for AS useFor, runtime, model, effort, prompt, sha256, CASE status WHEN 'pending' THEN 'ok' ELSE status END AS status, error, created_at AS createdAt, updated_at AS updatedAt";
 const settingsColumns =
-  'project_id AS projectId, default_worker_config_id AS defaultWorkerConfigId, permission, max_active_workers AS maxActiveWorkers, max_tasks AS maxTasks, max_turns_per_task AS maxTurnsPerTask, max_revisions AS maxRevisions, max_stalls AS maxStalls, team_id AS teamId, instructions, setup_command AS setupCommand, updated_at AS updatedAt';
+  'project_id AS projectId, default_worker_config_id AS defaultWorkerConfigId, permission, max_active_workers AS maxActiveWorkers, max_tasks AS maxTasks, max_turns_per_task AS maxTurnsPerTask, max_revisions AS maxRevisions, max_stalls AS maxStalls, team_id AS teamId, instructions, setup_command AS setupCommand, review_schedule AS reviewSchedule, review_runtime AS reviewRuntime, review_model AS reviewModel, review_effort AS reviewEffort, updated_at AS updatedAt';
 const teamColumns =
   'id, name, description, instructions, default_worker_config_id AS defaultWorkerConfigId, created_at AS createdAt, updated_at AS updatedAt';
 const taskColumns =
@@ -471,6 +479,10 @@ export class OrchestrationStore {
       teamId: null,
       instructions: '',
       setupCommand: '',
+      reviewSchedule: 'off',
+      reviewRuntime: null,
+      reviewModel: '',
+      reviewEffort: '',
       workers: [],
       defaultWorkerConfigId: null,
       permission: 'ask',
@@ -505,11 +517,13 @@ export class OrchestrationStore {
       const now = this.timestamp();
       this.sql
         .prepare(
-          `INSERT INTO project_agent_settings (project_id, default_worker_config_id, permission, max_active_workers, max_tasks, max_turns_per_task, max_revisions, max_stalls, team_id, instructions, setup_command, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO project_agent_settings (project_id, default_worker_config_id, permission, max_active_workers, max_tasks, max_turns_per_task, max_revisions, max_stalls, team_id, instructions, setup_command, review_schedule, review_runtime, review_model, review_effort, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(project_id) DO UPDATE SET default_worker_config_id=excluded.default_worker_config_id,
              max_revisions=excluded.max_revisions, max_stalls=excluded.max_stalls,
              instructions=excluded.instructions, setup_command=excluded.setup_command,
+             review_schedule=excluded.review_schedule, review_runtime=excluded.review_runtime,
+             review_model=excluded.review_model, review_effort=excluded.review_effort,
              permission=excluded.permission, max_active_workers=excluded.max_active_workers,
              max_tasks=excluded.max_tasks, max_turns_per_task=excluded.max_turns_per_task,
              team_id=excluded.team_id, updated_at=excluded.updated_at`,
@@ -527,6 +541,10 @@ export class OrchestrationStore {
           // A linked project keeps the team's instructions; its own copy waits for an unlink.
           team ? before.instructions : (values.instructions ?? before.instructions),
           values.setupCommand ?? before.setupCommand,
+          values.reviewSchedule ?? before.reviewSchedule,
+          values.reviewRuntime === undefined ? before.reviewRuntime : values.reviewRuntime,
+          values.reviewModel ?? before.reviewModel,
+          values.reviewEffort ?? before.reviewEffort,
           now,
         );
       if (team) {
@@ -626,11 +644,21 @@ export class OrchestrationStore {
         this.timestamp(),
       );
   }
-  /** A project's memory notes, oldest first; every project when none is given. */
+  /**
+   * A project's live memory notes, oldest first; every project when none is given. Rejected
+   * proposals are kept but never listed here, so no prompt, count or Needs you item sees them.
+   */
   memories(projectId?: string): ProjectMemory[] {
+    return this.memoryRows(projectId).filter((item) => item.status !== 'rejected');
+  }
+  /** Proposals the person rejected, oldest first, for the review pass. */
+  rejectedMemories(projectId: string): ProjectMemory[] {
+    return this.memoryRows(projectId).filter((item) => item.status === 'rejected');
+  }
+  private memoryRows(projectId?: string): ProjectMemory[] {
     const columns =
-      'id, project_id AS projectId, body, status, session_id AS sessionId, created_at AS createdAt, updated_at AS updatedAt';
-    return (
+      'id, project_id AS projectId, body, status, session_id AS sessionId, review_pass_id AS reviewPassId, review_evidence AS evidence, created_at AS createdAt, updated_at AS updatedAt';
+    const rows = (
       projectId
         ? this.sql
             .prepare(
@@ -640,15 +668,28 @@ export class OrchestrationStore {
         : this.sql
             .prepare(`SELECT ${columns} FROM project_memories ORDER BY created_at, rowid`)
             .all()
-    ) as ProjectMemory[];
+    ) as (Omit<ProjectMemory, 'evidence'> & { evidence: string | null })[];
+    return rows.map((row) => ({
+      ...row,
+      evidence: row.evidence ? (JSON.parse(row.evidence) as string[]) : [],
+    }));
   }
   memory(id: string): ProjectMemory {
     const found = this.memories().find((item) => item.id === id);
     if (!found) throw new WorkspaceError(404, 'Memory note not found');
     return found;
   }
-  /** A coordinator's proposal, waiting for the person in Needs you. */
-  proposeMemory(projectId: string, sessionId: string, body: string): ProjectMemory {
+  /**
+   * A coordinator's proposal, waiting for the person in Needs you. A review pass's proposal
+   * carries the pass and its evidence, and must leave room for the notes already approved,
+   * this pass's other waiting additions and, if it frees any, its waiting retirements.
+   */
+  proposeMemory(
+    projectId: string,
+    sessionId: string,
+    body: string,
+    review?: { passId: string; evidence: string[] },
+  ): ProjectMemory {
     return this.transaction(() => {
       const pending = this.memories(projectId).filter((item) => item.status === 'pending');
       if (pending.length >= ORCHESTRATION_LIMITS.memoryPending)
@@ -656,17 +697,39 @@ export class OrchestrationStore {
           409,
           `${pending.length} memory proposals are already waiting for the person`,
         );
+      const text = clip(body.trim(), ORCHESTRATION_LIMITS.memoryNoteChars);
+      if (review) {
+        const used = this.memories(projectId)
+          .filter((item) => item.status === 'approved')
+          .reduce((total, item) => total + item.body.length, 0);
+        const added = pending
+          .filter((item) => item.reviewPassId === review.passId)
+          .reduce((total, item) => total + item.body.length, 0);
+        const freed = this.reviewProposals(projectId, { passId: review.passId, status: 'pending' })
+          .filter((item) => item.kind === 'memory_retire' || item.kind === 'memory_revise')
+          .reduce(
+            (total, item) => total + Math.max(0, item.oldText.length - (item.newText ?? '').length),
+            0,
+          );
+        if (used + added + text.length - freed > ORCHESTRATION_LIMITS.memoryChars)
+          throw new WorkspaceError(
+            409,
+            `Project memory would be over its ${ORCHESTRATION_LIMITS.memoryChars} characters (${used} approved, ${added} already proposed by this pass, ${freed} freed by your retirements and revisions). Propose retirements or shorter revisions with memory_retire and memory_revise first, then propose this again.`,
+          );
+      }
       const id = randomUUID();
       const now = this.timestamp();
       this.sql
         .prepare(
-          "INSERT INTO project_memories (id, project_id, body, status, session_id, created_at, updated_at) VALUES (?, ?, ?, 'pending', ?, ?, ?)",
+          "INSERT INTO project_memories (id, project_id, body, status, session_id, review_pass_id, review_evidence, created_at, updated_at) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
         )
         .run(
           id,
           projectId,
-          clip(body.trim(), ORCHESTRATION_LIMITS.memoryNoteChars),
+          text,
           sessionId,
+          review?.passId ?? null,
+          review ? JSON.stringify(review.evidence) : null,
           now,
           now,
         );
@@ -714,13 +777,342 @@ export class OrchestrationStore {
       return this.memory(noteId);
     });
   }
-  /** Rejects a proposal or deletes a note. */
+  /** Rejects a pending proposal, keeping it as `rejected`. False when it is not pending. */
+  rejectMemory(projectId: string, id: string): boolean {
+    return this.transaction(() => {
+      const current = this.memoryRows().find((item) => item.id === id);
+      if (!current || current.projectId !== projectId)
+        throw new WorkspaceError(404, 'Memory note not found');
+      if (current.status !== 'pending') return false;
+      const now = this.timestamp();
+      this.sql
+        .prepare("UPDATE project_memories SET status='rejected', updated_at=? WHERE id=?")
+        .run(now, id);
+      this.activity('project.memory.rejected', { projectId, id });
+      return true;
+    });
+  }
+  /** Deletes a note, or a proposal the person withdraws. */
   deleteMemory(projectId: string, id: string) {
     const current = this.memory(id);
     if (current.projectId !== projectId) throw new WorkspaceError(404, 'Memory note not found');
     this.sql.prepare('DELETE FROM project_memories WHERE id=?').run(id);
     this.activity('project.memory.deleted', { projectId, id });
   }
+  // Review passes and what they propose.
+
+  /** A task of the person's sessions, not of an eval run's hidden coordinator. */
+  private static readonly NOT_EVAL = `t.coordinator_session_id NOT IN (${EVAL_COORDINATORS})`;
+  private static readonly PASS_COLUMNS =
+    'id, project_id AS projectId, session_id AS sessionId, runtime, model, effort, status, origin, since, summary, error, started_at AS startedAt, ended_at AS endedAt';
+  private static readonly PROPOSAL_COLUMNS =
+    'id, project_id AS projectId, review_pass_id AS reviewPassId, kind, target_id AS targetId, old_text AS oldText, new_text AS newText, reason, evidence, status, created_at AS createdAt, decided_at AS decidedAt, gate_baseline_run_id AS gateBaselineRunId, gate_candidate_run_id AS gateCandidateRunId, gate_verdict AS gateVerdict';
+
+  /**
+   * Starts a pass. Only one runs per project, and its input is every outcome row written after
+   * the previous finished pass started.
+   */
+  startReviewPass(input: {
+    projectId: string;
+    sessionId: string | null;
+    runtime: AgentRuntime;
+    model: string;
+    effort: string;
+    origin: 'manual' | 'scheduled';
+  }): ReviewPass {
+    return this.transaction(() => {
+      if (this.runningReviewPass(input.projectId))
+        throw new WorkspaceError(409, 'A review pass is already running for this project');
+      const id = randomUUID();
+      this.sql
+        .prepare(
+          `INSERT INTO review_passes (id, project_id, session_id, runtime, model, effort, status, origin, since, started_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.projectId,
+          input.sessionId,
+          input.runtime,
+          input.model,
+          input.effort,
+          input.origin,
+          this.lastDoneReviewStart(input.projectId),
+          this.timestamp(),
+        );
+      this.activity('project.review.started', { projectId: input.projectId, passId: id });
+      return this.reviewPass(id);
+    });
+  }
+  reviewPass(id: string): ReviewPass {
+    const found = this.sql
+      .prepare(`SELECT ${OrchestrationStore.PASS_COLUMNS} FROM review_passes WHERE id=?`)
+      .get(id) as ReviewPass | undefined;
+    if (!found) throw new WorkspaceError(404, 'Review pass not found');
+    return found;
+  }
+  /** A project's passes, newest first. */
+  reviewPasses(projectId: string, limit = 10): ReviewPass[] {
+    return this.sql
+      .prepare(
+        `SELECT ${OrchestrationStore.PASS_COLUMNS} FROM review_passes WHERE project_id=? ORDER BY started_at DESC, rowid DESC LIMIT ?`,
+      )
+      .all(projectId, limit) as ReviewPass[];
+  }
+  runningReviewPass(projectId: string): ReviewPass | null {
+    return (
+      (this.sql
+        .prepare(
+          `SELECT ${OrchestrationStore.PASS_COLUMNS} FROM review_passes WHERE project_id=? AND status='running'`,
+        )
+        .get(projectId) as ReviewPass | undefined) ?? null
+    );
+  }
+  /** The pass a review agent's session belongs to; null for any other session. */
+  reviewPassOfSession(sessionId: string): ReviewPass | null {
+    return (
+      (this.sql
+        .prepare(`SELECT ${OrchestrationStore.PASS_COLUMNS} FROM review_passes WHERE session_id=?`)
+        .get(sessionId) as ReviewPass | undefined) ?? null
+    );
+  }
+  /** When the latest finished pass started, which is where the next one's input begins. */
+  lastDoneReviewStart(projectId: string): string | null {
+    const row = this.sql
+      .prepare(
+        "SELECT started_at AS at FROM review_passes WHERE project_id=? AND status='done' ORDER BY started_at DESC, rowid DESC LIMIT 1",
+      )
+      .get(projectId) as { at: string } | undefined;
+    return row?.at ?? null;
+  }
+  /** When the latest pass, however it ended, started. */
+  lastReviewStart(projectId: string): string | null {
+    const row = this.sql
+      .prepare(
+        'SELECT started_at AS at FROM review_passes WHERE project_id=? ORDER BY started_at DESC, rowid DESC LIMIT 1',
+      )
+      .get(projectId) as { at: string } | undefined;
+    return row?.at ?? null;
+  }
+  /** Whether any task or session outcome was written after `since` (any at all when null). */
+  hasOutcomesSince(projectId: string, since: string | null): boolean {
+    return !!this.sql
+      .prepare(
+        `SELECT 1 FROM agent_task_outcomes WHERE project_id=? AND created_at > ?
+         UNION ALL SELECT 1 FROM agent_session_outcomes WHERE project_id=? AND updated_at > ? LIMIT 1`,
+      )
+      .get(projectId, since ?? '', projectId, since ?? '');
+  }
+  /** Ends a running pass. False when it was not running, so the first ending wins. */
+  finishReviewPass(
+    passId: string,
+    status: 'done' | 'failed' | 'cancelled',
+    details: { summary?: string; error?: string | null } = {},
+  ): boolean {
+    return this.transaction(() => {
+      const changed = this.sql
+        .prepare(
+          "UPDATE review_passes SET status=?, summary=?, error=?, ended_at=? WHERE id=? AND status='running'",
+        )
+        .run(
+          status,
+          clip(details.summary ?? '', ORCHESTRATION_LIMITS.sessionSummaryChars),
+          details.error ? clip(details.error, 500) : null,
+          this.timestamp(),
+          passId,
+        ).changes;
+      if (changed) this.activity('project.review.ended', { passId, status });
+      return changed > 0;
+    });
+  }
+  /** Passes still marked running after a restart cannot continue: their turn is gone. */
+  failRunningReviewPasses() {
+    this.sql
+      .prepare(
+        "UPDATE review_passes SET status='failed', error='The engine restarted during the pass', ended_at=? WHERE status='running'",
+      )
+      .run(this.timestamp());
+  }
+
+  private proposalRow(
+    row: Omit<ReviewProposal, 'evidence'> & { evidence: string },
+  ): ReviewProposal {
+    return { ...row, evidence: JSON.parse(row.evidence) as string[] };
+  }
+  /** A project's proposals, oldest first. */
+  reviewProposals(
+    projectId: string,
+    filter: { passId?: string; status?: ReviewProposal['status'] } = {},
+  ): ReviewProposal[] {
+    return (
+      this.sql
+        .prepare(
+          `SELECT ${OrchestrationStore.PROPOSAL_COLUMNS} FROM review_proposals WHERE project_id=?
+             AND (? IS NULL OR review_pass_id=?) AND (? IS NULL OR status=?) ORDER BY created_at, rowid`,
+        )
+        .all(
+          projectId,
+          filter.passId ?? null,
+          filter.passId ?? null,
+          filter.status ?? null,
+          filter.status ?? null,
+        ) as (Omit<ReviewProposal, 'evidence'> & { evidence: string })[]
+    ).map((row) => this.proposalRow(row));
+  }
+  reviewProposal(projectId: string, id: string): ReviewProposal {
+    const row = this.sql
+      .prepare(
+        `SELECT ${OrchestrationStore.PROPOSAL_COLUMNS} FROM review_proposals WHERE id=? AND project_id=?`,
+      )
+      .get(id, projectId) as (Omit<ReviewProposal, 'evidence'> & { evidence: string }) | undefined;
+    if (!row) throw new WorkspaceError(404, 'Proposal not found');
+    return this.proposalRow(row);
+  }
+  /** Records a proposal from a running pass, waiting for the person. */
+  addReviewProposal(input: {
+    projectId: string;
+    passId: string;
+    kind: ReviewProposal['kind'];
+    targetId: string;
+    oldText: string;
+    newText: string | null;
+    reason: string;
+    evidence: string[];
+  }): ReviewProposal {
+    const id = randomUUID();
+    this.sql
+      .prepare(
+        `INSERT INTO review_proposals (id, project_id, review_pass_id, kind, target_id, old_text, new_text, reason, evidence, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      )
+      .run(
+        id,
+        input.projectId,
+        input.passId,
+        input.kind,
+        input.targetId,
+        input.oldText,
+        input.newText,
+        input.reason,
+        JSON.stringify(input.evidence),
+        this.timestamp(),
+      );
+    this.activity('project.review.proposed', { projectId: input.projectId, id, kind: input.kind });
+    return this.reviewProposal(input.projectId, id);
+  }
+  private decide(id: string, status: 'accepted' | 'rejected' | 'stale', newText?: string | null) {
+    this.sql
+      .prepare(
+        "UPDATE review_proposals SET status=?, new_text=COALESCE(?, new_text), decided_at=? WHERE id=? AND status='pending'",
+      )
+      .run(status, newText ?? null, this.timestamp(), id);
+  }
+  /**
+   * Decides a waiting proposal whose target the caller wrote (or found stale) outside the
+   * database transaction. A proposal that is no longer waiting is left as it was.
+   */
+  decideReviewProposal(
+    projectId: string,
+    id: string,
+    status: 'accepted' | 'stale',
+    newText?: string,
+  ): ReviewProposal {
+    return this.transaction(() => {
+      this.reviewProposal(projectId, id);
+      this.decide(id, status, newText);
+      return this.reviewProposal(projectId, id);
+    });
+  }
+  /** Records the eval gate's runs and verdict on a proposal; the proposal's text is untouched. */
+  setProposalGate(
+    projectId: string,
+    id: string,
+    gate: {
+      baselineRunId: string | null;
+      candidateRunId: string | null;
+      verdict: ReviewProposal['gateVerdict'];
+    },
+  ): ReviewProposal {
+    this.reviewProposal(projectId, id);
+    this.sql
+      .prepare(
+        'UPDATE review_proposals SET gate_baseline_run_id=?, gate_candidate_run_id=?, gate_verdict=? WHERE id=?',
+      )
+      .run(gate.baselineRunId, gate.candidateRunId, gate.verdict, id);
+    return this.reviewProposal(projectId, id);
+  }
+  /** Rejects a waiting proposal; it changes nothing else. False when it was not waiting. */
+  rejectReviewProposal(projectId: string, id: string): boolean {
+    return this.transaction(() => {
+      const proposal = this.reviewProposal(projectId, id);
+      if (proposal.status !== 'pending') return false;
+      this.decide(id, 'rejected');
+      return true;
+    });
+  }
+  /**
+   * Accepts a waiting proposal. The target is read again first: if it no longer reads as it did
+   * when the proposal was made, the proposal goes stale and nothing is written. A note's edit is
+   * written here; for a playbook or agent file `apply` writes it and says whether it could (the
+   * caller reads the target again inside it). `newText` is the person's edited replacement.
+   */
+  acceptReviewProposal(
+    projectId: string,
+    id: string,
+    newText: string | undefined,
+    apply?: (proposal: ReviewProposal, replacement: string) => boolean,
+  ): { result: 'accepted' | 'stale'; proposal: ReviewProposal } {
+    return this.transaction(() => {
+      const proposal = this.reviewProposal(projectId, id);
+      if (proposal.status !== 'pending')
+        throw new WorkspaceError(409, 'This proposal has already been decided');
+      const replacement = newText ?? proposal.newText ?? '';
+      let current = true;
+      if (proposal.kind === 'memory_revise' || proposal.kind === 'memory_retire') {
+        const note = this.memoryRows(projectId).find((item) => item.id === proposal.targetId);
+        if (!note || note.status !== 'approved' || note.body !== proposal.oldText) current = false;
+        else if (proposal.kind === 'memory_revise')
+          this.saveMemory(projectId, note.id, replacement);
+        else {
+          this.sql.prepare('DELETE FROM project_memories WHERE id=?').run(note.id);
+          this.activity('project.memory.deleted', { projectId, id: note.id });
+        }
+      } else current = apply ? apply(proposal, replacement) : false;
+      if (!current) {
+        this.decide(id, 'stale');
+        return { result: 'stale' as const, proposal: this.reviewProposal(projectId, id) };
+      }
+      this.decide(id, 'accepted', newText);
+      return { result: 'accepted' as const, proposal: this.reviewProposal(projectId, id) };
+    });
+  }
+  /**
+   * Writes an edit to the playbook the project's coordinator reads: its linked team's
+   * instructions, or its own. False (nothing written) when that is not the playbook the
+   * proposal was made against, or `oldText` no longer occurs exactly once.
+   */
+  applyPlaybookEdit(
+    projectId: string,
+    targetId: string,
+    oldText: string,
+    replacement: string,
+  ): boolean {
+    return this.transaction(() => {
+      const settings = this.projectSettings(projectId);
+      if (this.playbookOwner(projectId) !== targetId) return false;
+      const parts = settings.instructions.split(oldText);
+      if (parts.length !== 2) return false;
+      const { projectId: _, updatedAt: __, ...rest } = settings;
+      this.saveProjectSettings(projectId, { ...rest, instructions: parts.join(replacement) });
+      return true;
+    });
+  }
+  /** Who owns the playbook a project's coordinator reads: `team:<id>` or `project:<id>`. */
+  playbookOwner(projectId: string): string {
+    const settings = this.projectSettings(projectId);
+    return settings.teamId ? `team:${settings.teamId}` : `project:${projectId}`;
+  }
+
   /** Records the coordinator's progress check; a stalled answer counts toward the pause. */
   recordProgress(
     coordinatorSessionId: string,
@@ -747,10 +1139,321 @@ export class OrchestrationStore {
         this.timestamp(),
         coordinatorSessionId,
       );
-    if (paused && !plan.paused)
+    if (paused && !plan.paused) {
       this.activity('agent.plan.paused', { coordinatorSessionId, stalledWakes });
+      this.touchSessionOutcome(coordinatorSessionId, { stalled: true });
+    }
     return this.plan(coordinatorSessionId);
   }
+  /** An eval run's hidden coordinator: its tasks never write outcome rows. */
+  private isEvalCoordinator(sessionId: string) {
+    return !!this.sql
+      .prepare('SELECT 1 FROM eval_runs WHERE coordinator_session_id=?')
+      .get(sessionId);
+  }
+  /** The base of a task's first attempt; null for a task from before it was recorded. */
+  firstBase(taskId: string): string | null {
+    const row = this.sql
+      .prepare('SELECT base_revision AS base FROM agent_tasks WHERE id=?')
+      .get(taskId) as { base: string | null } | undefined;
+    return row?.base ?? null;
+  }
+  /** The merge-time check on a task's accepted work, as the engine ran or skipped it. */
+  setCheckResult(taskId: string, result: TaskCheckResult) {
+    this.sql.prepare('UPDATE agent_tasks SET check_result=? WHERE id=?').run(result, taskId);
+  }
+
+  /**
+   * Writes the task's outcome row now that it is final. One row per task: a task that is
+   * resumed and finishes again rewrites it (and its `createdAt`), so the row is always the
+   * true final one. Reviews are not rows: a final review's verdict goes to the session row
+   * instead, and a per-task review is already counted on the task it judged.
+   */
+  private recordOutcome(taskId: string, kind?: 'revision_limit') {
+    const task = this.sql
+      .prepare(
+        `SELECT id, title, coordinator_session_id AS coordinatorId, worker_session_id AS workerId,
+           config_id AS configId, status, outcome, revisions, review_of AS reviewOf,
+           review_task_id AS reviewTaskId, check_result AS checkResult, check_command AS command,
+           created_at AS createdAt, updated_at AS endedAt
+         FROM agent_tasks WHERE id=?`,
+      )
+      .get(taskId) as
+      | {
+          id: string;
+          title: string;
+          coordinatorId: string;
+          workerId: string;
+          configId: string;
+          status: 'completed' | 'failed' | 'cancelled';
+          outcome: AgentTaskOutcome | null;
+          revisions: number;
+          reviewOf: string | null;
+          reviewTaskId: string | null;
+          checkResult: TaskCheckResult | null;
+          command: string | null;
+          createdAt: string;
+          endedAt: string;
+        }
+      | undefined;
+    if (!task || this.isEvalCoordinator(task.coordinatorId)) return;
+    if (task.reviewOf) {
+      if (task.reviewOf === task.coordinatorId && task.status === 'completed' && task.outcome)
+        this.touchSessionOutcome(task.coordinatorId, {
+          finalReview: task.outcome === 'succeeded' ? 'passed' : 'failed',
+        });
+      return;
+    }
+    const project = this.sql
+      .prepare('SELECT project_id AS id FROM sessions WHERE id=?')
+      .get(task.coordinatorId) as { id: string } | undefined;
+    if (!project) return;
+    const label: TaskOutcomeKind =
+      task.status === 'cancelled'
+        ? 'cancelled'
+        : task.status === 'failed'
+          ? (kind ?? 'error')
+          : task.outcome === 'succeeded'
+            ? 'accepted'
+            : task.outcome === 'failed'
+              ? 'reported_failed'
+              : 'unreported';
+    const config = this.sql
+      .prepare(
+        "SELECT name, COALESCE(role, 'implementer') AS role, runtime, model, effort FROM agent_configs WHERE id=?",
+      )
+      .get(task.configId) as
+      | { name: string; role: string; runtime: string; model: string; effort: string }
+      | undefined;
+    const worker = this.sql
+      .prepare('SELECT runtime, model FROM agent_sessions WHERE session_id=?')
+      .get(task.workerId) as { runtime: string | null; model: string | null } | undefined;
+    const judged = task.reviewTaskId
+      ? (this.sql
+          .prepare('SELECT criteria_results AS results FROM agent_tasks WHERE id=?')
+          .get(task.reviewTaskId) as { results: string } | undefined)
+      : undefined;
+    const results = judged ? (JSON.parse(judged.results) as AgentCriterionResult[]) : [];
+    const approvals = this.sql
+      .prepare(
+        "SELECT COUNT(*) AS asked, COALESCE(SUM(status='denied'), 0) AS denied FROM agent_items WHERE session_id=? AND kind='approval'",
+      )
+      .get(task.workerId) as { asked: number; denied: number };
+    const tokens = this.sql
+      .prepare(
+        'SELECT COALESCE(SUM(input_tokens), 0) AS input, COALESCE(SUM(output_tokens), 0) AS output FROM agent_token_usage WHERE session_id=?',
+      )
+      .get(task.workerId) as { input: number; output: number };
+    const now = this.timestamp();
+    const wallMs = Math.max(0, Date.parse(task.endedAt) - Date.parse(task.createdAt)) || 0;
+    this.sql
+      .prepare(
+        `INSERT INTO agent_task_outcomes (task_id, coordinator_session_id, project_id, title, agent_id, agent_name, role,
+           runtime, model, effort, status, outcome, escalated, revisions, review_passed, review_failed, check_result,
+           approvals_asked, approvals_denied, input_tokens, output_tokens, started_at, ended_at, wall_ms, created_at)
+         VALUES (@taskId, @coordinatorId, @projectId, @title, @agentId, @agentName, @role,
+           @runtime, @model, @effort, @status, @outcome, @escalated, @revisions, @reviewPassed, @reviewFailed, @check,
+           @asked, @denied, @input, @output, @startedAt, @endedAt, @wallMs, @now)
+         ON CONFLICT(task_id) DO UPDATE SET
+           title=excluded.title, agent_id=excluded.agent_id, agent_name=excluded.agent_name, role=excluded.role,
+           runtime=excluded.runtime, model=excluded.model, effort=excluded.effort, status=excluded.status,
+           outcome=excluded.outcome, escalated=excluded.escalated, revisions=excluded.revisions,
+           review_passed=excluded.review_passed, review_failed=excluded.review_failed,
+           check_result=excluded.check_result, approvals_asked=excluded.approvals_asked,
+           approvals_denied=excluded.approvals_denied, input_tokens=excluded.input_tokens,
+           output_tokens=excluded.output_tokens, started_at=excluded.started_at, ended_at=excluded.ended_at,
+           wall_ms=excluded.wall_ms, created_at=excluded.created_at`,
+      )
+      .run({
+        taskId: task.id,
+        coordinatorId: task.coordinatorId,
+        projectId: project.id,
+        title: task.title,
+        agentId: task.configId,
+        agentName: config?.name ?? null,
+        role: config?.role ?? null,
+        runtime: worker?.runtime ?? config?.runtime ?? null,
+        model: worker?.model || config?.model || null,
+        effort: config?.effort || null,
+        status: task.status,
+        outcome: label,
+        escalated: label === 'revision_limit' ? 1 : 0,
+        revisions: task.revisions,
+        reviewPassed: judged ? results.filter((result) => result.met).length : null,
+        reviewFailed: judged ? results.filter((result) => !result.met).length : null,
+        check: task.checkResult ?? (task.command ? 'not_run' : 'none'),
+        asked: approvals.asked,
+        denied: approvals.denied,
+        input: tokens.input,
+        output: tokens.output,
+        startedAt: task.createdAt,
+        endedAt: task.endedAt,
+        wallMs,
+        now,
+      });
+    this.touchSessionOutcome(task.coordinatorId, {});
+  }
+  /**
+   * Recounts a coordinator session's outcome row from its task rows and applies what changed.
+   * There is no end-of-session event, so this runs whenever something it records happens.
+   */
+  private touchSessionOutcome(
+    coordinatorId: string,
+    patch: {
+      finalReview?: 'passed' | 'failed';
+      stalled?: boolean;
+      integrationHead?: string;
+      /** A bookkeeping write that is not new activity: `updated_at` stays as it was. */
+      quiet?: boolean;
+    },
+  ) {
+    const project = this.sql
+      .prepare('SELECT project_id AS id FROM sessions WHERE id=?')
+      .get(coordinatorId) as { id: string } | undefined;
+    if (!project || this.isEvalCoordinator(coordinatorId)) return;
+    const counts = this.sql
+      .prepare(
+        `SELECT COUNT(*) AS total, COALESCE(SUM(outcome='accepted'), 0) AS accepted,
+           COALESCE(SUM(escalated), 0) AS escalated, COALESCE(SUM(status='cancelled'), 0) AS cancelled
+         FROM agent_task_outcomes WHERE coordinator_session_id=?`,
+      )
+      .get(coordinatorId) as {
+      total: number;
+      accepted: number;
+      escalated: number;
+      cancelled: number;
+    };
+    const now = this.timestamp();
+    this.sql
+      .prepare(
+        `INSERT INTO agent_session_outcomes (coordinator_session_id, project_id, tasks_total, tasks_accepted,
+           tasks_escalated, tasks_cancelled, final_review, stalled, integration_head, merged, created_at, updated_at)
+         VALUES (@id, @projectId, @total, @accepted, @escalated, @cancelled, @finalReview, @stalled, @head, 0, @now, @now)
+         ON CONFLICT(coordinator_session_id) DO UPDATE SET
+           tasks_total=excluded.tasks_total, tasks_accepted=excluded.tasks_accepted,
+           tasks_escalated=excluded.tasks_escalated, tasks_cancelled=excluded.tasks_cancelled,
+           final_review=COALESCE(excluded.final_review, final_review),
+           stalled=MAX(stalled, excluded.stalled),
+           merged=CASE WHEN excluded.integration_head IS NOT NULL AND excluded.integration_head IS NOT integration_head THEN 0 ELSE merged END,
+           integration_head=COALESCE(excluded.integration_head, integration_head),
+           updated_at=CASE WHEN @quiet THEN updated_at ELSE excluded.updated_at END`,
+      )
+      .run({
+        id: coordinatorId,
+        quiet: patch.quiet ? 1 : 0,
+        projectId: project.id,
+        ...counts,
+        finalReview: patch.finalReview ?? null,
+        stalled: patch.stalled ? 1 : 0,
+        head: patch.integrationHead ?? null,
+        now,
+      });
+  }
+  /** Notes the integration branch's head after something merged into it. */
+  recordIntegrationHead(coordinatorId: string, head: string, quiet = false) {
+    this.touchSessionOutcome(coordinatorId, { integrationHead: head, quiet });
+  }
+  private static readonly OUTCOME_COLUMNS =
+    `task_id AS taskId, coordinator_session_id AS coordinatorSessionId, project_id AS projectId, title,
+           agent_id AS agentId, agent_name AS agentName, role, runtime, model, effort, status, outcome, escalated,
+           revisions, review_passed AS reviewPassed, review_failed AS reviewFailed, check_result AS "check",
+           approvals_asked AS approvalsAsked, approvals_denied AS approvalsDenied, input_tokens AS inputTokens,
+           output_tokens AS outputTokens, started_at AS startedAt, ended_at AS endedAt, wall_ms AS wallMs,
+           created_at AS createdAt`;
+  private static outcomeRows(
+    rows: (Omit<TaskOutcome, 'escalated'> & { escalated: number })[],
+  ): TaskOutcome[] {
+    return rows.map((row) => ({ ...row, escalated: row.escalated === 1 }));
+  }
+  /** Recent task outcomes of a project, most recently written first. */
+  taskOutcomes(projectId: string, limit = 50, since?: string): TaskOutcome[] {
+    return OrchestrationStore.outcomeRows(
+      this.sql
+        .prepare(
+          `SELECT ${OrchestrationStore.OUTCOME_COLUMNS}
+         FROM agent_task_outcomes WHERE project_id=? AND created_at > ? ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+        )
+        .all(projectId, since ?? '', limit) as never,
+    );
+  }
+  /** The outcome row of one task, or null when it has none. */
+  taskOutcome(taskId: string): TaskOutcome | null {
+    return this.taskOutcomesById([taskId])[0] ?? null;
+  }
+  /** The outcome rows of these tasks, whichever of them have one. */
+  taskOutcomesById(taskIds: string[]): TaskOutcome[] {
+    if (!taskIds.length) return [];
+    return OrchestrationStore.outcomeRows(
+      this.sql
+        .prepare(
+          `SELECT ${OrchestrationStore.OUTCOME_COLUMNS} FROM agent_task_outcomes WHERE task_id IN (${taskIds.map(() => '?').join(',')})`,
+        )
+        .all(...taskIds) as never,
+    );
+  }
+  /** Session outcome rows of a project, most recently updated first. */
+  sessionOutcomes(projectId: string, limit = 20): SessionOutcome[] {
+    const rows = this.sql
+      .prepare(
+        `SELECT coordinator_session_id AS coordinatorSessionId, project_id AS projectId, tasks_total AS tasksTotal,
+           tasks_accepted AS tasksAccepted, tasks_escalated AS tasksEscalated, tasks_cancelled AS tasksCancelled,
+           final_review AS finalReview, stalled, integration_head AS integrationHead, merged,
+           merged_checked_at AS mergedCheckedAt, created_at AS createdAt, updated_at AS updatedAt
+         FROM agent_session_outcomes WHERE project_id=? ORDER BY updated_at DESC, rowid DESC LIMIT ?`,
+      )
+      .all(projectId, limit) as (Omit<SessionOutcome, 'stalled' | 'merged'> & {
+      stalled: number;
+      merged: number;
+    })[];
+    return rows.map((row) => ({ ...row, stalled: row.stalled === 1, merged: row.merged === 1 }));
+  }
+  /** Per-agent totals over every outcome row of a project, most tasks first. */
+  agentOutcomes(projectId: string): AgentOutcomeSummary[] {
+    const rows = this.sql
+      .prepare(
+        `SELECT agent_id AS agentId, MAX(agent_name) AS name, COUNT(*) AS tasks,
+           COALESCE(SUM(outcome='accepted'), 0) AS accepted, COALESCE(SUM(escalated), 0) AS escalated,
+           COALESCE(SUM(status='cancelled'), 0) AS cancelled
+         FROM agent_task_outcomes WHERE project_id=? AND agent_id IS NOT NULL
+         GROUP BY agent_id ORDER BY tasks DESC, name`,
+      )
+      .all(projectId) as Omit<AgentOutcomeSummary, 'acceptanceRate'>[];
+    return rows.map((row) => ({
+      ...row,
+      acceptanceRate:
+        row.tasks - row.cancelled > 0 ? row.accepted / (row.tasks - row.cancelled) : null,
+    }));
+  }
+  /**
+   * The most recent sessions of a project whose integration branch is not yet known to be
+   * merged, leaving out any checked since `checkedBefore`.
+   */
+  unmergedSessions(
+    projectId: string,
+    limit: number,
+    checkedBefore: string,
+  ): { coordinatorSessionId: string; integrationHead: string | null }[] {
+    return this.sql
+      .prepare(
+        `SELECT coordinator_session_id AS coordinatorSessionId, integration_head AS integrationHead
+         FROM agent_session_outcomes
+         WHERE project_id=? AND merged=0 AND (merged_checked_at IS NULL OR merged_checked_at < ?)
+         ORDER BY updated_at DESC, rowid DESC LIMIT ?`,
+      )
+      .all(projectId, checkedBefore, limit) as {
+      coordinatorSessionId: string;
+      integrationHead: string | null;
+    }[];
+  }
+  /** Records a read-only merge check; `merged` only ever moves from false to true. */
+  recordMergeCheck(coordinatorId: string, merged: boolean) {
+    this.sql
+      .prepare(
+        'UPDATE agent_session_outcomes SET merged=MAX(merged, ?), merged_checked_at=? WHERE coordinator_session_id=?',
+      )
+      .run(merged ? 1 : 0, this.timestamp(), coordinatorId);
+  }
+
   /** The person's message resumes a paused session and restarts the count. */
   resumePlan(coordinatorSessionId: string) {
     this.sql
@@ -821,6 +1524,16 @@ export class OrchestrationStore {
       openQuestion: question && !FINAL_TASK_STATUSES.includes(row.status) ? question : null,
     };
   }
+  /** The IDs of every task run by a project's coordinator sessions. */
+  taskIdsOfProject(projectId: string): string[] {
+    return (
+      this.sql
+        .prepare(
+          `SELECT t.id FROM agent_tasks t JOIN sessions s ON s.id=t.coordinator_session_id WHERE s.project_id=? AND ${OrchestrationStore.NOT_EVAL}`,
+        )
+        .all(projectId) as { id: string }[]
+    ).map((row) => row.id);
+  }
   tasks(coordinatorSessionId?: string): AgentTask[] {
     const rows = (
       coordinatorSessionId
@@ -829,7 +1542,11 @@ export class OrchestrationStore {
               `SELECT ${taskColumns} FROM agent_tasks t WHERE t.coordinator_session_id=? ORDER BY t.rowid`,
             )
             .all(coordinatorSessionId)
-        : this.sql.prepare(`SELECT ${taskColumns} FROM agent_tasks t ORDER BY t.rowid`).all()
+        : this.sql
+            .prepare(
+              `SELECT ${taskColumns} FROM agent_tasks t WHERE ${OrchestrationStore.NOT_EVAL} ORDER BY t.rowid`,
+            )
+            .all()
     ) as TaskRow[];
     return rows.map((row) => this.hydrate(row));
   }
@@ -1060,7 +1777,7 @@ export class OrchestrationStore {
       this.sql
         .prepare(
           `UPDATE agent_tasks SET worker_session_id=?, attempt=attempt+1, status='queued', outcome=NULL, summary=NULL,
-             files='[]', criteria_results='[]', turns=0, revisions=0, cancel_requested=0, reported_at=NULL, updated_at=?
+             files='[]', criteria_results='[]', turns=0, revisions=0, cancel_requested=0, reported_at=NULL, check_result=NULL, updated_at=?
            WHERE id=?`,
         )
         .run(sessionId, now, task.id);
@@ -1124,6 +1841,7 @@ export class OrchestrationStore {
           taskId,
         );
       this.activity(`agent.task.${status}`, { taskId });
+      if (FINAL_TASK_STATUSES.includes(status)) this.recordOutcome(taskId);
       return this.task(taskId);
     });
   }
@@ -1174,6 +1892,7 @@ export class OrchestrationStore {
         ).changes;
       if (!changed) throw new WorkspaceError(409, 'This task has already been reported or closed');
       this.activity(`agent.task.${status}`, { taskId, outcome: values.outcome });
+      if (status === 'completed') this.recordOutcome(taskId);
       return this.task(taskId);
     });
   }
@@ -1196,6 +1915,7 @@ export class OrchestrationStore {
           .prepare("UPDATE agent_tasks SET status='completed', updated_at=? WHERE id=?")
           .run(now, taskId);
         this.activity('agent.task.completed', { taskId, outcome: task.outcome });
+        this.recordOutcome(taskId);
       } else if (task.revisions >= maxRevisions) {
         this.sql
           .prepare(
@@ -1210,6 +1930,7 @@ export class OrchestrationStore {
             taskId,
           );
         this.activity('agent.task.failed', { taskId });
+        this.recordOutcome(taskId, 'revision_limit');
       } else {
         // Queued until the notes reach the worker as its next turn.
         this.sql
@@ -1391,6 +2112,14 @@ export class OrchestrationStore {
           body: 'The engine restarted while this task was running. Nothing restarts automatically.',
         });
       }
+      // A review pass runs in the engine only, so none survives a restart.
+      this.failRunningReviewPasses();
+      // An eval run is driven by the engine, so none survives a restart; Resume requeues it.
+      this.sql
+        .prepare(
+          "UPDATE eval_runs SET status='interrupted', ended_at=? WHERE status IN ('queued','running')",
+        )
+        .run(this.timestamp());
     });
   }
 }

@@ -211,6 +211,27 @@
       "when": 1792843200029,
       "tag": "0030_project_setup_command",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1792843200030,
+      "tag": "0031_outcomes",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "6",
+      "when": 1792843200031,
+      "tag": "0032_review_passes",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1792843200032,
+      "tag": "0033_evals",
+      "breakpoints": true
     }
   ]
 }

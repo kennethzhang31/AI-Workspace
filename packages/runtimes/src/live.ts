@@ -66,6 +66,13 @@ export interface LiveTool {
  */
 export interface LiveRestrictions {
   readOnly: boolean;
+  /**
+   * The runtime's own tools are switched off where it can: Claude Code gets only the workspace
+   * tools it is handed, and no MCP servers from its settings. Codex gets no MCP servers, connectors or
+   * web search, but cannot drop its shell or file tools, so it keeps its read-only, network-less
+   * sandbox (which can still read files). Engine-hosted sessions only.
+   */
+  noNativeTools?: boolean;
 }
 export interface LiveTurnOptions {
   cwd: string;

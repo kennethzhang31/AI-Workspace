@@ -1503,8 +1503,133 @@
   margin-top: 8px;
 }
 
+/* Outcomes on the Team page: reuses the memory section's width and list rhythm. */
+.pt-outcomes-scroll {
+  overflow-x: auto;
+  margin: 8px 0;
+}
+.pt-outcomes table {
+  border-collapse: collapse;
+  width: 100%;
+}
+.pt-outcomes caption {
+  text-align: left;
+  padding-bottom: 4px;
+}
+.pt-outcomes th,
+.pt-outcomes td {
+  border-top: 1px solid var(--border);
+  padding: 8px 12px 8px 0;
+  text-align: left;
+  white-space: nowrap;
+}
+.pt-outcomes thead th {
+  font-weight: 600;
+}
+.pt-outcomes tbody th {
+  font-weight: 400;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Evals on the Team page: the case table reuses Outcomes; the editor is a plain side panel. */
+.pt-eval-open {
+  background: none;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 0;
+  text-align: left;
+  text-decoration: underline;
+}
+.pt-eval-editor {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-top: 12px;
+  padding: 12px;
+}
+.pt-eval-field {
+  display: block;
+  margin-top: 8px;
+}
+.pt-eval-editor input,
+.pt-eval-editor select,
+.pt-eval-editor textarea {
+  display: block;
+  margin-top: 4px;
+  width: 100%;
+}
+.pt-eval-editor h3 {
+  margin: 0;
+}
+.pt-eval-validation {
+  border-top: 1px solid var(--border);
+  margin-top: 12px;
+  padding-top: 8px;
+}
+
+/* Eval run grid: one cell per trial, the result as a word (colour is never the only cue). */
+.pt-eval-cell {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 2px 8px;
+}
+.pt-eval-pass {
+  border-color: var(--success, currentColor);
+}
+.pt-eval-fail,
+.pt-eval-error {
+  border-style: dashed;
+}
+.pt-eval-tainted {
+  border-style: dotted;
+}
+.pt-eval-compare th,
+.pt-eval-compare td {
+  text-align: left;
+  padding-right: 12px;
+}
+
 /* Hover and selection clear the outline above; keyboard focus always gets it back. */
 .pt-caps:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+/* Review passes: the Team page controls and the Needs you item. */
+.pt-review {
+  border-top: 1px solid var(--border);
+  margin-top: 16px;
+  padding-top: 12px;
+}
+.pt-review h3 {
+  font-size: 1rem;
+  margin: 0 0 4px;
+}
+.pt-review-schedule {
+  display: block;
+  margin-top: 8px;
+}
+.review-proposal {
+  border-top: 1px solid var(--border);
+  margin-top: 12px;
+  padding-top: 12px;
+}
+.review-old {
+  background: var(--surface-sunken, transparent);
+  border-left: 3px solid var(--border);
+  margin: 4px 0 8px;
+  padding: 4px 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-decoration: line-through;
+  font-family: inherit;
+}
+.review-item .mono {
+  font-family: var(--mono);
 }

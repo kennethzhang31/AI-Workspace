@@ -30,6 +30,9 @@ import {
   WorkspaceError,
 } from '@ai-workspace/shared';
 import { type AgentHost, STOPPED_BEFORE_START } from './agent.js';
+import { createEvals } from './evals.js';
+import { createReview } from './review.js';
+import { REVIEW_VERDICT_RULE, reviewIntro } from './reviewer-brief.js';
 import type { Worktrees } from './worktrees.js';
 
 export interface OrchestratorOptions {
@@ -44,6 +47,11 @@ export interface OrchestratorOptions {
   setupTimeoutMs?: number;
   /** Delays before each retry of a wake whose turn failed; three tries by default. */
   retryDelaysMs?: number[];
+  /** The clock the nightly review schedule reads, and how often it checks; a test sets both. */
+  reviewClock?: () => Date;
+  reviewScheduleIntervalMs?: number;
+  /** Longest one eval trial's worker or reviewer may run; thirty minutes by default. */
+  evalTrialTimeoutMs?: number;
 }
 
 const short = (id: string) => id.slice(0, 8);
@@ -144,6 +152,13 @@ export function createOrchestrator(options: OrchestratorOptions) {
   const { store, host, worktrees } = options;
   const maxWaitMs = options.maxWaitMs ?? 10 * 60_000;
   const maxWaitSec = Math.floor(maxWaitMs / 1000);
+  const review = createReview({
+    store,
+    host,
+    now: options.reviewClock,
+    scheduleIntervalMs: options.reviewScheduleIntervalMs,
+  });
+  let stopSchedule: (() => void) | undefined;
   const specs = [...coordinatorToolSpecs(maxWaitSec), ...WORKER_TOOL_SPECS];
   const spec = (name: string): ToolSpec => {
     const found = specs.find((item) => item.name === name);
@@ -400,6 +415,8 @@ export function createOrchestrator(options: OrchestratorOptions) {
     }
   }
   async function wakeNow(coordinatorId: string) {
+    // An eval run's hidden coordinator never runs a turn: nothing wakes it, and no quota is spent.
+    if (store.evals.isEvalSession(coordinatorId)) return;
     const session = store.agent.session(coordinatorId);
     if (session.status !== 'idle' || host.running(coordinatorId)) return;
     // A wake turn already carries messages; its end wakes again for the rest.
@@ -1541,16 +1558,7 @@ export function createOrchestrator(options: OrchestratorOptions) {
         title: context.title,
       });
       const added = await newFiles(source.path, diff.untracked);
-      const quote = (text: string) => text.replace(/^/gm, '> ');
-      const intro = [
-        `Review the change below against its acceptance criteria. You see only what the implementer produced; judge it on the diff and the code, not on its claims.`,
-        `Task: ${task.title}`,
-        task.spec,
-        ...(task.check ? [`Its check command: ${task.check}`] : []),
-        `Implementer's evidence, quoted; verify it rather than trust it:\n${task.criteriaResults
-          .map((result, index) => `${index + 1}. ${quote(result.evidence).slice(2)}`)
-          .join('\n')}`,
-      ].join('\n\n');
+      const intro = reviewIntro(task);
       const change = reviewChange({
         base: source.baseRevision.slice(0, 12),
         stat: diff.stat,
@@ -1570,7 +1578,7 @@ export function createOrchestrator(options: OrchestratorOptions) {
           intro,
           change.diff,
           ...(change.added ? [`New files:\n${change.added}`] : []),
-          'Report met only for a criterion the diff shows is met. Outcome "succeeded" means every criterion passes; otherwise report "failed" with what is missing.',
+          REVIEW_VERDICT_RULE,
         ].join('\n\n'),
         criteria: task.criteria,
         caps: snapshot,
@@ -1970,16 +1978,33 @@ export function createOrchestrator(options: OrchestratorOptions) {
         task,
         `Merging into the integration branch ${integration.branch} conflicts in: ${conflicts.join(', ')}.`,
       );
-    if (!task.check) return { merged: true, note: '' };
+    // The outcome log notes the branch head once work has landed on it (and stays).
+    const landed = async () => {
+      const head = await worktrees.head(integration);
+      if (head !== integration.baseRevision)
+        store.orchestration.recordIntegrationHead(task.coordinatorSessionId, head);
+    };
+    if (!task.check) {
+      store.orchestration.setCheckResult(task.id, 'none');
+      await landed();
+      return { merged: true, note: '' };
+    }
     // The check comes from the coordinator; with Ask, the person has not allowed unattended commands.
-    if (snapshotOf(task.coordinatorSessionId).permission !== 'auto')
+    if (snapshotOf(task.coordinatorSessionId).permission !== 'auto') {
+      store.orchestration.setCheckResult(task.id, 'not_run');
+      await landed();
       return {
         merged: true,
         note: ' The engine did not run the check: the team permission is Ask.',
       };
+    }
     await ensureIntegrationSetup(task.coordinatorSessionId, integration);
     const result = await worktrees.run(integration, task.check);
-    if (result.passed) return { merged: true, note: ' The check passed after the merge.' };
+    store.orchestration.setCheckResult(task.id, result.passed ? 'passed' : 'failed');
+    if (result.passed) {
+      await landed();
+      return { merged: true, note: ' The check passed after the merge.' };
+    }
     await worktrees.reset(integration, before);
     return handBack(
       task,
@@ -2151,8 +2176,13 @@ export function createOrchestrator(options: OrchestratorOptions) {
         const session = store.agent.session(sessionId);
         const context = store.agent.context(sessionId);
         const task = store.orchestration.taskForWorker(sessionId);
-        const repository = await worktrees.repository(context.directory);
-        const found = await readRepositoryInstructions([context.directory, repository?.toplevel]);
+        // An eval trial reads the instructions from its own clean copy (the case's base commit),
+        // not from the project's current files.
+        const source = store.evals.isEvalSession(sessionId)
+          ? (session.worktree?.path ?? context.directory)
+          : context.directory;
+        const repository = await worktrees.repository(source);
+        const found = await readRepositoryInstructions([source, repository?.toplevel]);
         if (!found) return { line: '' };
         const name = basename(found.file);
         const pointer = {
@@ -2200,6 +2230,41 @@ export function createOrchestrator(options: OrchestratorOptions) {
     workerRepos.set(sessionId, decided);
     return decided;
   }
+  /** Releases the in-memory waits of deleted coordinators; their tasks are gone with them. */
+  function forgetSessions(sessionIds: string[]) {
+    for (const sessionId of sessionIds) {
+      wakeWaiters(sessionId);
+      waiters.delete(sessionId);
+      integrations.delete(sessionId);
+      clearRetry(sessionId);
+      wakeCarried.delete(sessionId);
+      downCarried.delete(sessionId);
+      integrationSetups.delete(sessionId);
+      workerRepos.delete(sessionId);
+      repoLines.delete(sessionId);
+      for (const setup of setups.values())
+        if (setup.coordinatorId === sessionId) setup.controller.abort();
+    }
+  }
+  const evals = createEvals({
+    forget: forgetSessions,
+    store,
+    host,
+    worktrees,
+    startingState,
+    // The brief and the instruction parts of a real worker, so a trial differs from a real task
+    // only in where it runs and what the agent prompt says.
+    brief,
+    async instructionParts(sessionId) {
+      return {
+        repository: (await workerRepository(sessionId)).section,
+        note: workerNote(sessionId),
+        guide: roleGuide(sessionId),
+      };
+    },
+    setupTimeoutMs: options.setupTimeoutMs,
+    trialTimeoutMs: options.evalTrialTimeoutMs,
+  });
   host.setHooks({
     maxWaitSec,
     handover(sessionId) {
@@ -2207,8 +2272,16 @@ export function createOrchestrator(options: OrchestratorOptions) {
         ? rebuildRecord(sessionId)
         : undefined;
     },
+    isolated: review.isolated,
+    unattended: (id) => store.evals.isEvalSession(id),
+    evalTurn: evals.waitingOn,
     tools(sessionId) {
       const session = store.agent.session(sessionId);
+      const trial = evals.tools(sessionId);
+      if (trial) return trial;
+      // A review agent is a worker-role session with no task: it gets the review tools only.
+      const reviewing = review.tools(sessionId);
+      if (reviewing) return reviewing;
       if (session.role === 'coordinator') return coordinatorTools(sessionId);
       if (session.role !== 'worker') return undefined;
       const task = store.orchestration.taskForWorker(sessionId);
@@ -2240,6 +2313,8 @@ export function createOrchestrator(options: OrchestratorOptions) {
       }
     },
     turnEnded(sessionId, outcome, error) {
+      if (review.turnEnded(sessionId, outcome, error)) return;
+      if (evals.turnEnded(sessionId, outcome, error)) return;
       const before = pauseBeforeTurn.get(sessionId);
       pauseBeforeTurn.delete(sessionId);
       const session = store.agent.session(sessionId);
@@ -2334,6 +2409,18 @@ export function createOrchestrator(options: OrchestratorOptions) {
   });
 
   return {
+    review,
+    evals,
+    /** Starts the opt-in nightly review check; the first one runs after the interval, not now. */
+    startReviewSchedule() {
+      stopSchedule?.();
+      stopSchedule = review.startSchedule();
+    },
+    /** Stops the schedule's timer. */
+    close() {
+      stopSchedule?.();
+      stopSchedule = undefined;
+    },
     /**
      * After an engine restart, wakes coordinators whose workers finished or asked something
      * while nobody was listening. Runner-hosted workers kept working through the restart.
@@ -2347,22 +2434,7 @@ export function createOrchestrator(options: OrchestratorOptions) {
     busy(sessionIds: string[]): boolean {
       return sessionIds.some((id) => background.has(id));
     },
-    /** Releases the in-memory waits of deleted coordinators; their tasks are gone with them. */
-    forget(sessionIds: string[]) {
-      for (const sessionId of sessionIds) {
-        wakeWaiters(sessionId);
-        waiters.delete(sessionId);
-        integrations.delete(sessionId);
-        clearRetry(sessionId);
-        wakeCarried.delete(sessionId);
-        downCarried.delete(sessionId);
-        integrationSetups.delete(sessionId);
-        workerRepos.delete(sessionId);
-        repoLines.delete(sessionId);
-        for (const setup of setups.values())
-          if (setup.coordinatorId === sessionId) setup.controller.abort();
-      }
-    },
+    forget: forgetSessions,
     /** Starts a coordinated session from the project's settings, narrowed by `input`. */
     /** The prompt a new coordinated session would start with, for the team editor's preview. */
     async coordinatorPrompt(projectId: string) {
@@ -2574,6 +2646,8 @@ export function createOrchestrator(options: OrchestratorOptions) {
         .filter(
           (note) =>
             note.status === 'pending' &&
+            // A review pass's additions come grouped under its own item below.
+            !note.reviewPassId &&
             (scope.projectId || (note.sessionId && coordinators.has(note.sessionId))),
         )
         .map((memory) => ({
@@ -2582,7 +2656,17 @@ export function createOrchestrator(options: OrchestratorOptions) {
           sessionTitle: coordinators.get(memory.sessionId ?? '') ?? 'Session',
           memory,
         }));
-      return [...approvals, ...questions, ...stalled, ...memories];
+      const reviews: NeedsYouItem[] = scope.projectId
+        ? review.pendingByPass(projectId).map(({ pass, proposals, memories: added }) => ({
+            kind: 'review' as const,
+            sessionId: pass.sessionId ?? '',
+            sessionTitle: 'Review pass',
+            pass,
+            proposals,
+            memories: added,
+          }))
+        : [];
+      return [...approvals, ...questions, ...stalled, ...memories, ...reviews];
     },
   };
 }

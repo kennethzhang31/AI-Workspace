@@ -11,8 +11,10 @@ import {
   MAX_BODY_BYTES,
   mailOlderInput,
   mailSearchInput,
+  type ProjectOutcomes,
   projectMemoryInput,
   rejectForbiddenJsonKeys,
+  reviewDecisionInput,
   runnerMessageInput,
   sessionDeleteInput,
   skillIdSchema,
@@ -41,6 +43,10 @@ import {
   type SkillEnvironment,
 } from './skills.js';
 import { createWorktrees, type Worktrees } from './worktrees.js';
+
+/** How many sessions one outcomes view checks for a merge, and how soon one is checked again. */
+const MERGE_CHECKS = 20;
+const MERGE_RECHECK_MS = 60_000;
 
 export interface EngineOptions {
   /** Separate private control role. Never send this credential to a browser or runtime. */
@@ -470,6 +476,8 @@ export function createApp(options: EngineOptions) {
     const body = input(c);
     if (!body || typeof body !== 'object' || Object.keys(body).length)
       throw new WorkspaceError(400, 'Expected an empty JSON object');
+    if (store.evals.isEvalSession(sessionId))
+      throw new WorkspaceError(409, 'This is an evaluation session; it cannot be changed');
     const session = store.agent.session(sessionId);
     if (session.worktree) throw new WorkspaceError(409, 'This session already has a worktree');
     if (session.threadId || session.status !== 'idle')
@@ -634,6 +642,191 @@ export function createApp(options: EngineOptions) {
     input(c);
     store.orchestration.deleteMemory(c.req.param('id'), c.req.param('memoryId'));
     return c.json({ deleted: true });
+  });
+  /** Rejects a pending proposal but keeps it, as a signal for the review pass. */
+  app.post('/api/v1/projects/:id/memories/:memoryId/reject', (c) => {
+    input(c);
+    const rejected = store.orchestration.rejectMemory(c.req.param('id'), c.req.param('memoryId'));
+    if (!rejected)
+      throw new WorkspaceError(409, 'Only a proposal waiting for review can be rejected');
+    return c.json({ rejected: true });
+  });
+  /** Review passes: an agent reads recent outcomes and proposes changes; nothing applies unseen. */
+  app.post('/api/v1/projects/:id/review-passes', async (c) =>
+    c.json({ pass: await orchestrator.review.start(c.req.param('id'), input(c)) }, 201),
+  );
+  app.get('/api/v1/projects/:id/review-passes', (c) =>
+    c.json({ passes: orchestrator.review.passes(store.project(c.req.param('id')).id) }),
+  );
+  app.post('/api/v1/projects/:id/review-passes/:passId/cancel', (c) => {
+    input(c);
+    return c.json({ pass: orchestrator.review.cancel(c.req.param('id'), c.req.param('passId')) });
+  });
+  /** A decided proposal's gate runs are stopped: nobody is waiting for their verdict. */
+  const decided = <T>(c: { req: { param: (name: string) => string } }, decide: () => T): T => {
+    try {
+      return decide();
+    } finally {
+      try {
+        orchestrator.evals.stopGate(c.req.param('id'), c.req.param('proposalId'));
+      } catch {
+        /* No such proposal: the decision itself already said so. */
+      }
+    }
+  };
+  app.post('/api/v1/projects/:id/review-proposals/:proposalId/accept', (c) =>
+    c.json({
+      proposal: decided(c, () =>
+        orchestrator.review.accept(
+          c.req.param('id'),
+          c.req.param('proposalId'),
+          reviewDecisionInput.parse(input(c)),
+          library,
+        ),
+      ),
+    }),
+  );
+  app.post('/api/v1/projects/:id/review-proposals/:proposalId/reject', (c) => {
+    input(c);
+    decided(c, () => orchestrator.review.reject(c.req.param('id'), c.req.param('proposalId')));
+    return c.json({ rejected: true });
+  });
+  /**
+   * The eval suite: cases frozen from the project's own tasks. Capture, edits and Validate use
+   * no model; Validate runs the case's check, so it needs the team permission Auto.
+   */
+  app.get('/api/v1/projects/:id/eval-cases', (c) =>
+    c.json({ cases: orchestrator.evals.cases(store.project(c.req.param('id')).id) }),
+  );
+  app.post('/api/v1/projects/:id/eval-cases', async (c) =>
+    c.json({ case: await orchestrator.evals.capture(c.req.param('id'), input(c)) }, 201),
+  );
+  app.post('/api/v1/projects/:id/eval-cases/:caseId', (c) =>
+    c.json({
+      case: orchestrator.evals.update(c.req.param('id'), c.req.param('caseId'), input(c)),
+    }),
+  );
+  app.post('/api/v1/projects/:id/eval-cases/:caseId/status', (c) =>
+    c.json({
+      case: orchestrator.evals.setStatus(c.req.param('id'), c.req.param('caseId'), input(c)),
+    }),
+  );
+  app.post('/api/v1/projects/:id/eval-cases/:caseId/validate', async (c) => {
+    input(c);
+    return c.json({
+      case: await orchestrator.evals.validate(c.req.param('id'), c.req.param('caseId')),
+    });
+  });
+  /**
+   * Eval runs: the suite replayed in clean copies. A run needs the team permission Auto, starts
+   * only when asked and is refused while another run or a review pass is going.
+   */
+  const evalProject = (c: Context<Env>) => store.project(c.req.param('id') as string).id;
+  app.get('/api/v1/projects/:id/eval-runs', (c) =>
+    c.json(orchestrator.evals.runList(evalProject(c))),
+  );
+  app.post('/api/v1/projects/:id/eval-runs/estimate', (c) =>
+    c.json(orchestrator.evals.estimate(evalProject(c), input(c))),
+  );
+  app.post('/api/v1/projects/:id/eval-runs', (c) =>
+    c.json({ run: orchestrator.evals.startRun(evalProject(c), input(c)) }, 201),
+  );
+  app.get('/api/v1/projects/:id/eval-runs/:runId', (c) =>
+    c.json(orchestrator.evals.runView(evalProject(c), c.req.param('runId') as string)),
+  );
+  app.get('/api/v1/projects/:id/eval-runs/:runId/trials/:trialId', (c) =>
+    c.json({
+      trial: orchestrator.evals.trialView(
+        evalProject(c),
+        c.req.param('runId') as string,
+        c.req.param('trialId') as string,
+      ),
+    }),
+  );
+  app.post('/api/v1/projects/:id/eval-runs/:runId/stop', (c) => {
+    input(c);
+    return c.json({
+      run: orchestrator.evals.stopRun(evalProject(c), c.req.param('runId') as string),
+    });
+  });
+  app.post('/api/v1/projects/:id/eval-runs/:runId/resume', (c) => {
+    input(c);
+    return c.json({
+      run: orchestrator.evals.resumeRun(evalProject(c), c.req.param('runId') as string),
+    });
+  });
+  app.post('/api/v1/projects/:id/eval-runs/:runId/delete', async (c) => {
+    input(c);
+    await orchestrator.evals.deleteRun(evalProject(c), c.req.param('runId') as string);
+    return c.json({ deleted: true });
+  });
+  /** The gate: an agent proposal run against the suite, baseline then candidate. */
+  app.get('/api/v1/projects/:id/review-proposals/:proposalId/gate', (c) =>
+    c.json({
+      gate: orchestrator.evals.gateState(evalProject(c), c.req.param('proposalId') as string),
+    }),
+  );
+  app.post('/api/v1/projects/:id/review-proposals/:proposalId/evaluate/estimate', (c) =>
+    c.json(
+      orchestrator.evals.gateEstimate(
+        evalProject(c),
+        c.req.param('proposalId') as string,
+        input(c),
+      ),
+    ),
+  );
+  app.post('/api/v1/projects/:id/review-proposals/:proposalId/evaluate', (c) =>
+    c.json(
+      {
+        gate: orchestrator.evals.startGate(
+          evalProject(c),
+          c.req.param('proposalId') as string,
+          input(c),
+        ),
+      },
+      201,
+    ),
+  );
+  /**
+   * What the project's sessions achieved. Sessions whose integration branch is not yet known
+   * to be merged are checked first, read-only, against the project's HEAD.
+   */
+  app.get('/api/v1/projects/:id/outcomes', async (c) => {
+    const project = store.project(c.req.param('id'));
+    const repository = project.path;
+    // The newest few only, and none checked in the last minute, so a busy page stays cheap.
+    const recheckBefore = new Date(Date.now() - MERGE_RECHECK_MS).toISOString();
+    for (const session of repository
+      ? store.orchestration.unmergedSessions(project.id, MERGE_CHECKS, recheckBefore)
+      : []) {
+      const id = session.coordinatorSessionId;
+      try {
+        let head = session.integrationHead;
+        const worktree = store.agent.session(id).worktree;
+        // The head moves while the session works, so read it while the worktree is there.
+        if (worktree?.status === 'active') {
+          const current = await worktrees.head(worktree);
+          if (current !== worktree.baseRevision && current !== head) {
+            // Viewing outcomes is not new activity for the review schedule.
+            store.orchestration.recordIntegrationHead(id, current, true);
+            head = current;
+          }
+        }
+        store.orchestration.recordMergeCheck(
+          id,
+          !!head && (await worktrees.isAncestor(repository as string, head, 'HEAD')),
+        );
+      } catch {
+        // Git cannot answer (a moved project, a pruned commit): leave the flag as it was, and
+        // try again after the pause.
+        store.orchestration.recordMergeCheck(id, false);
+      }
+    }
+    return c.json({
+      tasks: store.orchestration.taskOutcomes(project.id, 50),
+      sessions: store.orchestration.sessionOutcomes(project.id, 20),
+      agents: store.orchestration.agentOutcomes(project.id),
+    } satisfies ProjectOutcomes);
   });
   app.get('/api/v1/agent-teams', (c) => c.json({ teams: store.orchestration.teams() }));
   app.get('/api/v1/agent-teams/:id', (c) => c.json(store.orchestration.team(c.req.param('id'))));

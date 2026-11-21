@@ -12,6 +12,14 @@ import type {
   Appearance,
   Approval,
   CoordinatorGuidanceState,
+  EvalCase,
+  EvalCaseStatus,
+  EvalEstimate,
+  EvalGateDecision,
+  EvalRun,
+  EvalRunInput,
+  EvalTrial,
+  EvalTrialSummary,
   MailAccount,
   MailAccountInput,
   MailFolderRole,
@@ -23,6 +31,9 @@ import type {
   Project,
   ProjectAgentSettings,
   ProjectMemory,
+  ProjectOutcomes,
+  ReviewPass,
+  ReviewProposal,
   Run,
   Runtime,
   RuntimeModels,
@@ -115,6 +126,56 @@ export type MailFilter = {
   starred?: boolean;
   before?: string;
 };
+
+/** The fields of a case the person can edit; anything left out stays. */
+export type EvalCaseEdit = Partial<
+  Pick<
+    EvalCase,
+    | 'title'
+    | 'notes'
+    | 'kind'
+    | 'prompt'
+    | 'criteria'
+    | 'checkCommand'
+    | 'paths'
+    | 'setupCommand'
+    | 'referenceRevision'
+  >
+>;
+
+/** What a run would use, from the estimate routes. */
+export interface EvalPlan {
+  estimate: EvalEstimate;
+  k: number;
+  budget: EvalRun['budget'];
+  cases: { id: string; title: string; kind: EvalCase['kind'] }[];
+}
+export interface EvalRunView {
+  run: EvalRun;
+  trials: EvalTrialSummary[];
+  cases: { id: string; title: string; kind: EvalCase['kind']; checked: boolean }[];
+}
+/** A proposal's gate as the Needs you card shows it. */
+export interface EvalGateState {
+  verdict: EvalGateDecision['verdict'] | null;
+  baseline: EvalRun;
+  candidate: EvalRun;
+  baselineReused: boolean;
+  baselineTrials: EvalTrialSummary[];
+  candidateTrials: EvalTrialSummary[];
+  cases: { id: string; title: string; kind: EvalCase['kind']; checked: boolean }[];
+  evidenceCases: { id: string; title: string }[];
+  replacement: string | null;
+  decision: EvalGateDecision | null;
+  costNote: string | null;
+  active: boolean;
+}
+export interface EvalGatePlan extends EvalPlan {
+  baselineReused: boolean;
+  evidenceCases: { id: string; title: string }[];
+  /** Cases with no check command: not run in the gate and not counted. */
+  unscoredCases?: { id: string; title: string }[];
+}
 
 export function createApi() {
   async function request<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
@@ -546,6 +607,130 @@ export function createApi() {
       request<ProjectMemory>(
         `projects/${encodeURIComponent(projectId)}/memories${id ? `/${encodeURIComponent(id)}` : ''}`,
         { body },
+      ),
+    /** Rejects a proposal but keeps it as a signal; deleting a note still goes by `deleteMemory`. */
+    rejectMemory: (projectId: string, id: string) =>
+      request<{ rejected: true }>(
+        `projects/${encodeURIComponent(projectId)}/memories/${encodeURIComponent(id)}/reject`,
+        {},
+      ),
+    outcomes: (projectId: string, signal?: AbortSignal) =>
+      request<ProjectOutcomes>(
+        `projects/${encodeURIComponent(projectId)}/outcomes`,
+        undefined,
+        signal,
+      ),
+    evalCases: (projectId: string, signal?: AbortSignal) =>
+      request<{ cases: EvalCase[] }>(
+        `projects/${encodeURIComponent(projectId)}/eval-cases`,
+        undefined,
+        signal,
+      ),
+    /** Freezes an Outcomes task as a draft case; nothing runs. */
+    captureEvalCase: (projectId: string, taskId: string) =>
+      request<{ case: EvalCase }>(`projects/${encodeURIComponent(projectId)}/eval-cases`, {
+        taskId,
+      }),
+    updateEvalCase: (projectId: string, id: string, body: EvalCaseEdit) =>
+      request<{ case: EvalCase }>(
+        `projects/${encodeURIComponent(projectId)}/eval-cases/${encodeURIComponent(id)}`,
+        body,
+      ),
+    setEvalCaseStatus: (projectId: string, id: string, status: EvalCaseStatus) =>
+      request<{ case: EvalCase }>(
+        `projects/${encodeURIComponent(projectId)}/eval-cases/${encodeURIComponent(id)}/status`,
+        { status },
+      ),
+    /** Runs the case's check on its base (and reference) in a clean copy; no model runs. */
+    validateEvalCase: (projectId: string, id: string) =>
+      request<{ case: EvalCase }>(
+        `projects/${encodeURIComponent(projectId)}/eval-cases/${encodeURIComponent(id)}/validate`,
+        {},
+      ),
+    evalRuns: (projectId: string, signal?: AbortSignal) =>
+      request<{ runs: EvalRun[]; graduations: string[] }>(
+        `projects/${encodeURIComponent(projectId)}/eval-runs`,
+        undefined,
+        signal,
+      ),
+    /** The cases and token estimate a run would use; nothing starts. */
+    estimateEvalRun: (projectId: string, body: EvalRunInput) =>
+      request<EvalPlan>(`projects/${encodeURIComponent(projectId)}/eval-runs/estimate`, body),
+    startEvalRun: (projectId: string, body: EvalRunInput) =>
+      request<{ run: EvalRun }>(`projects/${encodeURIComponent(projectId)}/eval-runs`, body),
+    evalRun: (projectId: string, runId: string, signal?: AbortSignal) =>
+      request<EvalRunView>(
+        `projects/${encodeURIComponent(projectId)}/eval-runs/${encodeURIComponent(runId)}`,
+        undefined,
+        signal,
+      ),
+    evalTrial: (projectId: string, runId: string, trialId: string, signal?: AbortSignal) =>
+      request<{ trial: EvalTrial }>(
+        `projects/${encodeURIComponent(projectId)}/eval-runs/${encodeURIComponent(runId)}/trials/${encodeURIComponent(trialId)}`,
+        undefined,
+        signal,
+      ),
+    stopEvalRun: (projectId: string, runId: string) =>
+      request<{ run: EvalRun }>(
+        `projects/${encodeURIComponent(projectId)}/eval-runs/${encodeURIComponent(runId)}/stop`,
+        {},
+      ),
+    resumeEvalRun: (projectId: string, runId: string) =>
+      request<{ run: EvalRun }>(
+        `projects/${encodeURIComponent(projectId)}/eval-runs/${encodeURIComponent(runId)}/resume`,
+        {},
+      ),
+    deleteEvalRun: (projectId: string, runId: string) =>
+      request<{ deleted: true }>(
+        `projects/${encodeURIComponent(projectId)}/eval-runs/${encodeURIComponent(runId)}/delete`,
+        {},
+      ),
+    /** The gate of an agent proposal; null before Evaluate has been started. */
+    proposalGate: (projectId: string, proposalId: string, signal?: AbortSignal) =>
+      request<{ gate: EvalGateState | null }>(
+        `projects/${encodeURIComponent(projectId)}/review-proposals/${encodeURIComponent(proposalId)}/gate`,
+        undefined,
+        signal,
+      ),
+    estimateGate: (projectId: string, proposalId: string, body: Record<string, unknown> = {}) =>
+      request<EvalGatePlan>(
+        `projects/${encodeURIComponent(projectId)}/review-proposals/${encodeURIComponent(proposalId)}/evaluate/estimate`,
+        body,
+      ),
+    startGate: (projectId: string, proposalId: string, body: Record<string, unknown> = {}) =>
+      request<{ gate: EvalGateState }>(
+        `projects/${encodeURIComponent(projectId)}/review-proposals/${encodeURIComponent(proposalId)}/evaluate`,
+        body,
+      ),
+    reviewPasses: (projectId: string, signal?: AbortSignal) =>
+      request<{ passes: ReviewPass[] }>(
+        `projects/${encodeURIComponent(projectId)}/review-passes`,
+        undefined,
+        signal,
+      ),
+    startReview: (
+      projectId: string,
+      body: { runtime: AgentRuntime; model: string; effort: string },
+    ) =>
+      request<{ pass: ReviewPass }>(
+        `projects/${encodeURIComponent(projectId)}/review-passes`,
+        body,
+      ),
+    cancelReview: (projectId: string, passId: string) =>
+      request<{ pass: ReviewPass }>(
+        `projects/${encodeURIComponent(projectId)}/review-passes/${encodeURIComponent(passId)}/cancel`,
+        {},
+      ),
+    /** Applies a proposal, with the replacement text edited when `newText` is given. */
+    acceptProposal: (projectId: string, id: string, newText?: string) =>
+      request<{ proposal: ReviewProposal }>(
+        `projects/${encodeURIComponent(projectId)}/review-proposals/${encodeURIComponent(id)}/accept`,
+        newText === undefined ? {} : { newText },
+      ),
+    rejectProposal: (projectId: string, id: string) =>
+      request<{ rejected: true }>(
+        `projects/${encodeURIComponent(projectId)}/review-proposals/${encodeURIComponent(id)}/reject`,
+        {},
       ),
     deleteMemory: (projectId: string, id: string) =>
       request<{ deleted: true }>(

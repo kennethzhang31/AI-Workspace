@@ -110,6 +110,9 @@ node tests/spikes/orchestration-claude.mjs --run --hold 600
 node tests/spikes/orchestration-codex.mjs --run --hold 600
 # Claude coordinator delegates one task to a Codex worker in a throwaway repository:
 node --import tsx tests/spikes/orchestration-smoke.mjs --run
+# Eval suite (M10): two cases at k 2, one Claude and one Codex agent, in clean one-commit
+# copies of a throwaway repository; checks isolation on the real runtimes (four worker turns):
+node --import tsx tests/spikes/evals-smoke.mjs --run
 ```
 
 All but the first spend plan quota and use the installed CLIs and SDK directly

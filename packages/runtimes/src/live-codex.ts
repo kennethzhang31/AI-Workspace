@@ -334,6 +334,21 @@ function describeItem(
   }
 }
 
+/**
+ * Thread config that turns off MCP servers, connectors (`apps`, `plugins`) and web search. The
+ * keys are from the app-server config schema (`web_search: "disabled"`, `mcp_servers.<name>.enabled`)
+ * and were checked against `mcpServerStatus/list` on a started thread.
+ */
+async function nativeToolsOff(connection: Rpc, cwd: string) {
+  const read = await connection.request('config/read', { includeLayers: false, cwd });
+  const servers = record(record(read.config).mcp_servers);
+  return {
+    web_search: 'disabled',
+    features: { apps: false, plugins: false, remote_plugin: false },
+    mcp_servers: Object.fromEntries(Object.keys(servers).map((name) => [name, { enabled: false }])),
+  };
+}
+
 export function codexDynamicTools(tools: LiveTool[]) {
   return tools.map((entry) => {
     const { $schema: _, ...inputSchema } = z.toJSONSchema(entry.input) as Record<string, unknown>;
@@ -625,6 +640,11 @@ export function createCodexLiveAgent(executable = 'codex'): LiveAgent {
           ? await requireCodexSkill(connection, options.cwd, options.skill, options.signal)
           : null;
         if (!loadedThread || loadedThread !== options.threadId) {
+          // Review agents get no MCP servers (the person's own, or connectors) and no web search.
+          // Codex has no switch for all MCP servers, so each configured one is disabled by name.
+          const isolation = options.restrictions?.noNativeTools
+            ? await nativeToolsOff(connection, options.cwd)
+            : {};
           const params = {
             cwd: options.cwd,
             approvalPolicy,
@@ -635,7 +655,7 @@ export function createCodexLiveAgent(executable = 'codex'): LiveAgent {
             ...(options.model ? { model: options.model } : {}),
             // No session delegates through the runtime. `features.multi_agent*` cannot remove
             // subagent tools the model enables; this can.
-            config: { agents: { enabled: false } },
+            config: { agents: { enabled: false }, ...isolation },
           };
           // Dynamic tools are fixed at thread start and persist across thread/resume.
           const started = options.threadId

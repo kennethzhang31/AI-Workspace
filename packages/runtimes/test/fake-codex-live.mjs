@@ -32,6 +32,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   }
   const { id, method, params } = message;
   if (method === 'initialize') send({ id, result: {} });
+  else if (method === 'config/read')
+    send({
+      id,
+      result: { config: { mcp_servers: JSON.parse(process.env.FAKE_CODEX_MCP ?? '{}') } },
+    });
   else if (method === 'model/list') {
     // Two pages, so callers must follow `nextCursor`.
     const pages = {

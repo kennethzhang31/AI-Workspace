@@ -69,11 +69,16 @@ const app = createApp({
 const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port });
 // Workers in runner units may have finished while the engine was down.
 orchestrator.resume();
+// Trial copies left by an engine restart are not used again.
+void orchestrator.evals.cleanup();
+// Opt-in nightly review passes: the first check is an hour from now, not at boot.
+orchestrator.startReviewSchedule();
 // Linked mail accounts sync in the background and watch their inboxes.
 mail.start();
 for (const signal of ['SIGINT', 'SIGTERM'] as const)
   process.once(signal, () => {
     server.close(() => {
+      orchestrator.close();
       agentLibrary.close();
       mail.stop();
       void agentHost.close().finally(() => {

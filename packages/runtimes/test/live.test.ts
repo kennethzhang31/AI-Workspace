@@ -35,6 +35,7 @@ describe('workspace tools on live sessions', () => {
     delete process.env.FAKE_CODEX_ARGS;
     delete process.env.FAKE_CODEX_LOG;
     delete process.env.FAKE_CODEX_USAGE;
+    delete process.env.FAKE_CODEX_MCP;
     await rm(directory, { recursive: true, force: true });
   });
   let turns = 0;
@@ -215,6 +216,27 @@ describe('workspace tools on live sessions', () => {
     expect(plain.log.find((m) => m.method === 'thread/start')?.params).toMatchObject({
       config: { agents: { enabled: false } },
     });
+  });
+
+  it('turns off MCP servers, connectors and web search for Codex review agents', async () => {
+    process.env.FAKE_CODEX_MCP = JSON.stringify({ mine: { command: 'x' }, other: { url: 'y' } });
+    const isolated = await turn({ restrictions: { readOnly: true, noNativeTools: true } });
+    expect(isolated.log.find((m) => m.method === 'thread/start')?.params).toMatchObject({
+      approvalPolicy: 'never',
+      config: {
+        agents: { enabled: false },
+        web_search: 'disabled',
+        features: { apps: false, plugins: false },
+        mcp_servers: { mine: { enabled: false }, other: { enabled: false } },
+      },
+    });
+    const plain = await turn({ restrictions: { readOnly: true } });
+    expect(plain.log.find((m) => m.method === 'thread/start')?.params).toMatchObject({
+      config: { agents: { enabled: false } },
+    });
+    expect(plain.log.find((m) => m.method === 'thread/start')?.params?.config).not.toHaveProperty(
+      'web_search',
+    );
   });
 
   it('builds Claude options: an in-process tool server, no delegation, no repository settings', () => {

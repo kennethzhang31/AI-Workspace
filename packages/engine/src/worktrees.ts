@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
-import { mkdir, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { mkdir, readlink, realpath, rm } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { type AgentDiff, type AgentWorktree, WorkspaceError } from '@ai-workspace/shared';
 
@@ -39,6 +39,19 @@ async function git(cwd: string, args: string[], maxBuffer = 1024 * 1024) {
   });
   return stdout;
 }
+/** Runs one process to its end; a non-zero exit or a signal rejects with its stderr. */
+function finish(child: ReturnType<typeof spawn>, label: string) {
+  return new Promise<void>((resolve, reject) => {
+    let stderr = '';
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr = `${stderr}${chunk.toString('utf8')}`.slice(-2000);
+    });
+    child.on('error', reject);
+    child.on('close', (code) =>
+      code === 0 ? resolve() : reject(new Error(`${label} failed: ${stderr.trim() || code}`)),
+    );
+  });
+}
 function quote(value: string) {
   return /^[\w./@:-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
 }
@@ -48,6 +61,73 @@ function bound(value: string) {
     text: Buffer.from(value).subarray(0, DIFF_BYTES).toString('utf8').replace(/�$/u, ''),
     truncated: true,
   };
+}
+
+/**
+ * One shell command with no input in its own process group, killed whole on timeout or abort;
+ * only the tail of its output is kept. Never throws.
+ */
+function shell(cwd: string, command: string, timeoutMs: number, signal?: AbortSignal) {
+  return new Promise<{
+    passed: boolean;
+    output: string;
+    timedOut: boolean;
+    cancelled: boolean;
+    code: number | null;
+  }>((resolve) => {
+    let output = '';
+    let timedOut = false;
+    const child = spawn('sh', ['-c', command], {
+      cwd,
+      env: environment(),
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const kill = () => {
+      try {
+        if (child.pid) process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        /* Already gone. */
+      }
+    };
+    const keep = (chunk: Buffer) => {
+      output = `${output}${chunk.toString('utf8')}`.slice(-CHECK_OUTPUT_CHARS * 2);
+    };
+    child.stdout?.on('data', keep);
+    child.stderr?.on('data', keep);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+    }, timeoutMs);
+    const stop = () => kill();
+    if (signal?.aborted) kill();
+    signal?.addEventListener('abort', stop, { once: true });
+    let finished = false;
+    const end = (code: number | null, extra = '') => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
+      resolve({
+        passed: code === 0 && !timedOut && !signal?.aborted,
+        output: `${output}${extra}`.slice(-CHECK_OUTPUT_CHARS),
+        timedOut,
+        cancelled: !!signal?.aborted,
+        code,
+      });
+    };
+    child.on('error', (error) => end(null, `\n${error.message}`));
+    // A process the command left running can hold the pipes open long after the shell
+    // exits, so the exit decides, with a short grace for the last output.
+    child.on('exit', (code) => {
+      setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        end(code);
+      }, 250).unref?.();
+    });
+    child.on('close', (code) => end(code));
+  });
 }
 
 /**
@@ -123,8 +203,189 @@ export function createWorktrees(root: string) {
         baseRevision: from ?? repository.head,
       };
     },
+    /** The full commit a revision names in the project's repository, or null. */
+    async resolve(directory: string, revision: string) {
+      try {
+        const repository = await this.repository(directory);
+        if (!repository) return null;
+        return (
+          await git(repository.toplevel, ['rev-parse', '--verify', `${revision}^{commit}`])
+        ).trim();
+      } catch {
+        return null;
+      }
+    },
+    /**
+     * The project's folder inside its repository ('' when it is the top level), the same prefix
+     * `create` applies to a worker's working directory.
+     */
+    async subdirectory(directory: string) {
+      const repository = await this.repository(directory);
+      if (!repository) return '';
+      const prefix = relative(repository.toplevel, await realpath(directory));
+      return prefix && !prefix.startsWith('..') && !isAbsolute(prefix) ? prefix : '';
+    },
+    /**
+     * Points `ref` at a commit, so it stays reachable after the branch that held it is deleted.
+     * Used for eval bases only, under refs/ai-workspace/evals/, never under refs/heads.
+     */
+    async pin(directory: string, ref: string, revision: string) {
+      if (!ref.startsWith('refs/ai-workspace/'))
+        throw new WorkspaceError(400, 'Only refs under refs/ai-workspace/ can be pinned');
+      const repository = await this.repository(directory);
+      if (!repository) throw new WorkspaceError(400, 'The project is not in a Git repository');
+      try {
+        await git(repository.toplevel, ['update-ref', ref, `${revision}^{commit}`]);
+      } catch {
+        throw new WorkspaceError(409, 'The base commit is gone from the repository');
+      }
+    },
+    /** Removes a pin made by `pin`; a missing ref is not an error. */
+    async unpin(directory: string, ref: string) {
+      if (!ref.startsWith('refs/ai-workspace/')) return;
+      const repository = await this.repository(directory);
+      if (repository) await git(repository.toplevel, ['update-ref', '-d', ref]).catch(() => {});
+    },
+    /**
+     * Marks untracked files intent-to-add, so a diff from the base shows their content too.
+     * For a standalone eval copy only: it writes that copy's index.
+     */
+    async trackNew(worktree: Omit<AgentWorktree, 'status'>) {
+      await git(await top(worktree.path), ['add', '-A', '-N']);
+    },
+    /**
+     * Records the copy's state as the base to grade from: everything not ignored, as a tree
+     * (nothing is committed). Run it after the setup command, so what setup wrote is not
+     * counted as the agent's change. For a standalone eval copy only: it writes that copy's index.
+     */
+    async markBase(worktree: Omit<AgentWorktree, 'status'>) {
+      const toplevel = await top(worktree.path);
+      await git(toplevel, ['add', '-A']);
+      return (await git(toplevel, ['write-tree'])).trim();
+    },
+    /**
+     * Refuses a standalone copy whose repository is not its own: a `.git` file or directory the
+     * trial replaced with a pointer at another repository would send every later git command
+     * (and the diff the grade reads) there. Throws unless git's directory and top level resolve
+     * inside `root`.
+     */
+    async confine(worktree: Omit<AgentWorktree, 'status'>, root: string) {
+      const inside = async (path: string) => {
+        const from = relative(await realpath(root), await realpath(path));
+        return !from.startsWith('..') && !isAbsolute(from);
+      };
+      let gitDir: string | undefined;
+      let toplevel: string | undefined;
+      try {
+        [gitDir, toplevel] = (
+          await git(worktree.path, ['rev-parse', '--absolute-git-dir', '--show-toplevel'])
+        )
+          .trim()
+          .split('\n');
+      } catch {
+        throw new WorkspaceError(409, 'The trial copy is no longer a Git repository');
+      }
+      if (!gitDir || !toplevel || !(await inside(gitDir)) || !(await inside(toplevel)))
+        throw new WorkspaceError(409, 'The trial copy points at a repository outside itself');
+    },
+    /**
+     * Tracked symbolic links in a standalone copy that lead outside `root` (the copy), as the
+     * link's path and target. A link the archive carried, or one the agent made, can read or
+     * write the project through it.
+     */
+    async escapingLinks(worktree: Omit<AgentWorktree, 'status'>, root: string) {
+      const toplevel = await top(worktree.path);
+      const listed = await git(toplevel, ['ls-files', '-s', '-z'], 16 * 1024 * 1024);
+      const base = await realpath(root);
+      const found: string[] = [];
+      for (const entry of listed.split('\0')) {
+        const match = /^120000 [0-9a-f]+ \d\t(.+)$/.exec(entry);
+        if (!match?.[1]) continue;
+        const link = join(toplevel, match[1]);
+        try {
+          const target = resolve(dirname(link), await readlink(link));
+          const real = await realpath(target).catch(() => target);
+          for (const path of [target, real]) {
+            const from = relative(base, path);
+            if (from.startsWith('..') || isAbsolute(from)) {
+              found.push(`${match[1]} -> ${target}`);
+              break;
+            }
+          }
+        } catch {
+          /* The link is gone. */
+        }
+      }
+      return found;
+    },
+    /**
+     * A standalone repository for one eval trial: the files of `revision` (read with `git
+     * archive`, so nothing is checked out in the project) in a new directory with its own
+     * `git init` and one root commit. It shares no object store, branch, remote or reflog with
+     * the project, which a `git worktree add` would. Files marked export-ignore are left out
+     * and submodules are empty, as `git archive` does. A project attached to a repository
+     * subdirectory works in the same subdirectory of the copy.
+     */
+    async standalone(
+      directory: string,
+      revision: string,
+      target: string,
+      subdirectory = '',
+    ): Promise<Omit<AgentWorktree, 'status'> & { root: string }> {
+      const repository = await this.repository(directory);
+      if (!repository) throw new WorkspaceError(400, 'The project is not in a Git repository');
+      await rm(target, { recursive: true, force: true });
+      await mkdir(target, { recursive: true, mode: 0o700 });
+      try {
+        const archive = spawn(
+          'git',
+          ['-C', repository.toplevel, 'archive', '--format=tar', revision],
+          { env: environment(), stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+        const unpack = spawn('tar', ['-x', '-C', target], { stdio: ['pipe', 'ignore', 'pipe'] });
+        archive.stdout?.pipe(unpack.stdin as NodeJS.WritableStream);
+        await Promise.all([finish(archive, 'git archive'), finish(unpack, 'tar')]);
+        await git(target, [...QUIET, 'init', '-q', '-b', 'main']);
+        await git(target, ['add', '-A', '-f']);
+        await git(target, [
+          ...QUIET,
+          'commit',
+          '-q',
+          '--no-verify',
+          '--allow-empty',
+          '-m',
+          'Eval base',
+        ]);
+      } catch (error) {
+        await rm(target, { recursive: true, force: true });
+        throw new WorkspaceError(
+          409,
+          `Could not build the clean copy: ${error instanceof Error ? error.message : 'unknown error'}`,
+        );
+      }
+      return {
+        root: target,
+        path: subdirectory ? join(target, subdirectory) : target,
+        branch: 'main',
+        baseRevision: (await git(target, ['rev-parse', 'HEAD'])).trim(),
+      };
+    },
     async head(worktree: Omit<AgentWorktree, 'status'>) {
       return (await git(worktree.path, ['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
+    },
+    /**
+     * Whether `ancestor` is reachable from `descendant` in the repository at `repo`. Read-only:
+     * nothing is checked out or written. Git answers 1 for "no"; any other failure (an unknown
+     * commit, not a repository) throws.
+     */
+    async isAncestor(repo: string, ancestor: string, descendant: string) {
+      try {
+        await git(repo, ['merge-base', '--is-ancestor', ancestor, descendant]);
+        return true;
+      } catch (error) {
+        if ((error as { code?: unknown }).code === 1) return false;
+        throw error;
+      }
     },
     /**
      * Commits everything in the worktree, concluding a merge in progress; returns HEAD. Nothing
@@ -178,34 +439,27 @@ export function createWorktrees(root: string) {
       await git(await top(worktree.path), ['reset', '-q', '--hard', revision]);
     },
     /**
-     * Runs a check command in the worktree with a time limit; returns whether it passed and the
-     * tail of its output. Only the engine's integration step calls this.
+     * Runs a check command in the worktree with a time limit (its process group is killed on
+     * timeout or when `signal` aborts); returns whether it passed and the tail of its output.
      */
-    async run(worktree: Omit<AgentWorktree, 'status'>, command: string) {
-      try {
-        const { stdout, stderr } = await exec('sh', ['-c', command], {
-          cwd: worktree.path,
-          env: environment(),
-          timeout: CHECK_TIMEOUT_MS,
-          killSignal: 'SIGKILL',
-          maxBuffer: 16 * 1024 * 1024,
-        });
-        return { passed: true, output: `${stdout}${stderr}`.slice(-CHECK_OUTPUT_CHARS) };
-      } catch (error) {
-        const failed = error as {
-          stdout?: string;
-          stderr?: string;
-          code?: unknown;
-          killed?: boolean;
-        };
-        const output = `${failed.stdout ?? ''}${failed.stderr ?? ''}`.slice(-CHECK_OUTPUT_CHARS);
-        return {
-          passed: false,
-          output: failed.killed
-            ? `${output}\n(stopped after ${CHECK_TIMEOUT_MS / 60_000} minutes)`
-            : output || String(failed.code ?? error),
-        };
-      }
+    async run(
+      worktree: Omit<AgentWorktree, 'status'>,
+      command: string,
+      options: { signal?: AbortSignal; timeoutMs?: number } = {},
+    ) {
+      const result = await shell(
+        worktree.path,
+        command,
+        options.timeoutMs ?? CHECK_TIMEOUT_MS,
+        options.signal,
+      );
+      if (result.passed) return { passed: true, output: result.output };
+      return {
+        passed: false,
+        output: result.timedOut
+          ? `${result.output}\n(stopped after ${(options.timeoutMs ?? CHECK_TIMEOUT_MS) / 60_000} minutes)`
+          : result.output || String(result.cancelled ? 'stopped' : (result.code ?? 'failed')),
+      };
     },
     /**
      * Runs the person's setup command in a new worktree: a non-interactive shell with no input,
@@ -217,66 +471,7 @@ export function createWorktrees(root: string) {
       command: string,
       options: { signal?: AbortSignal; timeoutMs?: number } = {},
     ) {
-      return new Promise<{
-        passed: boolean;
-        output: string;
-        timedOut: boolean;
-        cancelled: boolean;
-      }>((resolve) => {
-        let output = '';
-        let timedOut = false;
-        const child = spawn('sh', ['-c', command], {
-          cwd: worktree.path,
-          env: environment(),
-          detached: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        const kill = () => {
-          try {
-            if (child.pid) process.kill(-child.pid, 'SIGKILL');
-          } catch {
-            /* Already gone. */
-          }
-        };
-        const keep = (chunk: Buffer) => {
-          output = `${output}${chunk.toString('utf8')}`.slice(-CHECK_OUTPUT_CHARS * 2);
-        };
-        child.stdout?.on('data', keep);
-        child.stderr?.on('data', keep);
-        const timer = setTimeout(() => {
-          timedOut = true;
-          kill();
-        }, options.timeoutMs ?? SETUP_TIMEOUT_MS);
-        const stop = () => kill();
-        if (options.signal?.aborted) kill();
-        options.signal?.addEventListener('abort', stop, { once: true });
-        let finished = false;
-        const end = (passed: boolean, extra = '') => {
-          if (finished) return;
-          finished = true;
-          clearTimeout(timer);
-          options.signal?.removeEventListener('abort', stop);
-          resolve({
-            passed,
-            output: `${output}${extra}`.slice(-CHECK_OUTPUT_CHARS),
-            timedOut,
-            cancelled: !!options.signal?.aborted,
-          });
-        };
-        const succeeded = (code: number | null) =>
-          code === 0 && !timedOut && !options.signal?.aborted;
-        child.on('error', (error) => end(false, `\n${error.message}`));
-        // A process the command left running can hold the pipes open long after the shell
-        // exits, so the exit decides, with a short grace for the last output.
-        child.on('exit', (code) => {
-          setTimeout(() => {
-            child.stdout?.destroy();
-            child.stderr?.destroy();
-            end(succeeded(code));
-          }, 250).unref?.();
-        });
-        child.on('close', (code) => end(succeeded(code)));
-      });
+      return shell(worktree.path, command, options.timeoutMs ?? SETUP_TIMEOUT_MS, options.signal);
     },
     async diff(
       worktree: AgentWorktree,

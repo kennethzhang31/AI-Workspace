@@ -38,6 +38,7 @@ import {
 } from 'lucide-react';
 import {
   type DragEvent,
+  type ReactNode,
   type RefObject,
   useEffect,
   useLayoutEffect,
@@ -47,8 +48,11 @@ import {
 } from 'react';
 import type { createApi } from './api';
 import { Button } from './button';
+import { EvalsSection } from './evals';
 import { Modal } from './modal';
 import { agentSettingsFor, ROLE_LABEL, RoleSetup, TaskBoard } from './orchestration';
+import { OutcomesSection } from './outcomes';
+import { ReviewControls } from './review';
 import { AgentsStage } from './stage';
 import './team.css';
 
@@ -2018,7 +2022,17 @@ export function TeamPage(props: ProjectTeamProps) {
         projectId={project.id}
         notes={(state.memories ?? []).filter((note) => note.projectId === project.id)}
         onChange={() => props.onSaved?.()}
-      />
+      >
+        <ReviewControls
+          api={api}
+          projectId={project.id}
+          settings={settings}
+          agents={state.agentConfigs ?? []}
+          onChange={() => props.onSaved?.()}
+        />
+      </MemoryList>
+      <OutcomesSection api={api} projectId={project.id} />
+      <EvalsSection api={api} projectId={project.id} permission={settings.permission} />
     </section>
   );
 }
@@ -2032,11 +2046,13 @@ function MemoryList({
   projectId,
   notes,
   onChange,
+  children,
 }: {
   api: Api;
   projectId: string;
   notes: ProjectMemory[];
   onChange: () => void;
+  children?: ReactNode;
 }) {
   const approved = notes.filter((note) => note.status === 'approved');
   const waiting = notes.length - approved.length;
@@ -2155,6 +2171,7 @@ function MemoryList({
           {error}
         </p>
       )}
+      {children}
     </section>
   );
 }
@@ -2282,6 +2299,10 @@ function TeamEditor({
       teamId: team.id,
       instructions: team.instructions,
       setupCommand: '',
+      reviewSchedule: 'off',
+      reviewRuntime: null,
+      reviewModel: '',
+      reviewEffort: '',
       workers: team.workers,
       defaultWorkerConfigId: team.defaultWorkerConfigId,
       permission: 'ask',
@@ -2395,6 +2416,10 @@ export function snapshotSettings(
     teamId: null,
     instructions: '',
     setupCommand: '',
+    reviewSchedule: 'off',
+    reviewRuntime: null,
+    reviewModel: '',
+    reviewEffort: '',
     workers: snapshot.workerConfigIds.map((configId) => ({
       configId,
       note: snapshot.workerNotes?.[configId] ?? '',

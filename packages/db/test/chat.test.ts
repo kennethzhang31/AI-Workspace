@@ -337,10 +337,10 @@ it('migrates existing chat messages with empty thinking and keeps their content'
     const journal = JSON.parse(await readFile(new URL('meta/_journal.json', source), 'utf8')) as {
       entries: { tag: string }[];
     };
-    expect(journal.entries.at(-1)?.tag).toBe('0030_project_setup_command');
+    expect(journal.entries.at(-1)?.tag).toBe('0033_evals');
     await writeFile(
       join(migrations, 'meta/_journal.json'),
-      JSON.stringify({ ...journal, entries: journal.entries.slice(0, -2) }),
+      JSON.stringify({ ...journal, entries: journal.entries.slice(0, -5) }),
     );
     const filename = join(directory, 'legacy.sqlite');
     const legacy = new Database(filename);

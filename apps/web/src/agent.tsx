@@ -1187,68 +1187,74 @@ export function SessionAgent({
             }}
           />
         ))}
-        <AgentComposer
-          id={`composer-${sessionId}`}
-          label="Message"
-          inputRef={inputRef}
-          value={draft}
-          onChange={setDraft}
-          onSubmit={() => void send(draft.trim())}
-          api={api}
-          skillScope={{ sessionId, restricted: role !== 'single' }}
-          settled={!!session}
-          repickRequest={repickRequest}
-          picked={picked}
-          onPicked={setPicked}
-          agentChip={
-            builtIn || role === 'single' ? (
-              <ModelChip
-                name={builtIn ? 'Coordinator' : undefined}
-                {...(builtIn
-                  ? {}
-                  : {
-                      lockedReason: 'This session continues its native thread on this runtime',
-                      unlockedHint: 'The next message runs on this runtime',
-                    })}
-                api={api}
-                value={modelChoice}
-                onChange={(choice) => {
-                  setModelChoice(choice);
-                  if (role === 'single') rememberSingle(choice);
-                }}
-                runtimes={runtimes}
-                runtimeLocked={builtIn ? running : locked}
-                disabled={!state || missing || sending}
-              />
-            ) : undefined
-          }
-          onStop={() => {
-            if (role === 'coordinator' && liveTasks.length) setStopping(true);
-            else void api.stopAgent(sessionId).catch((cause) => setError(message(cause)));
-          }}
-          running={running}
-          disabled={!state || missing || sending}
-          // The chip's runtime is the one the next send runs on.
-          runtime={chosenRuntime}
-          onRuntime={setRuntime}
-          runtimeLocked={locked}
-          permission={permission}
-          onPermission={setPermission}
-          runtimes={runtimes}
-          placeholder={
-            running
-              ? `${runtimeLabel(chosenRuntime)} is working…`
-              : `Message ${runtimeLabel(chosenRuntime)}`
-          }
-          configId={session?.configId ?? undefined}
-          lockedLabel={
-            role === 'coordinator'
-              ? `Coordinator · ${lockedConfig?.name ?? runtimeLabel(runtime)}`
-              : role === 'worker'
-                ? `Worker · ${lockedConfig?.name ?? runtimeLabel(runtime)} · ${permissionLabel(permission)}`
-                : undefined
-          }
-        />
+        {session?.hidden ? (
+          <p className="composer-note">
+            This is an evaluation session. It is read-only: nobody can message it.
+          </p>
+        ) : (
+          <AgentComposer
+            id={`composer-${sessionId}`}
+            label="Message"
+            inputRef={inputRef}
+            value={draft}
+            onChange={setDraft}
+            onSubmit={() => void send(draft.trim())}
+            api={api}
+            skillScope={{ sessionId, restricted: role !== 'single' }}
+            settled={!!session}
+            repickRequest={repickRequest}
+            picked={picked}
+            onPicked={setPicked}
+            agentChip={
+              builtIn || role === 'single' ? (
+                <ModelChip
+                  name={builtIn ? 'Coordinator' : undefined}
+                  {...(builtIn
+                    ? {}
+                    : {
+                        lockedReason: 'This session continues its native thread on this runtime',
+                        unlockedHint: 'The next message runs on this runtime',
+                      })}
+                  api={api}
+                  value={modelChoice}
+                  onChange={(choice) => {
+                    setModelChoice(choice);
+                    if (role === 'single') rememberSingle(choice);
+                  }}
+                  runtimes={runtimes}
+                  runtimeLocked={builtIn ? running : locked}
+                  disabled={!state || missing || sending}
+                />
+              ) : undefined
+            }
+            onStop={() => {
+              if (role === 'coordinator' && liveTasks.length) setStopping(true);
+              else void api.stopAgent(sessionId).catch((cause) => setError(message(cause)));
+            }}
+            running={running}
+            disabled={!state || missing || sending}
+            // The chip's runtime is the one the next send runs on.
+            runtime={chosenRuntime}
+            onRuntime={setRuntime}
+            runtimeLocked={locked}
+            permission={permission}
+            onPermission={setPermission}
+            runtimes={runtimes}
+            placeholder={
+              running
+                ? `${runtimeLabel(chosenRuntime)} is working…`
+                : `Message ${runtimeLabel(chosenRuntime)}`
+            }
+            configId={session?.configId ?? undefined}
+            lockedLabel={
+              role === 'coordinator'
+                ? `Coordinator · ${lockedConfig?.name ?? runtimeLabel(runtime)}`
+                : role === 'worker'
+                  ? `Worker · ${lockedConfig?.name ?? runtimeLabel(runtime)} · ${permissionLabel(permission)}`
+                  : undefined
+            }
+          />
+        )}
         {stopping && (
           <fieldset className="stop-confirm">
             <legend>

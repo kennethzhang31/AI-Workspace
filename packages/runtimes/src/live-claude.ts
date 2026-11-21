@@ -87,6 +87,11 @@ export function claudeSessionOptions(
     ...CLAUDE_DELEGATION_TOOLS,
     ...(turn.restrictions?.readOnly ? CLAUDE_WRITE_TOOLS : []),
   ];
+  if (turn.restrictions?.noNativeTools) {
+    // No built-in tools at all, and only the MCP server above: not the user's own.
+    options.tools = [];
+    options.strictMcpConfig = true;
+  }
   if (turn.restrictions) {
     // Repository settings could widen allowed tools or add hooks for every worker.
     options.settingSources = ['user'];

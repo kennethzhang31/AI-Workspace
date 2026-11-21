@@ -89,6 +89,21 @@ export interface AgentHooks {
    * lost), the engine's record of the session, put before the next message so it can go on.
    */
   handover?: (sessionId: string) => string | undefined;
+  /**
+   * A session that runs in its own empty folder with no native tools and no project
+   * instructions (the review agent). It always runs in this engine, never in a runner unit.
+   */
+  isolated?: (sessionId: string) => boolean;
+  /**
+   * A session nobody watches (an eval trial's worker or reviewer): it runs in this engine, never
+   * in a runner unit, and every approval it asks for is denied, recorded and never shown.
+   */
+  unattended?: (sessionId: string) => boolean;
+  /**
+   * Whether the eval runner is waiting on an eval session's turn right now. An eval session takes
+   * no other turn: the person's messages, the engine's wakes and later deliveries are refused.
+   */
+  evalTurn?: (sessionId: string) => boolean;
   /** A turn was accepted, before it runs; `origin` says who sent it. */
   turnStarted?: (sessionId: string, origin: TurnOrigin) => void;
   turnEnded: (
@@ -252,17 +267,28 @@ export function createAgentHost(options: AgentHostOptions) {
           ? saved
           : null;
     // Coordinators, explorers and reviewers are read-only; only implementers write.
-    const restrictions: LiveRestrictions | null =
-      session.role === 'single'
+    const isolated = !!hooks?.isolated?.(sessionId);
+    const worktree = session.worktree?.status === 'active' ? session.worktree.path : null;
+    // An eval trial's copy is deleted after the trial. Without it the turn would fall back to the
+    // project's own directory, so it fails instead.
+    if (!isolated && hooks?.unattended?.(sessionId) && !worktree)
+      throw new WorkspaceError(409, 'This evaluation session has no working copy to run in');
+    const restrictions: LiveRestrictions | null = isolated
+      ? { readOnly: true, noNativeTools: true }
+      : session.role === 'single'
         ? null
         : {
             readOnly:
               session.role === 'coordinator' ||
               effectiveRole(config ?? saved ?? {}) !== 'implementer',
           };
-    const worktree = session.worktree?.status === 'active' ? session.worktree.path : null;
-    const cwd = worktree ?? context.directory ?? join(options.scratchRoot, sessionId);
-    if (!worktree && !context.directory) await mkdir(cwd, { recursive: true, mode: 0o700 });
+    // An isolated session never sees the project: it works in an empty folder of its own, which
+    // deleting the session removes.
+    const cwd = isolated
+      ? join(options.scratchRoot, sessionId)
+      : (worktree ?? context.directory ?? join(options.scratchRoot, sessionId));
+    if (isolated || (!worktree && !context.directory))
+      await mkdir(cwd, { recursive: true, mode: 0o700 });
     return {
       session,
       cwd,
@@ -392,6 +418,22 @@ export function createAgentHost(options: AgentHostOptions) {
           },
           approval: (request: LiveApproval, signal) =>
             new Promise<LiveDecision>((resolve) => {
+              // Nobody is there to approve an eval trial: the request is kept, denied, so it counts.
+              if (hooks?.unattended?.(sessionId)) {
+                emit(sessionId, {
+                  type: 'item',
+                  item: store.agent.addItem(sessionId, turnId, {
+                    kind: 'approval',
+                    status: 'denied',
+                    text: request.title,
+                    detail: request.detail,
+                    data: { ...request.data, action: request.action },
+                    nativeKey: `approval:${request.key}`,
+                  }),
+                });
+                resolve('deny');
+                return;
+              }
               // Nobody approves for a read-only session; changes go to an implementer instead.
               if (restrictions?.readOnly) {
                 resolve('deny');
@@ -559,6 +601,11 @@ export function createAgentHost(options: AgentHostOptions) {
     },
   ): Promise<{ session: AgentSession; item: AgentItem; title: string | null }> {
     if (deleting.has(sessionId)) throw new WorkspaceError(409, 'This session is being deleted');
+    if (store.evals.isEvalSession(sessionId) && !hooks?.evalTurn?.(sessionId))
+      throw new WorkspaceError(
+        409,
+        'This is an evaluation session. It is read-only: its transcript can be read, but it cannot be messaged or started.',
+      );
     const current = store.agent.session(sessionId);
     const coordinated = current.role !== 'single';
     const configId = current.configId;
@@ -574,7 +621,12 @@ export function createAgentHost(options: AgentHostOptions) {
         : null;
     // An idle session's next turn runs where the engine is configured to run turns, except that
     // a session whose runner unit is still alive keeps using it.
-    const hosted = store.activeLiveRun(sessionId) ? 'runner' : (options.liveHost ?? 'engine');
+    const hosted =
+      hooks?.isolated?.(sessionId) || hooks?.unattended?.(sessionId)
+        ? 'engine'
+        : store.activeLiveRun(sessionId)
+          ? 'runner'
+          : (options.liveHost ?? 'engine');
     if (current.status === 'idle' && store.agent.host(sessionId) !== hosted)
       store.agent.setHost(sessionId, hosted);
     // The engine owns a coordinator's memory: without a native thread to resume, it is rebuilt

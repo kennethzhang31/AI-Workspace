@@ -18,6 +18,7 @@ import {
   WorkspaceError,
 } from '@ai-workspace/shared';
 import type Database from 'better-sqlite3';
+import { evalSessionSql } from './evals.js';
 
 const sessionColumns =
   'session_id AS sessionId, role, config_id AS configId, worktree_path AS worktreePath, branch, base_revision AS baseRevision, worktree_status AS worktreeStatus, orchestration, agent_snapshot AS agent, runtime, permission, thread_id AS threadId, model, status, active_turn_id AS activeTurnId, last_error AS lastError, updated_at AS updatedAt';
@@ -83,7 +84,13 @@ export class AgentStore {
     const stored = this.sql
       .prepare(`SELECT ${sessionColumns} FROM agent_sessions WHERE session_id=?`)
       .get(sessionId) as SessionRow | undefined;
-    if (stored) return sessionRow(stored);
+    if (stored) {
+      const row = sessionRow(stored);
+      const hidden = this.sql
+        .prepare(`SELECT 1 FROM sessions WHERE id=? AND ${evalSessionSql()}`)
+        .get(sessionId);
+      return hidden ? { ...row, hidden: true } : row;
+    }
     const owner = this.sql
       .prepare('SELECT created_at AS createdAt FROM sessions WHERE id=?')
       .get(sessionId) as { createdAt: string } | undefined;
@@ -104,6 +111,17 @@ export class AgentStore {
       lastError: null,
       updatedAt: owner.createdAt,
     };
+  }
+  /** Sessions whose active worktree lives under `directory`. */
+  sessionsWithWorktreeUnder(directory: string): string[] {
+    const prefix = `${directory.replace(/\/+$/, '')}/`;
+    return (
+      this.sql
+        .prepare(
+          "SELECT session_id AS id FROM agent_sessions WHERE worktree_status='active' AND substr(worktree_path, 1, length(?))=?",
+        )
+        .all(prefix, prefix) as { id: string }[]
+    ).map((row) => row.id);
   }
   context(sessionId: string) {
     const context = this.sql
@@ -472,6 +490,12 @@ export class AgentStore {
           "UPDATE agent_sessions SET worktree_path=?, branch=?, base_revision=?, worktree_status='active', updated_at=? WHERE session_id=?",
         )
         .run(worktree.path, worktree.branch, worktree.baseRevision, this.timestamp(), sessionId);
+      // The first attempt's base stays on the task, since a hand-back later moves the session's.
+      this.sql
+        .prepare(
+          'UPDATE agent_tasks SET base_revision=COALESCE(base_revision, ?) WHERE worker_session_id=?',
+        )
+        .run(worktree.baseRevision, sessionId);
       this.activity('agent.worktree.created', { sessionId, branch: worktree.branch });
       return this.session(sessionId);
     });

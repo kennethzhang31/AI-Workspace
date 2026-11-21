@@ -218,3 +218,66 @@ export const WORKER_TOOL_SPECS: ToolSpec[] = [
 export function orchestrationToolSpecs(role: 'coordinator' | 'worker', maxWaitSec: number) {
   return role === 'coordinator' ? coordinatorToolSpecs(maxWaitSec) : WORKER_TOOL_SPECS;
 }
+
+const reviewEvidence = z
+  .array(z.string().min(1).max(64))
+  .min(1)
+  .max(ORCHESTRATION_LIMITS.reviewEvidenceIds)
+  .describe(
+    'IDs of the sessions or tasks in your input that show this. The engine refuses IDs it does not know.',
+  );
+const reviewReason = z.string().min(1).max(ORCHESTRATION_LIMITS.reviewReasonChars);
+
+/**
+ * Tools of the review agent, and the only tools it has: it cannot delegate, read the repository
+ * or approve anything. Every call carries evidence the engine checks against the project.
+ */
+export const REVIEW_TOOL_SPECS: ToolSpec[] = [
+  {
+    name: 'memory_propose',
+    description:
+      'Propose a new project memory note: one durable, checkable fact about this project that later coordinators should know, such as a convention, a pitfall or something that worked. One topic per note. The person approves, edits or rejects it. Refused when the approved notes plus your new ones would not fit the size cap: propose retirements or shorter revisions first.',
+    input: z.object({
+      body: z.string().min(1).max(ORCHESTRATION_LIMITS.memoryNoteChars),
+      evidence: reviewEvidence,
+    }),
+  },
+  {
+    name: 'memory_revise',
+    description:
+      'Propose replacing the text of an approved note that is wrong, out of date or too long. Give the note ID from your input, the complete new text and why. Prefer this to adding a second note on the same topic.',
+    input: z.object({
+      memoryId: z.string().min(1).max(64),
+      newBody: z.string().min(1).max(ORCHESTRATION_LIMITS.memoryNoteChars),
+      reason: reviewReason,
+      evidence: reviewEvidence,
+    }),
+  },
+  {
+    name: 'memory_retire',
+    description:
+      'Propose removing an approved note that is wrong, stale or duplicated by another note.',
+    input: z.object({
+      memoryId: z.string().min(1).max(64),
+      reason: reviewReason,
+      evidence: reviewEvidence,
+    }),
+  },
+  {
+    name: 'improvement_propose',
+    description: `Propose a small edit to the team playbook ("playbook") or to one agent's prompt ({agentId}), when the outcomes show a pattern: one agent failing review on the same criterion again and again, or the person correcting the same thing twice. oldText must appear exactly once in the current text you were given; newText replaces it. At most ${ORCHESTRATION_LIMITS.improvementsPerPass} per pass, each at most ${ORCHESTRATION_LIMITS.improvementTextChars} characters. Whole-file rewrites are refused. The person reviews the diff; nothing is applied without them.`,
+    input: z.object({
+      target: z.union([z.literal('playbook'), z.object({ agentId: z.string().min(1).max(80) })]),
+      oldText: z.string().min(1).max(ORCHESTRATION_LIMITS.improvementTextChars),
+      newText: z.string().min(1).max(ORCHESTRATION_LIMITS.improvementTextChars),
+      reason: reviewReason,
+      evidence: reviewEvidence,
+    }),
+  },
+  {
+    name: 'review_done',
+    description:
+      'End the pass with a short summary of what you found and proposed, or why you proposed nothing. Call it once, last. A pass that ends without it is recorded as failed.',
+    input: z.object({ summary: z.string().min(1).max(ORCHESTRATION_LIMITS.sessionSummaryChars) }),
+  },
+];

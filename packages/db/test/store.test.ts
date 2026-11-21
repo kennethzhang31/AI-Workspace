@@ -60,7 +60,7 @@ describe('durable coordination', () => {
     expect(store.state()).toEqual(state);
     expect(store.ingestEvent(event)).toEqual({ duplicate: true });
     expect(store.sqlite.prepare('SELECT count(*) AS n FROM __drizzle_migrations').get()).toEqual({
-      n: 30,
+      n: 33,
     });
   });
   it.each([1, 2, 3, 4, 5])(
@@ -208,7 +208,7 @@ describe('durable coordination', () => {
         expect(upgraded.state().projects[0]?.name).toBe('Preserved');
         expect(
           upgraded.sqlite.prepare('SELECT count(*) AS n FROM __drizzle_migrations').get(),
-        ).toEqual({ n: 30 });
+        ).toEqual({ n: 33 });
         expect(upgraded.state().projects[0]).toMatchObject({
           path: count >= 4 ? null : directory,
           instructions: '',
@@ -227,7 +227,7 @@ describe('durable coordination', () => {
           expect(
             upgraded.sqlite
               .prepare(
-                "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE type IN ('index','trigger') AND tbl_name NOT IN ('chat_conversations','chat_messages','managed_runs','agent_sessions','agent_items','agent_tasks','agent_task_attempts','agent_messages','agent_configs','project_agent_settings','project_agent_members','agent_teams','agent_team_members','agent_plans','project_memories','agent_summaries','live_runs','live_commands','live_tool_calls','app_settings','mail_accounts','mail_messages','mail_uploads','agent_token_usage') AND name!='one_active_run_per_project' ORDER BY name",
+                "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE type IN ('index','trigger') AND tbl_name NOT IN ('chat_conversations','chat_messages','managed_runs','agent_sessions','agent_items','agent_tasks','agent_task_attempts','agent_messages','agent_configs','project_agent_settings','project_agent_members','agent_teams','agent_team_members','agent_plans','project_memories','agent_summaries','live_runs','live_commands','live_tool_calls','app_settings','mail_accounts','mail_messages','mail_uploads','agent_token_usage','agent_task_outcomes','agent_session_outcomes','review_passes','review_proposals','eval_cases','eval_runs','eval_trials') AND name!='one_active_run_per_project' ORDER BY name",
               )
               .all(),
             // 0013 narrows the managed-run slot to managed runs; checked separately below.

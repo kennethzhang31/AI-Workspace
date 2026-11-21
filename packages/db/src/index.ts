@@ -39,12 +39,13 @@ import {
   type WorkspaceState,
 } from '@ai-workspace/shared';
 import Database from 'better-sqlite3';
-import { eq, gt, sql } from 'drizzle-orm';
+import { and, eq, gt, sql } from 'drizzle-orm';
 import { type BetterSQLite3Database, drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { z } from 'zod';
 import { AgentStore } from './agent.js';
 import { ChatStore } from './chat.js';
+import { EvalStore, evalSessionSql } from './evals.js';
 import { MailStore } from './mail.js';
 import { OrchestrationStore } from './orchestration.js';
 
@@ -53,6 +54,9 @@ export { snippetOf } from './mail.js';
 export type { IndexedAgent } from './orchestration.js';
 
 import * as schema from './schema.js';
+
+/** The condition, over `sessions`, for an eval run's hidden coordinator and its task sessions. */
+const EVAL_SESSIONS = sql.raw(evalSessionSql());
 
 // Canonical JSON binds fingerprints and delivery deduplication to exact JSON values.
 function canonical(value: unknown): string {
@@ -154,6 +158,7 @@ export class Store {
   readonly mail: MailStore;
   readonly agent: AgentStore;
   readonly orchestration: OrchestrationStore;
+  readonly evals: EvalStore;
   readonly sqlite: Database.Database;
   readonly db: BetterSQLite3Database;
   constructor(
@@ -178,6 +183,7 @@ export class Store {
     this.mail = new MailStore(this.sqlite, this.now);
     this.agent = new AgentStore(this.sqlite, this.now);
     this.orchestration = new OrchestrationStore(this.sqlite, this.now);
+    this.evals = new EvalStore(this.sqlite, this.now);
   }
   close() {
     this.sqlite.close();
@@ -277,7 +283,12 @@ export class Store {
     return this.db
       .select()
       .from(schema.sessions)
-      .where(eq(schema.sessions.projectId, projectId))
+      .where(
+        and(
+          eq(schema.sessions.projectId, projectId),
+          sql`${schema.sessions.id} NOT IN (SELECT id FROM sessions WHERE ${EVAL_SESSIONS})`,
+        ),
+      )
       .orderBy(sql`rowid`)
       .all();
   }
@@ -400,8 +411,8 @@ export class Store {
   /**
    * Permanently deletes a session tree in one transaction, after the same checks as
    * `sessionDeletion`, in foreign-key order. Project memory is kept with its session link
-   * cleared; activity tied to the deleted runs, sessions or tasks is removed too. Returns the
-   * deleted session IDs.
+   * cleared; outcome rows and activity tied to the deleted runs, sessions or tasks are
+   * removed too. Returns the deleted session IDs.
    */
   deleteSession(sessionId: string, running: (id: string) => boolean): string[] {
     return this.transaction(() => {
@@ -458,7 +469,18 @@ export class Store {
       exec(`DELETE FROM agent_items WHERE session_id IN (${list})`, ids);
       exec(`DELETE FROM agent_token_usage WHERE session_id IN (${list})`, ids);
       exec(`UPDATE project_memories SET session_id=NULL WHERE session_id IN (${list})`, ids);
+      exec(`UPDATE review_passes SET session_id=NULL WHERE session_id IN (${list})`, ids);
+      exec(`UPDATE eval_trials SET session_id=NULL WHERE session_id IN (${list})`, ids);
+      exec(
+        `UPDATE eval_runs SET coordinator_session_id=NULL WHERE coordinator_session_id IN (${list})`,
+        ids,
+      );
       exec(`DELETE FROM agent_plans WHERE coordinator_session_id IN (${list})`, ids);
+      exec(
+        `DELETE FROM agent_task_outcomes WHERE coordinator_session_id IN (${list}) OR task_id IN (${tasks})`,
+        [...ids, ...taskIds],
+      );
+      exec(`DELETE FROM agent_session_outcomes WHERE coordinator_session_id IN (${list})`, ids);
       exec(`DELETE FROM agent_summaries WHERE coordinator_session_id IN (${list})`, ids);
       exec(`DELETE FROM agent_sessions WHERE session_id IN (${list})`, ids);
       exec(`DELETE FROM sessions WHERE id IN (${list})`, ids);
@@ -1670,7 +1692,16 @@ export class Store {
   state(): WorkspaceState {
     return this.transaction(() => ({
       projects: this.db.select(schema.projectView).from(schema.projects).orderBy(sql`rowid`).all(),
-      sessions: this.db.select().from(schema.sessions).orderBy(sql`rowid`).all(),
+      // A review pass's agent session and an eval run's sessions are the engine's, not the
+      // person's: they stay out of lists.
+      sessions: this.db
+        .select()
+        .from(schema.sessions)
+        .where(
+          sql`${schema.sessions.id} NOT IN (SELECT session_id FROM review_passes WHERE session_id IS NOT NULL) AND ${schema.sessions.id} NOT IN (SELECT id FROM sessions WHERE ${EVAL_SESSIONS})`,
+        )
+        .orderBy(sql`rowid`)
+        .all(),
       // Live runs are runner units for sessions; their approvals show in the session.
       runs: this.db
         .select(schema.runView)

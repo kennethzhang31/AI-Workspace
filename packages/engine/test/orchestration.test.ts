@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '@ai-workspace/db';
@@ -12,7 +13,15 @@ import type {
   LiveTurnResult,
 } from '@ai-workspace/runtimes';
 import { claudeSessionOptions } from '@ai-workspace/runtimes';
-import type { AgentRuntime, AgentTask } from '@ai-workspace/shared';
+import type {
+  AgentRuntime,
+  AgentTask,
+  NeedsYouItem,
+  ProjectMemory,
+  ProjectOutcomes,
+  ReviewPass,
+  ReviewProposal,
+} from '@ai-workspace/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createAgentHost, STOPPED_BEFORE_START } from '../src/agent.js';
 import { createAgentLibrary } from '../src/agents.js';
@@ -63,7 +72,7 @@ describe('coordinated sessions', () => {
   let guidance: ReturnType<typeof createCoordinatorGuidance>;
   let projectId: string;
   /** Queue scripted turns for the coordinator ("coordinator") or the nth worker ("worker"). */
-  const script = (role: 'coordinator' | 'worker', ...steps: Script[]) =>
+  const script = (role: 'coordinator' | 'worker' | 'review', ...steps: Script[]) =>
     scripts.set(role, [...(scripts.get(role) ?? []), ...steps]);
   const request = (path: string, body?: unknown) =>
     app.request(path, {
@@ -111,7 +120,9 @@ describe('coordinated sessions', () => {
         // Explorers and reviewers are read-only too; only coordinators can delegate.
         const role = turn.tools?.some((tool) => tool.name === 'task_delegate')
           ? 'coordinator'
-          : 'worker';
+          : turn.tools?.some((tool) => tool.name === 'review_done')
+            ? 'review'
+            : 'worker';
         turns.push({ runtime, turn });
         const next = scripts.get(role)?.shift();
         return next ? next(turn, runtime) : done;
@@ -161,6 +172,9 @@ describe('coordinated sessions', () => {
     store.close();
     await rm(directory, { recursive: true, force: true });
   });
+
+  const outcomes = async () =>
+    (await (await request(`/api/v1/projects/${projectId}/outcomes`)).json()) as ProjectOutcomes;
 
   async function start(text = 'Add a CHANGELOG') {
     const response = await request(`/api/v1/projects/${projectId}/coordinated-sessions`, { text });
@@ -587,6 +601,20 @@ describe('coordinated sessions', () => {
     ]);
     expect(reviews[2]).toContain('Revision limit reached');
     expect(task).toMatchObject({ status: 'failed', outcome: 'failed', revisions: 2 });
+    const { tasks: rows, sessions, agents } = await outcomes();
+    expect(rows).toEqual([
+      expect.objectContaining({
+        taskId: task.id,
+        status: 'failed',
+        outcome: 'revision_limit',
+        escalated: true,
+        revisions: 2,
+        // Under Ask the engine runs nothing; this task had no check anyway.
+        check: 'none',
+      }),
+    ]);
+    expect(sessions[0]).toMatchObject({ tasksTotal: 1, tasksAccepted: 0, tasksEscalated: 1 });
+    expect(agents[0]).toMatchObject({ tasks: 1, accepted: 0, escalated: 1, acceptanceRate: 0 });
   });
 
   it('retries a failed task in a fresh worker on the same worktree, with a handover', async () => {
@@ -969,6 +997,44 @@ describe('coordinated sessions', () => {
     // The project's own branch never moves.
     expect(git(repo, 'rev-parse', 'HEAD')).toBe(integration?.baseRevision);
     expect(await readFile(join(repo, 'README.md'), 'utf8')).toBe('hello\n');
+    // The outcome log has a row per task: the merge-time check as it ran, and the revisions.
+    const before = await outcomes();
+    expect(
+      before.tasks
+        .map((row) => [row.title, row.outcome, row.check, row.revisions])
+        .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+    ).toEqual([
+      ['A', 'accepted', 'passed', 0],
+      ['B', 'accepted', 'none', 1],
+      ['C', 'accepted', 'passed', 1],
+    ]);
+    expect(before.sessions).toEqual([
+      expect.objectContaining({
+        coordinatorSessionId: coordinator,
+        tasksTotal: 3,
+        tasksAccepted: 3,
+        tasksEscalated: 0,
+        tasksCancelled: 0,
+        merged: false,
+        integrationHead: git(integration?.path ?? '', 'rev-parse', 'HEAD'),
+      }),
+    ]);
+    // The person merges the integration branch by hand; the next read notices, read-only.
+    git(repo, 'merge', '--no-ff', '-m', 'merge integration', integration?.branch ?? '');
+    // Viewing outcomes is not new activity: the schedule's "new outcomes" test stays false.
+    const seenAt = before.sessions[0]?.updatedAt ?? '';
+    expect(store.orchestration.hasOutcomesSince(projectId, seenAt)).toBe(false);
+    // A session checked in the last minute is not checked again, so the merge shows later.
+    expect((await outcomes()).sessions[0]?.merged).toBe(false);
+    store.sqlite
+      .prepare("UPDATE agent_session_outcomes SET merged_checked_at='2000-01-01T00:00:00.000Z'")
+      .run();
+    const after = await outcomes();
+    expect(store.orchestration.hasOutcomesSince(projectId, seenAt)).toBe(false);
+    expect(after.sessions[0]).toMatchObject({ merged: true, mergedCheckedAt: expect.any(String) });
+    expect(after.agents).toEqual([
+      expect.objectContaining({ agentId: CODEX, tasks: 3, accepted: 3, acceptanceRate: 1 }),
+    ]);
   });
 
   it('has the reviewer review the whole integration branch once every task is accepted', async () => {
@@ -1141,7 +1207,7 @@ describe('coordinated sessions', () => {
       'Ignore this one',
     ]);
     const [keep, reject] = proposals.map((item) => item.memory?.id);
-    // Approving can edit the note; rejecting deletes it.
+    // Approving can edit the note; rejecting keeps it as rejected, out of sight.
     expect(
       (
         await request(`/api/v1/projects/${projectId}/memories/${keep}`, {
@@ -1150,8 +1216,23 @@ describe('coordinated sessions', () => {
       ).status,
     ).toBe(200);
     expect(
-      (await request(`/api/v1/projects/${projectId}/memories/${reject}/delete`, {})).status,
+      (await request(`/api/v1/projects/${projectId}/memories/${reject}/reject`, {})).status,
     ).toBe(200);
+    // Only a waiting proposal can be rejected, and it is not asked about again.
+    expect(
+      (await request(`/api/v1/projects/${projectId}/memories/${reject}/reject`, {})).status,
+    ).toBe(409);
+    expect(
+      (await request(`/api/v1/projects/${projectId}/memories/${keep}/reject`, {})).status,
+    ).toBe(409);
+    expect(store.orchestration.rejectedMemories(projectId)).toEqual([
+      expect.objectContaining({ id: reject, status: 'rejected', body: 'Ignore this one' }),
+    ]);
+    const again = (await (await request(`/api/v1/sessions/${coordinator}/needs`)).json()) as {
+      items: { kind: string }[];
+    };
+    expect(again.items.filter((item) => item.kind === 'memory')).toEqual([]);
+    expect(store.state().memories?.map((note) => note.status)).toEqual(['approved']);
     expect(
       (await request(`/api/v1/projects/${projectId}/memories`, { body: 'x'.repeat(501) })).status,
     ).toBe(400);
@@ -1171,6 +1252,915 @@ describe('coordinated sessions', () => {
     expect(next?.instructions).toContain('## Project memory');
     expect(next?.instructions).toContain('Tests live in packages/*/test');
     expect(next?.instructions).not.toContain('Ignore this one');
+  });
+
+  describe('review passes', () => {
+    const passPath = `/api/v1/projects/PROJECT/review-passes`;
+    const startPass = (
+      body: Record<string, unknown> = { runtime: 'claude', model: 'm', effort: 'high' },
+    ) => request(passPath.replace('PROJECT', projectId), body);
+    const latest = () => store.orchestration.reviewPasses(projectId)[0];
+    const ended = (label = 'the pass to end') =>
+      until(() => !!latest() && latest()?.status !== 'running', label);
+    const needs = async () =>
+      (
+        (await (await request(`/api/v1/projects/${projectId}/needs`)).json()) as {
+          items: NeedsYouItem[];
+        }
+      ).items;
+    const reviewItems = async () =>
+      (await needs()).filter(
+        (item): item is Extract<NeedsYouItem, { kind: 'review' }> => item.kind === 'review',
+      );
+    const prompt = async () =>
+      (
+        (await (await request(`/api/v1/projects/${projectId}/coordinator-prompt`)).json()) as {
+          prompt: string;
+        }
+      ).prompt;
+    const decide = (proposal: { id: string }, action: 'accept' | 'reject', body: object = {}) =>
+      request(`/api/v1/projects/${projectId}/review-proposals/${proposal.id}/${action}`, body);
+    const addNote = async (body: string) =>
+      (await (
+        await request(`/api/v1/projects/${projectId}/memories`, { body })
+      ).json()) as ProjectMemory;
+
+    /** A coordinator session that delegated one task and accepted it, leaving outcome rows. */
+    async function finishedSession() {
+      script(
+        'coordinator',
+        async (turn) => {
+          await call(turn, 'task_plan', { tier: 'quick', steps: [{ text: 'Changelog' }] });
+          await call(turn, 'task_delegate', {
+            title: 'Changelog',
+            spec: 'Create CHANGELOG.md',
+            criteria: ['CHANGELOG.md exists'],
+          });
+          return done;
+        },
+        async (turn) => {
+          await call(turn, 'task_review', { taskId: tasks()[0]?.id, verdict: 'accept' });
+          return done;
+        },
+      );
+      script('worker', async (turn) => {
+        await writeFile(join(turn.cwd, 'CHANGELOG.md'), 'changes\n');
+        await call(turn, 'task_done', {
+          outcome: 'succeeded',
+          summary: 'Wrote it at the repository root',
+          criteria: [{ met: true, evidence: 'ls' }],
+        });
+        return done;
+      });
+      const coordinator = await start('Add a CHANGELOG');
+      await until(
+        () => tasks()[0]?.status === 'completed' && idle(coordinator)(),
+        'the session to finish',
+      );
+      return coordinator;
+    }
+    /** The sessions' reviewer fails one agent on one criterion until the revision limit. */
+    async function failedThreeTimes() {
+      const {
+        projectId: _,
+        updatedAt: __,
+        ...current
+      } = store.orchestration.projectSettings(projectId);
+      store.orchestration.saveProjectSettings(projectId, {
+        ...current,
+        maxRevisions: 2,
+        instructions: 'Always add a date to notes. Keep tasks small.',
+      });
+      library.update(CODEX, {
+        prompt: 'Write tests. Keep diffs small. Never touch config files.',
+        sha256: library.get(CODEX).sha256,
+      });
+      const report = async (turn: LiveTurnOptions) => {
+        await call(turn, 'task_done', {
+          outcome: 'succeeded',
+          summary: 'Notes without a date',
+          criteria: [{ met: true, evidence: 'wrote notes' }],
+        });
+        return done;
+      };
+      const revise = (notes: string) => async (turn: LiveTurnOptions) => {
+        await call(turn, 'task_review', { taskId: tasks()[0]?.id, verdict: 'revise', notes });
+        return done;
+      };
+      script('coordinator', async (turn) => {
+        await call(turn, 'task_delegate', {
+          title: 'Notes',
+          spec: 'Write notes',
+          criteria: ['Dated'],
+        });
+        return done;
+      });
+      script('worker', report, report, report);
+      script('coordinator', revise('Add a date'), revise('Use ISO dates'), revise('Still undated'));
+      const coordinator = await start();
+      await until(() => tasks()[0]?.status === 'failed' && idle(coordinator)(), 'revision limit');
+      return coordinator;
+    }
+    const agentFile = () => readFile(join(directory, 'agents', `${CODEX}.md`));
+    const playbook = () => store.orchestration.projectSettings(projectId).instructions;
+
+    it('revises a wrong note citing the session, and only an approval reaches the next prompt', async () => {
+      const note = await addNote('The changelog lives in docs/CHANGELOG.md');
+      const coordinator = await finishedSession();
+      let seen: LiveTurnOptions | undefined;
+      const results: string[] = [];
+      script('review', async (turn) => {
+        seen = turn;
+        results.push(
+          (
+            await call(turn, 'memory_revise', {
+              memoryId: note.id,
+              newBody: 'The changelog lives in CHANGELOG.md at the repository root',
+              reason: 'The session wrote CHANGELOG.md at the root',
+              evidence: [coordinator],
+            })
+          ).text,
+          // A short task ID is accepted when it names one task.
+          (
+            await call(turn, 'memory_propose', {
+              body: 'Tasks that carry evidence pass review first time',
+              evidence: [tasks()[0]?.id.slice(0, 8)],
+            })
+          ).text,
+          (await call(turn, 'review_done', { summary: 'One note was wrong' })).text,
+        );
+        return done;
+      });
+      const started = await startPass();
+      expect(started.status).toBe(201);
+      await ended();
+
+      // The review agent: only the review tools, no native tools, an empty folder of its own.
+      expect(seen?.tools?.map((tool) => tool.name)).toEqual([
+        'memory_propose',
+        'memory_revise',
+        'memory_retire',
+        'improvement_propose',
+        'review_done',
+      ]);
+      expect(seen?.restrictions).toEqual({ readOnly: true, noNativeTools: true });
+      expect(seen?.cwd.startsWith(join(directory, 'scratch'))).toBe(true);
+      expect(await readdir(seen?.cwd ?? '')).toEqual([]);
+      const options = claudeSessionOptions(
+        { tools: seen?.tools, restrictions: seen?.restrictions },
+        new AbortController().signal,
+      );
+      expect(options).toMatchObject({ tools: [], strictMcpConfig: true });
+      expect(Object.keys(options.mcpServers ?? {})).toEqual(['workspace']);
+      expect(options.disallowedTools).toContain('Bash');
+      // Its input is quoted data: the note with its ID, the session, and the person's message.
+      expect(seen?.instructions).toContain('You are the review agent');
+      expect(seen?.instructions).toContain(`note ${note.id}`);
+      expect(seen?.instructions).toContain('The changelog lives in docs/CHANGELOG.md');
+      expect(seen?.instructions).toContain(`session ${coordinator}`);
+      expect(seen?.instructions).toContain('> Add a CHANGELOG');
+      expect(seen?.instructions).toContain('accepted; 0 revisions');
+      expect(results.map((text) => text.slice(0, 8))).toEqual(['Proposed', 'Proposed', 'Recorded']);
+      expect(latest()).toMatchObject({
+        status: 'done',
+        summary: 'One note was wrong',
+        since: null,
+      });
+
+      // Waiting in Needs you as one item for the pass, and not as a plain memory proposal.
+      const [item] = await reviewItems();
+      expect(item?.pass.id).toBe(latest()?.id);
+      expect(item?.proposals).toEqual([
+        expect.objectContaining({
+          kind: 'memory_revise',
+          targetId: note.id,
+          oldText: 'The changelog lives in docs/CHANGELOG.md',
+          newText: 'The changelog lives in CHANGELOG.md at the repository root',
+          evidence: [coordinator],
+          status: 'pending',
+        }),
+      ]);
+      expect(item?.memories).toEqual([
+        expect.objectContaining({
+          body: 'Tasks that carry evidence pass review first time',
+          evidence: [tasks()[0]?.id],
+        }),
+      ]);
+      expect((await needs()).filter((entry) => entry.kind === 'memory')).toEqual([]);
+
+      // Nothing reaches a prompt before the person decides.
+      const before = await prompt();
+      expect(before).toContain('docs/CHANGELOG.md');
+      expect(before).not.toContain('at the repository root');
+      expect(before).not.toContain('pass review first time');
+
+      const proposal = item?.proposals[0] as ReviewProposal;
+      expect((await decide(proposal, 'accept')).status).toBe(200);
+      const after = await prompt();
+      expect(after).toContain('CHANGELOG.md at the repository root');
+      expect(after).not.toContain('docs/CHANGELOG.md');
+      // An approved addition goes through the ordinary memory route, and not before.
+      expect(after).not.toContain('pass review first time');
+      const addition = item?.memories[0] as ProjectMemory;
+      expect(
+        (
+          await request(`/api/v1/projects/${projectId}/memories/${addition.id}`, {
+            body: addition.body,
+          })
+        ).status,
+      ).toBe(200);
+      let next: LiveTurnOptions | undefined;
+      script('coordinator', async (turn) => {
+        next = turn;
+        return done;
+      });
+      await start('Another request');
+      await until(() => !!next, 'the next coordinator');
+      expect(next?.instructions).toContain('CHANGELOG.md at the repository root');
+      expect(next?.instructions).toContain('pass review first time');
+      expect(await reviewItems()).toEqual([]);
+      // The next pass starts from this one.
+      expect(store.orchestration.lastDoneReviewStart(projectId)).toBe(latest()?.startedAt);
+    });
+
+    it('marks a revision stale when the note changed after it was proposed, and rejects without writing', async () => {
+      const edited = await addNote('Use npm for installs');
+      const dropped = await addNote('Run the linter before tests');
+      const coordinator = await finishedSession();
+      script('review', async (turn) => {
+        await call(turn, 'memory_revise', {
+          memoryId: edited.id,
+          newBody: 'Use pnpm for installs',
+          reason: 'The lockfile is pnpm',
+          evidence: [coordinator],
+        });
+        await call(turn, 'memory_retire', {
+          memoryId: dropped.id,
+          reason: 'Nobody ran it',
+          evidence: [coordinator],
+        });
+        // A pending proposal cannot be proposed against twice.
+        expect(
+          (
+            await call(turn, 'memory_retire', {
+              memoryId: dropped.id,
+              reason: 'again',
+              evidence: [coordinator],
+            })
+          ).isError,
+        ).toBe(true);
+        await call(turn, 'review_done', { summary: 'Two changes' });
+        return done;
+      });
+      await startPass();
+      await ended();
+      const [item] = await reviewItems();
+      const [revise, retire] = item?.proposals as [ReviewProposal, ReviewProposal];
+      await request(`/api/v1/projects/${projectId}/memories/${edited.id}`, {
+        body: 'Use npm ci for installs',
+      });
+      const stale = await decide(revise, 'accept');
+      expect(stale.status).toBe(409);
+      expect(store.orchestration.reviewProposal(projectId, revise.id).status).toBe('stale');
+      expect(store.orchestration.memory(edited.id).body).toBe('Use npm ci for installs');
+      expect((await decide(revise, 'accept')).status).toBe(409);
+      // Rejecting keeps the note and drops the item.
+      expect((await decide(retire, 'reject')).status).toBe(200);
+      expect((await decide(retire, 'reject')).status).toBe(409);
+      expect(store.orchestration.memory(dropped.id).body).toBe('Run the linter before tests');
+      expect(await reviewItems()).toEqual([]);
+    });
+
+    it('proposes playbook and agent edits from a repeated failure; rejecting leaves both byte-identical', async () => {
+      const coordinator = await failedThreeTimes();
+      const taskId = tasks()[0]?.id ?? '';
+      const playbookBefore = playbook();
+      const fileBefore = await agentFile();
+      let input = '';
+      script('review', async (turn) => {
+        input = turn.instructions;
+        expect(
+          (
+            await call(turn, 'improvement_propose', {
+              target: 'playbook',
+              oldText: 'Always add a date to notes.',
+              newText: 'Always add an ISO date (YYYY-MM-DD) to notes, and say so in the report.',
+              reason: 'Three reviews failed the Dated criterion',
+              evidence: [coordinator, taskId],
+            })
+          ).isError,
+        ).toBeUndefined();
+        expect(
+          (
+            await call(turn, 'improvement_propose', {
+              target: { agentId: CODEX },
+              oldText: 'Keep diffs small.',
+              newText: 'Keep diffs small and date every note you write.',
+              reason: 'The worker never dated its notes',
+              evidence: [taskId],
+            })
+          ).isError,
+        ).toBeUndefined();
+        await call(turn, 'review_done', { summary: 'One agent failed the same criterion' });
+        return done;
+      });
+      await startPass();
+      await ended();
+      // The pass saw the escalation.
+      expect(input).toContain('revision_limit');
+      expect(input).toContain('(escalated); 2 revisions');
+      expect(input).toContain('Always add a date to notes.');
+      expect(input).toContain('Never touch config files.');
+      const [item] = await reviewItems();
+      expect(item?.proposals.map((proposal) => [proposal.kind, proposal.targetId])).toEqual([
+        ['playbook', `project:${projectId}`],
+        ['agent', CODEX],
+      ]);
+      // Nothing is applied by proposing.
+      expect(playbook()).toBe(playbookBefore);
+      expect((await agentFile()).equals(fileBefore)).toBe(true);
+      for (const proposal of item?.proposals ?? [])
+        expect((await decide(proposal, 'reject')).status).toBe(200);
+      expect(playbook()).toBe(playbookBefore);
+      expect((await agentFile()).equals(fileBefore)).toBe(true);
+      expect(
+        store.orchestration.reviewProposals(projectId).map((proposal) => proposal.status),
+      ).toEqual(['rejected', 'rejected']);
+      expect(await reviewItems()).toEqual([]);
+    });
+
+    it('accepts playbook and agent edits through the save paths, and goes stale if the text moved', async () => {
+      const coordinator = await failedThreeTimes();
+      script('review', async (turn) => {
+        await call(turn, 'improvement_propose', {
+          target: 'playbook',
+          oldText: 'Always add a date to notes.',
+          newText: 'Always add an ISO date to notes.',
+          reason: 'Dated criterion failed',
+          evidence: [coordinator],
+        });
+        await call(turn, 'improvement_propose', {
+          target: 'playbook',
+          oldText: 'Keep tasks small.',
+          newText: 'Keep tasks to one file.',
+          reason: 'Also small',
+          evidence: [coordinator],
+        });
+        await call(turn, 'improvement_propose', {
+          target: { agentId: CODEX },
+          oldText: 'Keep diffs small.',
+          newText: 'Keep diffs small and date every note.',
+          reason: 'Never dated',
+          evidence: [coordinator],
+        });
+        await call(turn, 'review_done', { summary: 'Three edits' });
+        return done;
+      });
+      await startPass();
+      await ended();
+      const [first, second, agent] = (await reviewItems())[0]?.proposals as ReviewProposal[] as [
+        ReviewProposal,
+        ReviewProposal,
+        ReviewProposal,
+      ];
+      const fileBefore = (await agentFile()).toString();
+      // The person edits the replacement when accepting.
+      expect(
+        (await decide(first, 'accept', { newText: 'Always add an ISO 8601 date to notes.' }))
+          .status,
+      ).toBe(200);
+      expect(playbook()).toBe('Always add an ISO 8601 date to notes. Keep tasks small.');
+      // The playbook moved under the second proposal, which no longer matches.
+      const {
+        projectId: _,
+        updatedAt: __,
+        ...current
+      } = store.orchestration.projectSettings(projectId);
+      store.orchestration.saveProjectSettings(projectId, {
+        ...current,
+        instructions: 'Always add an ISO 8601 date to notes. Keep every task small.',
+      });
+      expect((await decide(second, 'accept')).status).toBe(409);
+      expect(store.orchestration.reviewProposal(projectId, second.id).status).toBe('stale');
+      expect(playbook()).toBe('Always add an ISO 8601 date to notes. Keep every task small.');
+      // The agent file is written with its current hash, and the rest of it is kept.
+      expect((await decide(agent, 'accept')).status).toBe(200);
+      expect((await agentFile()).toString()).toBe(
+        fileBefore.replace('Keep diffs small.', 'Keep diffs small and date every note.'),
+      );
+      expect(library.get(CODEX).prompt).toContain('Keep diffs small and date every note.');
+      expect(store.orchestration.reviewProposal(projectId, agent.id).status).toBe('accepted');
+    });
+
+    it('marks an agent edit stale on a 409 from the library, keeps the file the person wrote, and applies nothing', async () => {
+      const coordinator = await failedThreeTimes();
+      script('review', async (turn) => {
+        await call(turn, 'improvement_propose', {
+          target: { agentId: CODEX },
+          oldText: 'Keep diffs small.',
+          newText: 'Keep diffs small and date every note.',
+          reason: 'Never dated',
+          evidence: [coordinator],
+        });
+        await call(turn, 'review_done', { summary: 'One edit' });
+        return done;
+      });
+      await startPass();
+      await ended();
+      const [agent] = (await reviewItems())[0]?.proposals as ReviewProposal[];
+      // The file changes on disk before the engine has rescanned it, so the save is refused.
+      const edited = `${(await agentFile()).toString()}\nAlso run the linter.\n`;
+      await writeFile(join(directory, 'agents', `${CODEX}.md`), edited);
+      expect((await decide(agent as ReviewProposal, 'accept')).status).toBe(409);
+      expect((await agentFile()).toString()).toBe(edited);
+      expect(store.orchestration.reviewProposal(projectId, agent?.id ?? '').status).toBe('stale');
+      expect(await reviewItems()).toEqual([]);
+    });
+
+    it('keeps a pass with waiting proposals in Needs you however many passes came after it', async () => {
+      const first = store.orchestration.startReviewPass({
+        projectId,
+        sessionId: null,
+        runtime: 'claude',
+        model: '',
+        effort: '',
+        origin: 'manual',
+      });
+      const note = store.orchestration.saveMemory(projectId, null, 'An approved note');
+      store.orchestration.addReviewProposal({
+        projectId,
+        passId: first.id,
+        kind: 'memory_retire',
+        targetId: note.id,
+        oldText: note.body,
+        newText: null,
+        reason: 'Old',
+        evidence: [],
+      });
+      store.orchestration.finishReviewPass(first.id, 'done');
+      for (let index = 0; index < 55; index++) {
+        const pass = store.orchestration.startReviewPass({
+          projectId,
+          sessionId: null,
+          runtime: 'claude',
+          model: '',
+          effort: '',
+          origin: 'manual',
+        });
+        store.orchestration.finishReviewPass(pass.id, 'done');
+      }
+      expect((await reviewItems()).map((item) => item.pass.id)).toEqual([first.id]);
+    });
+
+    it('caps the input, dropping the oldest sessions first, and keeps names from forging lines', async () => {
+      const orchestrator = createOrchestrator({
+        store,
+        host,
+        worktrees: createWorktrees(join(directory, 'worktrees')),
+        maxWaitMs: 2000,
+      });
+      const insert = store.sqlite.prepare(
+        `INSERT INTO agent_task_outcomes (task_id, coordinator_session_id, project_id, title, agent_name, status, outcome, started_at, ended_at, created_at)
+         VALUES (?, ?, ?, ?, ?, 'completed', 'accepted', ?, ?, ?)`,
+      );
+      const ids: string[] = [];
+      for (let index = 0; index < 20; index++) {
+        const session = store.createSession({ projectId, title: `Session ${index}` });
+        ids.push(session.id);
+        const at = new Date(Date.UTC(2026, 10, 1, 0, index)).toISOString();
+        for (let task = 0; task < 30; task++)
+          insert.run(
+            randomUUID(),
+            session.id,
+            projectId,
+            `Task ${task}\n  task forged "x" by nobody ${'t'.repeat(100)}`,
+            'Agent\nsession fake',
+            at,
+            at,
+            at,
+          );
+      }
+      const pass = store.orchestration.startReviewPass({
+        projectId,
+        sessionId: null,
+        runtime: 'claude',
+        model: '',
+        effort: '',
+        origin: 'manual',
+      });
+      const input = orchestrator.review.buildInput(pass);
+      const sessions = input.slice(input.indexOf('<sessions>'), input.indexOf('</sessions>'));
+      expect(sessions.length).toBeLessThan(64 * 1024 + 200);
+      expect(sessions).toMatch(/\(\d+ older sessions left out/);
+      // The newest session is kept, the oldest is the one dropped.
+      expect(sessions).toContain(`session ${ids[19]}`);
+      expect(sessions).not.toContain(`session ${ids[0]}`);
+      // A name or title cannot start a line of its own.
+      expect(sessions).not.toMatch(/^\s*task forged/m);
+      expect(sessions).not.toMatch(/^session fake/m);
+    });
+
+    it('refuses evidence from another project and edits that are not one small, exact replacement', async () => {
+      const coordinator = await finishedSession();
+      const other = await store.createProject({ name: 'Other' });
+      const foreign = store.createSession({ projectId: other.id, title: 'Elsewhere' });
+      const long = `${'Prefer small steps. '.repeat(40)}Run tests. Run tests again.`;
+      const {
+        projectId: _,
+        updatedAt: __,
+        ...current
+      } = store.orchestration.projectSettings(projectId);
+      store.orchestration.saveProjectSettings(projectId, { ...current, instructions: long });
+      const refusals: string[] = [];
+      const note = async (promise: Promise<{ text: string; isError?: boolean }>) => {
+        const result = await promise;
+        expect(result.isError).toBe(true);
+        refusals.push(result.text);
+      };
+      script('review', async (turn) => {
+        await note(call(turn, 'memory_propose', { body: 'A fact', evidence: [foreign.id] }));
+        await note(
+          call(turn, 'memory_propose', { body: 'A fact', evidence: [coordinator, 'made-up-id'] }),
+        );
+        await note(
+          call(turn, 'improvement_propose', {
+            target: 'playbook',
+            oldText: 'Run tests again.',
+            newText: 'Run the suite.',
+            reason: 'r',
+            evidence: [foreign.id],
+          }),
+        );
+        await note(
+          call(turn, 'improvement_propose', {
+            target: 'playbook',
+            oldText: 'Run tests',
+            newText: 'Run the suite',
+            reason: 'r',
+            evidence: [coordinator],
+          }),
+        );
+        await note(
+          call(turn, 'improvement_propose', {
+            target: 'playbook',
+            oldText: long.slice(0, long.length - 5),
+            newText: 'Short.',
+            reason: 'r',
+            evidence: [coordinator],
+          }),
+        );
+        await note(
+          call(turn, 'improvement_propose', {
+            target: 'playbook',
+            oldText: 'Not in it',
+            newText: 'x',
+            reason: 'r',
+            evidence: [coordinator],
+          }),
+        );
+        await note(
+          call(turn, 'improvement_propose', {
+            target: { agentId: 'not-on-the-team' },
+            oldText: 'x',
+            newText: 'y',
+            reason: 'r',
+            evidence: [coordinator],
+          }),
+        );
+        return done;
+      });
+      await startPass();
+      await ended();
+      expect(refusals[0]).toContain(`not found in this project: ${foreign.id}`);
+      expect(refusals[1]).toContain('made-up-id');
+      expect(refusals[2]).toContain('not found in this project');
+      expect(refusals[3]).toContain('appears 2 times');
+      expect(refusals[4]).toContain('nearly all');
+      expect(refusals[5]).toContain('does not appear');
+      expect(refusals[6]).toContain('not an agent on this project');
+      // No review_done: the pass fails, and what it proposed stays waiting.
+      expect(latest()).toMatchObject({
+        status: 'failed',
+        error: expect.stringContaining('review_done'),
+      });
+      expect(store.orchestration.reviewProposals(projectId)).toEqual([]);
+      expect(playbook()).toBe(long);
+    });
+
+    it('allows three improvements per pass and refuses a fourth', async () => {
+      const coordinator = await finishedSession();
+      const {
+        projectId: _,
+        updatedAt: __,
+        ...current
+      } = store.orchestration.projectSettings(projectId);
+      store.orchestration.saveProjectSettings(projectId, {
+        ...current,
+        instructions: `${'Keep the plan short and clear for the reader. '.repeat(20)}Alpha. Beta. Gamma. Delta.`,
+      });
+      const results: (boolean | undefined)[] = [];
+      script('review', async (turn) => {
+        for (const word of ['Alpha.', 'Beta.', 'Gamma.', 'Delta.'])
+          results.push(
+            (
+              await call(turn, 'improvement_propose', {
+                target: 'playbook',
+                oldText: word,
+                newText: `${word} Indeed.`,
+                reason: 'Because',
+                evidence: [coordinator],
+              })
+            ).isError,
+          );
+        await call(turn, 'review_done', { summary: 'Four tried' });
+        return done;
+      });
+      await startPass();
+      await ended();
+      expect(results).toEqual([undefined, undefined, undefined, true]);
+      expect(store.orchestration.reviewProposals(projectId)).toHaveLength(3);
+    });
+
+    it('refuses an addition that would overflow memory until retirements make room', async () => {
+      const coordinator = await finishedSession();
+      const notes = Array.from({ length: 8 }, (_, index) =>
+        store.orchestration.saveMemory(projectId, null, `${index} ${'x'.repeat(497)}`),
+      );
+      const results: { isError?: boolean; text: string }[] = [];
+      script('review', async (turn) => {
+        const add = (body: string) =>
+          call(turn, 'memory_propose', { body, evidence: [coordinator] });
+        // 4,000 of 4,000 is used: nothing fits.
+        results.push(await add('A new note'));
+        results.push(
+          await call(turn, 'memory_retire', {
+            memoryId: notes[0]?.id,
+            reason: 'Stale',
+            evidence: [coordinator],
+          }),
+        );
+        results.push(await add('A new note'));
+        await call(turn, 'review_done', { summary: 'Made room' });
+        return done;
+      });
+      await startPass();
+      await ended();
+      expect(results[0]).toMatchObject({ isError: true });
+      expect(results[0]?.text).toContain('memory_retire');
+      expect(results[1]?.isError).toBeUndefined();
+      expect(results[2]?.isError).toBeUndefined();
+      expect(latest()?.status).toBe('done');
+    });
+
+    it('fails a pass that ends without review_done, keeping what it proposed', async () => {
+      const coordinator = await finishedSession();
+      script('review', async (turn) => {
+        await call(turn, 'memory_propose', { body: 'A durable fact', evidence: [coordinator] });
+        return done;
+      });
+      await startPass();
+      await ended();
+      expect(latest()).toMatchObject({
+        status: 'failed',
+        error: expect.stringContaining('without calling review_done'),
+      });
+      const [item] = await reviewItems();
+      expect(item?.pass.status).toBe('failed');
+      expect(item?.memories.map((memory) => memory.body)).toEqual(['A durable fact']);
+    });
+
+    it('fails a pass whose turn fails, and refuses tools after the pass ends', async () => {
+      const coordinator = await finishedSession();
+      let late: LiveTurnOptions | undefined;
+      script('review', async (turn) => {
+        late = turn;
+        return { status: 'failed', error: 'The runtime crashed' };
+      });
+      await startPass();
+      await ended();
+      expect(latest()).toMatchObject({ status: 'failed', error: 'The runtime crashed' });
+      const result = await call(late as LiveTurnOptions, 'memory_propose', {
+        body: 'Too late',
+        evidence: [coordinator],
+      });
+      expect(result.isError).toBe(true);
+      expect(store.orchestration.memories(projectId)).toEqual([]);
+    });
+
+    it('answers a second pass with 409, and stops one on request', async () => {
+      await finishedSession();
+      let running = false;
+      script('review', async (turn) => {
+        running = true;
+        await new Promise<void>((resolve) =>
+          turn.signal.addEventListener('abort', () => resolve(), { once: true }),
+        );
+        return { status: 'interrupted', error: null };
+      });
+      const first = await startPass();
+      expect(first.status).toBe(201);
+      await until(() => running, 'the review turn');
+      const { pass } = (await first.json()) as { pass: ReviewPass };
+      expect(pass).toMatchObject({
+        status: 'running',
+        runtime: 'claude',
+        model: 'm',
+        effort: 'high',
+      });
+      const second = await startPass();
+      expect(second.status).toBe(409);
+      expect(((await second.json()) as { error: string }).error).toContain('already running');
+      const listed = (await (
+        await request(`/api/v1/projects/${projectId}/review-passes`)
+      ).json()) as {
+        passes: ReviewPass[];
+      };
+      expect(listed.passes.map((item) => item.id)).toEqual([pass.id]);
+      const stopped = await request(
+        `/api/v1/projects/${projectId}/review-passes/${pass.id}/cancel`,
+        {},
+      );
+      expect(stopped.status).toBe(200);
+      await ended();
+      expect(latest()?.status).toBe('cancelled');
+      expect(
+        (await request(`/api/v1/projects/${projectId}/review-passes/${pass.id}/cancel`, {})).status,
+      ).toBe(409);
+      // A stopped pass frees the slot.
+      script('review', async (turn) => {
+        await call(turn, 'review_done', { summary: 'Fine' });
+        return done;
+      });
+      expect((await startPass()).status).toBe(201);
+      await until(() => latest()?.status === 'done', 'the second pass');
+    });
+
+    it('refuses a pass without a runtime or for an unknown project', async () => {
+      expect((await startPass({})).status).toBe(400);
+      expect((await startPass({ runtime: 'claude', extra: true })).status).toBe(400);
+      expect(
+        (await request('/api/v1/projects/nope/review-passes', { runtime: 'claude' })).status,
+      ).toBe(404);
+      expect(store.orchestration.reviewPasses(projectId)).toEqual([]);
+    });
+
+    describe('nightly schedule', () => {
+      let clock: Date;
+      const outcomeRow = (project: string, createdAt: string, task = randomUUID()) =>
+        store.sqlite
+          .prepare(
+            `INSERT INTO agent_task_outcomes (task_id, coordinator_session_id, project_id, status, outcome, started_at, ended_at, created_at)
+             VALUES (?, 'c', ?, 'completed', 'accepted', ?, ?, ?)`,
+          )
+          .run(task, project, createdAt, createdAt, createdAt);
+      const nightly = (project: string, runtime: 'claude' | 'codex' = 'claude') => {
+        const {
+          projectId: _,
+          updatedAt: __,
+          ...current
+        } = store.orchestration.projectSettings(project);
+        store.orchestration.saveProjectSettings(project, {
+          ...current,
+          reviewSchedule: 'nightly',
+          reviewRuntime: runtime,
+          reviewModel: 'm',
+          reviewEffort: 'low',
+        });
+      };
+      const team = (project: string) => {
+        const {
+          projectId: _,
+          updatedAt: __,
+          ...current
+        } = store.orchestration.projectSettings(project);
+        store.orchestration.saveProjectSettings(project, {
+          ...current,
+          workers: members(CODEX),
+          defaultWorkerConfigId: CODEX,
+        });
+      };
+      const scheduled = (reviewScheduleIntervalMs?: number) => {
+        const worktrees = createWorktrees(join(directory, 'worktrees'));
+        return createOrchestrator({
+          store,
+          host,
+          worktrees,
+          maxWaitMs: 2000,
+          reviewClock: () => clock,
+          reviewScheduleIntervalMs,
+        });
+      };
+      beforeEach(() => {
+        clock = new Date();
+        script('review', async (turn) => {
+          await call(turn, 'review_done', { summary: 'Looked' });
+          return done;
+        });
+      });
+
+      it('starts a pass only for nightly projects with new outcomes and none within 20 hours', async () => {
+        const quiet = await store.createProject({ name: 'Quiet' });
+        const off = await store.createProject({ name: 'Off' });
+        for (const project of [quiet.id, off.id]) team(project);
+        nightly(projectId);
+        nightly(quiet.id);
+        outcomeRow(projectId, '2026-11-01T00:00:00.000Z');
+        outcomeRow(off.id, '2026-11-01T00:00:00.000Z');
+        const o = scheduled();
+        // Nothing runs at construction, and only the project with outcomes and the opt-in starts.
+        expect(store.orchestration.reviewPasses(projectId)).toEqual([]);
+        const started = await o.review.checkSchedule();
+        expect(started).toHaveLength(1);
+        await until(() => latest()?.status === 'done', 'the scheduled pass');
+        expect(latest()).toMatchObject({
+          id: started[0],
+          origin: 'scheduled',
+          model: 'm',
+          effort: 'low',
+        });
+        expect(store.orchestration.reviewPasses(quiet.id)).toEqual([]);
+        expect(store.orchestration.reviewPasses(off.id)).toEqual([]);
+        // Inside 20 hours, even with a new outcome row.
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        outcomeRow(projectId, new Date().toISOString());
+        clock = new Date(Date.now() + 19 * 3_600_000);
+        expect(await o.review.checkSchedule()).toEqual([]);
+        // Past 20 hours: the new row starts a pass that reads from the last finished one.
+        clock = new Date(Date.now() + 21 * 3_600_000);
+        script('review', async (turn) => {
+          await call(turn, 'review_done', { summary: 'Again' });
+          return done;
+        });
+        const again = await o.review.checkSchedule();
+        expect(again).toHaveLength(1);
+        await until(
+          () =>
+            store.orchestration.reviewPasses(projectId).length === 2 && latest()?.status === 'done',
+          'the second pass',
+        );
+        expect(latest()?.since).toBe(store.orchestration.reviewPasses(projectId)[1]?.startedAt);
+        // Nothing new since that pass: past 20 hours again, still no pass.
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        clock = new Date(Date.now() + 48 * 3_600_000);
+        expect(await o.review.checkSchedule()).toEqual([]);
+      });
+
+      it('skips a project with a pass already running, and records a failed start on a pass row', async () => {
+        nightly(projectId, 'codex');
+        outcomeRow(projectId, '2026-11-01T00:00:00.000Z');
+        const o = scheduled();
+        const codex = available.find((item) => item.runtime === 'codex');
+        if (!codex) throw new Error('missing runtime');
+        codex.available = false;
+        codex.detail = 'Not signed in';
+        try {
+          // The failure is recorded, never thrown out of the check.
+          expect(await o.review.checkSchedule()).toEqual([]);
+        } finally {
+          codex.available = true;
+          codex.detail = 'Signed in';
+        }
+        expect(latest()).toMatchObject({
+          status: 'failed',
+          origin: 'scheduled',
+          error: expect.stringContaining('Not signed in'),
+        });
+        // A failed pass is not a reason to try again at once.
+        expect(await o.review.checkSchedule()).toEqual([]);
+        expect(store.orchestration.reviewPasses(projectId)).toHaveLength(1);
+        // Nor does a running one get a second.
+        store.orchestration.finishReviewPass(latest()?.id ?? '', 'failed');
+        store.orchestration.startReviewPass({
+          projectId,
+          sessionId: null,
+          runtime: 'claude',
+          model: '',
+          effort: '',
+          origin: 'manual',
+        });
+        clock = new Date(Date.now() + 48 * 3_600_000);
+        expect(await o.review.checkSchedule()).toEqual([]);
+      });
+
+      it('checks on a timer after the interval, not at start, and stops when closed', async () => {
+        nightly(projectId);
+        outcomeRow(projectId, '2026-11-01T00:00:00.000Z');
+        const o = scheduled(40);
+        o.startReviewSchedule();
+        expect(store.orchestration.reviewPasses(projectId)).toEqual([]);
+        await until(
+          () => store.orchestration.reviewPasses(projectId).length === 1,
+          'the first check',
+        );
+        await until(() => latest()?.status === 'done', 'the scheduled pass');
+        o.close();
+        const count = store.orchestration.reviewPasses(projectId).length;
+        outcomeRow(projectId, '2999-01-01T00:00:00.000Z');
+        clock = new Date(Date.now() + 48 * 3_600_000);
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        expect(store.orchestration.reviewPasses(projectId)).toHaveLength(count);
+      });
+    });
   });
 
   it('requires a plan after one QUICK task and pauses after wakes without progress', async () => {
@@ -1333,6 +2323,9 @@ describe('coordinated sessions', () => {
     expect(stopped.status).toBe(200);
     await until(() => tasks()[0]?.status === 'cancelled', 'cancelled');
     expect(tasks()[0]?.cancelRequested).toBe(true);
+    const { tasks: rows, sessions } = await outcomes();
+    expect(rows).toEqual([expect.objectContaining({ outcome: 'cancelled', status: 'cancelled' })]);
+    expect(sessions[0]).toMatchObject({ tasksTotal: 1, tasksCancelled: 1 });
   });
 
   /** A worker's task, delegated and left as its turn ended, with a picked skill to send it. */

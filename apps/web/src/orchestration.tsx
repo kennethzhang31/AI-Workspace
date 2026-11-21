@@ -10,19 +10,13 @@ import type {
   NeedsYouItem,
   Project,
   ProjectAgentSettings,
-  ProjectMemory,
   RuntimeModel,
   Session,
   TaskOverlap,
   TeamMember,
   WorkerRole,
 } from '@ai-workspace/shared';
-import {
-  COORDINATOR_GUIDANCE_BYTES,
-  ORCHESTRATION_LIMITS,
-  utf8Length,
-  WORKER_ROLES,
-} from '@ai-workspace/shared';
+import { COORDINATOR_GUIDANCE_BYTES, utf8Length, WORKER_ROLES } from '@ai-workspace/shared';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Plus, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
@@ -38,6 +32,7 @@ import {
 import type { createApi } from './api';
 import { Button } from './button';
 import { Modal } from './modal';
+import { MemoryProposal, ReviewNeeds } from './review';
 import { useDismissDetails } from './use-dismiss';
 
 type Api = ReturnType<typeof createApi>;
@@ -62,8 +57,8 @@ export interface ModelChoice {
   effort: string;
 }
 const COORDINATOR_KEY = 'ai-workspace.coordinator';
-/** The last runtime, model and effort picked for a coordinator; Claude Code defaults otherwise. */
-export function rememberedCoordinator(): ModelChoice {
+/** The last runtime, model and effort picked for a coordinator in this browser, if any. */
+export function savedCoordinator(): ModelChoice | null {
   try {
     const saved = JSON.parse(localStorage.getItem(COORDINATOR_KEY) ?? 'null') as ModelChoice;
     if (saved && (saved.runtime === 'claude' || saved.runtime === 'codex'))
@@ -71,7 +66,11 @@ export function rememberedCoordinator(): ModelChoice {
   } catch {
     /* Storage can be unavailable or hold something else; fall back to the defaults. */
   }
-  return { runtime: 'claude', model: '', effort: '' };
+  return null;
+}
+/** The last runtime, model and effort picked for a coordinator; Claude Code defaults otherwise. */
+export function rememberedCoordinator(): ModelChoice {
+  return savedCoordinator() ?? { runtime: 'claude', model: '', effort: '' };
 }
 const SINGLE_KEY = 'ai-workspace.single-agent';
 /** The last runtime, model and effort picked for a single-agent session, if any. */
@@ -314,6 +313,10 @@ export function agentSettingsFor(
       teamId: null,
       setupCommand: '',
       instructions: '',
+      reviewSchedule: 'off',
+      reviewRuntime: null,
+      reviewModel: '',
+      reviewEffort: '',
       workers: [],
       defaultWorkerConfigId: null,
       permission: 'ask',
@@ -1501,7 +1504,9 @@ export function NeedsYou({
                   ? item.messageId
                   : item.kind === 'memory'
                     ? item.memory.id
-                    : `stalled-${item.sessionId}`
+                    : item.kind === 'review'
+                      ? `review-${item.pass.id}`
+                      : `stalled-${item.sessionId}`
             }
           >
             <p className="fine">
@@ -1528,6 +1533,15 @@ export function NeedsYou({
               <MemoryProposal
                 api={api}
                 memory={item.memory}
+                onDone={async () => {
+                  await needs.refetch();
+                  void client.invalidateQueries({ queryKey: ['workspace'] });
+                }}
+              />
+            ) : item.kind === 'review' ? (
+              <ReviewNeeds
+                api={api}
+                item={item}
                 onDone={async () => {
                   await needs.refetch();
                   void client.invalidateQueries({ queryKey: ['workspace'] });
@@ -1563,70 +1577,6 @@ export function NeedsYou({
         ))}
       </ul>
     </section>
-  );
-}
-
-/** A note a coordinator proposed for project memory: approve as is or edited, or reject. */
-function MemoryProposal({
-  api,
-  memory,
-  onDone,
-}: {
-  api: Api;
-  memory: ProjectMemory;
-  onDone: () => Promise<void>;
-}) {
-  const [draft, setDraft] = useState(memory.body);
-  const [error, setError] = useState('');
-  const [pending, setPending] = useState(false);
-  const act = async (action: () => Promise<unknown>) => {
-    setPending(true);
-    setError('');
-    try {
-      await action();
-      await onDone();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Request failed.');
-    } finally {
-      setPending(false);
-    }
-  };
-  return (
-    <div className="needs-question">
-      <AgentGlyph name="alert" />
-      <div>
-        <strong>The coordinator proposes a project memory note</strong>
-        <label className="fine">
-          New coordinators on this project will read it. Edit before approving if needed.
-          <textarea
-            value={draft}
-            rows={3}
-            maxLength={ORCHESTRATION_LIMITS.memoryNoteChars}
-            onChange={(event) => setDraft(event.target.value)}
-          />
-        </label>
-        <div className="approval-actions">
-          <Button
-            disabled={pending || !draft.trim()}
-            onClick={() => void act(() => api.saveMemory(memory.projectId, memory.id, draft))}
-          >
-            Approve
-          </Button>
-          <Button
-            variant="secondary"
-            disabled={pending}
-            onClick={() => void act(() => api.deleteMemory(memory.projectId, memory.id))}
-          >
-            Reject
-          </Button>
-        </div>
-        {error && (
-          <p className="fine error" role="alert">
-            {error}
-          </p>
-        )}
-      </div>
-    </div>
   );
 }
 

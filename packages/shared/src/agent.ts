@@ -136,6 +136,14 @@ export const ORCHESTRATION_LIMITS = {
   memoryNoteChars: 500,
   memoryChars: 4000,
   memoryPending: 10,
+  /** A review pass: improvement proposals per pass, and the size of one edit and its reason. */
+  improvementsPerPass: 3,
+  improvementTextChars: 2000,
+  reviewReasonChars: 600,
+  reviewEvidenceIds: 20,
+  /** What a review pass is shown of the person's messages: each, and all together. */
+  reviewMessageChars: 1000,
+  reviewMessagesChars: 12_000,
   /** A session summary written by the coordinator at a rebuild. */
   sessionSummaryChars: 4000,
   /** A reviewer's brief: the implementer's diff and its new files, bounded. */
@@ -175,6 +183,11 @@ export interface ProjectAgentSettings extends OrchestrationCaps {
    * --offline`. Empty by default; only the person sets it, here.
    */
   setupCommand: string;
+  /** Whether a review pass starts by itself each night, and what it runs on when it does. */
+  reviewSchedule: 'off' | 'nightly';
+  reviewRuntime: AgentRuntime | null;
+  reviewModel: string;
+  reviewEffort: string;
   /** None means every usable agent in the library may be delegated to. */
   workers: TeamMember[];
   defaultWorkerConfigId: string | null;
@@ -208,6 +221,11 @@ export const projectAgentSettingsInput = z
     setupCommand: unicode
       .pipe(z.string().trim().max(ORCHESTRATION_LIMITS.setupCommandChars))
       .optional(),
+    /** Left out of a save, the current schedule and its runtime, model and effort are kept. */
+    reviewSchedule: z.enum(['off', 'nightly']).optional(),
+    reviewRuntime: agentRuntimeSchema.nullable().optional(),
+    reviewModel: modelId.optional(),
+    reviewEffort: agentEffortSchema.optional(),
     workers: z.array(teamMember).max(32),
     defaultWorkerConfigId: agentIdSchema.nullable(),
     permission: agentPermissionSchema,
@@ -424,6 +442,15 @@ export type NeedsYouItem =
       memory: ProjectMemory;
     }
   | {
+      /** What one review pass proposed: new notes, and changes to notes, the playbook and agents. */
+      kind: 'review';
+      sessionId: string;
+      sessionTitle: string;
+      pass: ReviewPass;
+      proposals: ReviewProposal[];
+      memories: ProjectMemory[];
+    }
+  | {
       kind: 'question';
       sessionId: string;
       sessionTitle: string;
@@ -437,10 +464,145 @@ export interface ProjectMemory {
   id: string;
   projectId: string;
   body: string;
-  status: 'pending' | 'approved';
+  /** A rejected proposal is kept for the review pass; it never reaches a prompt or Needs you. */
+  status: 'pending' | 'approved' | 'rejected';
   sessionId: string | null;
+  /** The review pass that proposed it, when one did, and the session or task IDs it cited. */
+  reviewPassId: string | null;
+  evidence: string[];
   createdAt: string;
   updatedAt: string;
+}
+export type ReviewPassStatus = 'running' | 'done' | 'failed' | 'cancelled';
+/** One run of the review agent over the sessions since the previous finished pass. */
+export interface ReviewPass {
+  id: string;
+  projectId: string;
+  /** The review agent's session; null once that session is deleted. */
+  sessionId: string | null;
+  runtime: AgentRuntime;
+  model: string;
+  effort: string;
+  status: ReviewPassStatus;
+  origin: 'manual' | 'scheduled';
+  /** Outcome rows written after this time were the pass's input; null for the first pass. */
+  since: string | null;
+  /** What the agent said it found, from `review_done`. */
+  summary: string;
+  error: string | null;
+  startedAt: string;
+  endedAt: string | null;
+}
+/** `playbook` and `agent` are step 4's edits; the memory kinds change an approved note. */
+export type ReviewProposalKind = 'memory_revise' | 'memory_retire' | 'playbook' | 'agent';
+export interface ReviewProposal {
+  id: string;
+  projectId: string;
+  reviewPassId: string;
+  kind: ReviewProposalKind;
+  /** A note's id, `team:<id>` or `project:<id>` for a playbook, or an agent's id. */
+  targetId: string;
+  /** The text the edit replaces; for a note, its whole body at the time. */
+  oldText: string;
+  /** The replacement; null when the note is retired. */
+  newText: string | null;
+  reason: string;
+  /** Session or task ids the claim rests on, all verified to belong to the project. */
+  evidence: string[];
+  /** `stale` means the target changed after the proposal, so it cannot be applied. */
+  status: 'pending' | 'accepted' | 'rejected' | 'stale';
+  createdAt: string;
+  decidedAt: string | null;
+  /** The eval gate's runs and verdict (agent proposals only); null until Evaluate has run. */
+  gateBaselineRunId: string | null;
+  gateCandidateRunId: string | null;
+  gateVerdict: 'better' | 'same' | 'worse' | 'inconclusive' | null;
+}
+/** Starting a pass: the runtime, model and effort the review agent runs on. */
+export const reviewPassInput = z
+  .object({
+    runtime: agentRuntimeSchema,
+    model: modelId.default(''),
+    effort: agentEffortSchema.default(''),
+  })
+  .strict();
+/** Accepting a proposal, optionally with the replacement text edited. */
+export const reviewDecisionInput = z
+  .object({
+    newText: z.string().trim().min(1).max(ORCHESTRATION_LIMITS.improvementTextChars).optional(),
+  })
+  .strict();
+/** How a task that reached a final state ended. `revision_limit` is an escalation. */
+export type TaskOutcomeKind =
+  | 'accepted'
+  | 'reported_failed'
+  | 'unreported'
+  | 'revision_limit'
+  | 'error'
+  | 'cancelled';
+/** The merge-time check on a task's accepted work; `none` when the task had no check. */
+export type TaskCheckResult = 'passed' | 'failed' | 'not_run' | 'none';
+/** One row per implementer or explorer task that reached a final state. */
+export interface TaskOutcome {
+  taskId: string;
+  coordinatorSessionId: string;
+  projectId: string;
+  title: string;
+  agentId: string | null;
+  agentName: string | null;
+  role: string | null;
+  runtime: string | null;
+  model: string | null;
+  effort: string | null;
+  status: 'completed' | 'failed' | 'cancelled';
+  outcome: TaskOutcomeKind;
+  escalated: boolean;
+  revisions: number;
+  /** The reviewer's per-criterion counts; null when no reviewer judged the task. */
+  reviewPassed: number | null;
+  reviewFailed: number | null;
+  check: TaskCheckResult | null;
+  approvalsAsked: number;
+  approvalsDenied: number;
+  inputTokens: number;
+  outputTokens: number;
+  startedAt: string;
+  endedAt: string;
+  wallMs: number;
+  /** When this row was last written; a task finished again after a resume is rewritten. */
+  createdAt: string;
+}
+/** One row per coordinator session, updated as it goes since there is no end-of-session event. */
+export interface SessionOutcome {
+  coordinatorSessionId: string;
+  projectId: string;
+  tasksTotal: number;
+  tasksAccepted: number;
+  tasksEscalated: number;
+  tasksCancelled: number;
+  finalReview: 'passed' | 'failed' | null;
+  stalled: boolean;
+  integrationHead: string | null;
+  /** The integration head is in the project's HEAD, checked read-only when the project is read. */
+  merged: boolean;
+  mergedCheckedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface AgentOutcomeSummary {
+  agentId: string;
+  name: string;
+  tasks: number;
+  accepted: number;
+  escalated: number;
+  cancelled: number;
+  /** Accepted over tasks that were not cancelled; null when there are none. */
+  acceptanceRate: number | null;
+}
+export interface ProjectOutcomes {
+  tasks: TaskOutcome[];
+  sessions: SessionOutcome[];
+  agents: AgentOutcomeSummary[];
 }
 export const projectMemoryInput = z
   .object({ body: z.string().trim().min(1).max(ORCHESTRATION_LIMITS.memoryNoteChars) })
@@ -564,6 +726,8 @@ export interface AgentSession {
   activeTurnId: string | null;
   lastError: string | null;
   updatedAt: string;
+  /** An eval run's hidden session: its transcript can be read but nobody can message it. */
+  hidden?: boolean;
 }
 /** Bounded per-session overview carried by /state; transcripts load only with their session. */
 export interface AgentSummary {

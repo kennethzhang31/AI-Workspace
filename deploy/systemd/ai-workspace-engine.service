@@ -4,6 +4,7 @@ Description=AI Workspace engine
 [Service]
 Type=exec
 WorkingDirectory=/srv/data/repos/ai-workspace
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=%h/.config/ai-workspace/managed.env
 ExecStart=/usr/bin/node --import /srv/data/repos/ai-workspace/node_modules/tsx/dist/loader.mjs /srv/data/repos/ai-workspace/packages/engine/src/main.ts
 Restart=on-failure
