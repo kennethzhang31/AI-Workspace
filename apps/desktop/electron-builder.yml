@@ -11,6 +11,7 @@ linux:
   category: Development
   icon: assets/icon.png
   executableName: ai-workspace
+  syncDesktopName: true
   maintainer: AI Workspace <noreply@localhost>
 deb:
   packageName: ai-workspace

@@ -12,10 +12,11 @@
     "start": "pnpm build && electron .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --root ../.. apps/desktop/src",
-    "package": "pnpm build && electron-builder --linux AppImage deb --publish never"
+    "package": "pnpm build && node -e \"require('node:fs').writeFileSync('dist/repo.json', JSON.stringify({ repo: require('node:path').resolve('../..') }))\" && electron-builder --linux AppImage deb --publish never"
   },
   "devDependencies": {
     "electron": "^39.0.0",
     "electron-builder": "^26.0.0"
-  }
+  },
+  "desktopName": "ai-workspace.desktop"
 }

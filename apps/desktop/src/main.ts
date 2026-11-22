@@ -1,5 +1,5 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -28,7 +28,17 @@ const run = promisify(execFile);
 const ENGINE_URL = engineUrl(process.env.AI_WORKSPACE_DESKTOP_URL);
 const ENGINE_ORIGIN = new URL(ENGINE_URL).origin;
 const UNIT = 'ai-workspace-engine.service';
-const repoRoot = process.env.AI_WORKSPACE_REPO ?? resolve(import.meta.dirname, '../../..');
+// `pnpm package` records the checkout it was built from, since a packaged app runs from /tmp or /opt.
+function bakedRepo(): string | undefined {
+  try {
+    const { repo } = JSON.parse(readFileSync(join(import.meta.dirname, 'repo.json'), 'utf8'));
+    return typeof repo === 'string' ? repo : undefined;
+  } catch {
+    return undefined;
+  }
+}
+const repoRoot =
+  process.env.AI_WORKSPACE_REPO ?? bakedRepo() ?? resolve(import.meta.dirname, '../../..');
 const engineSource = join(repoRoot, 'packages/engine/src/main.ts');
 const webIndex = join(repoRoot, 'apps/web/dist/index.html');
 
@@ -94,7 +104,9 @@ async function startEngineOnce(): Promise<void> {
     webBuilt: existsSync(webIndex),
   });
   if (strategy === 'no-sources')
-    return showOffline('No engine checkout found. Set AI_WORKSPACE_REPO to the repository path.');
+    return showOffline(
+      `No engine checkout at ${repoRoot}. Set AI_WORKSPACE_REPO to the repository path.`,
+    );
   if (strategy === 'build-web')
     return showOffline('The web UI is not built. Run: pnpm --filter @ai-workspace/web build');
   showOffline('Starting the engine...');

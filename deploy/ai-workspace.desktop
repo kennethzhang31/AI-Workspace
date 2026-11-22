@@ -7,4 +7,4 @@ Exec=pnpm --dir /srv/data/repos/ai-workspace --filter @ai-workspace/desktop star
 Icon=/srv/data/repos/ai-workspace/apps/desktop/assets/icon.png
 Terminal=false
 Categories=Development;
-StartupWMClass=AI Workspace
+StartupWMClass=ai-workspace
