@@ -22,8 +22,8 @@ import {
 
 /**
  * A fixed, decorative field of pixel creatures behind the workspace, drawn to the right of the
- * sidebar. The grid hairlines are CSS on .pixel-field at the same pitch as PITCH; the creatures are
- * one canvas. Colours come from --pixel-* tokens on the theme blocks. Creatures are drawn at dim
+ * sidebar. The grid hairlines are CSS on .pixel-field at the design pitch (RES cells across each
+ * hairline square); the creatures are one canvas. Colours come from --pixel-* tokens on the theme blocks. Creatures are drawn at dim
  * alpha wherever page text sits, so text keeps its contrast.
  */
 
@@ -41,7 +41,7 @@ const MEASURE_MS = 120;
 
 function readTheme(root: HTMLElement): FieldTheme {
   const theme = root.dataset.theme;
-  return theme === 'editorial' || theme === 'space' ? theme : 'zen';
+  return theme === 'editorial' || theme === 'space' || theme === 'dreamgirl' ? theme : 'zen';
 }
 
 function readPalette(root: HTMLElement): FieldPalette {
@@ -179,19 +179,26 @@ export function startPixelField(
       const o = orbitFor(scene);
       const text = [o.x, o.y, o.rx, o.ry].map((n) => n.toFixed(3)).join(',');
       if (layer.dataset.orbit !== text) layer.dataset.orbit = text;
+      // The orbit is in cells of this size; the browser check converts it to px.
+      if (layer.dataset.pitch !== String(PITCH)) layer.dataset.pitch = String(PITCH);
     }
+    // Most cells share a colour with the one before, and a canvas state write is not free at this
+    // cell count, so only changes are written.
+    let style = '';
+    let alpha = -1;
     for (const item of frameCells(scene, palette, step, { ghost, levels })) {
       const x = item.col * PITCH;
       const y = item.row * PITCH;
       if (item.fill) {
         // A translucent fill under a crisp glyph, as in the reference.
-        ctx.globalAlpha = item.alpha * item.fillAlpha;
-        ctx.fillStyle = item.fill;
+        const a = item.alpha * item.fillAlpha;
+        if (a !== alpha) ctx.globalAlpha = alpha = a;
+        if (item.fill !== style) ctx.fillStyle = style = item.fill;
         ctx.fillRect(x + CELL_GAP, y + CELL_GAP, cell, cell);
       }
       if (item.glyph) {
-        ctx.globalAlpha = item.alpha;
-        ctx.fillStyle = item.color;
+        if (item.alpha !== alpha) ctx.globalAlpha = alpha = item.alpha;
+        if (item.color !== style) ctx.fillStyle = style = item.color;
         ctx.fillText(item.glyph, x + PITCH / 2, y + PITCH / 2);
       }
     }
@@ -308,6 +315,8 @@ export function startPixelField(
     if (reduced) {
       halt();
       presence = target;
+      // A still frame is the rest pose: hair at its crown-to-tip start and the eyes open.
+      step = 0;
       paint();
     } else start();
   };

@@ -40,6 +40,26 @@ export function ChatReply({ message }: { message: ChatMessage }) {
           <div className="chat-thinking-text">{reasoning}</div>
         </details>
       )}
+      {message.tools.map((call) => (
+        <details className="chat-tool" key={call.id}>
+          <summary>
+            <span className="chat-tool-name">{call.name}</span>
+            <span className={`chat-tool-status ${call.status}`}>
+              {call.status === 'running' ? 'Running…' : call.status === 'ok' ? 'Done' : 'Failed'}
+            </span>
+          </summary>
+          <div className="chat-tool-text">
+            <strong>Arguments</strong>
+            <pre>{call.arguments || '{}'}</pre>
+            {call.status !== 'running' && (
+              <>
+                <strong>Result</strong>
+                <pre>{call.result}</pre>
+              </>
+            )}
+          </div>
+        </details>
+      ))}
       {answer ? (
         message.role === 'assistant' ? (
           <div className="agent-message">
@@ -167,7 +187,7 @@ export function ChatScreen({
       );
       void client.invalidateQueries({ queryKey: chatsKey });
       setNotice(
-        'Chat moved. Future messages include the project’s current instructions. No repository access or tools are enabled.',
+        'Chat moved. Future messages include the project’s current instructions. Chat can use only its read-only tools: no repository access, shell or writes.',
       );
     },
   });
@@ -210,6 +230,26 @@ export function ChatScreen({
                 messages: current.messages.map((item) =>
                   item.id === event.responseId
                     ? { ...item, [field]: item[field] + event.text }
+                    : item,
+                ),
+              },
+          );
+        } else if (event.event === 'response.tool') {
+          client.setQueryData<ChatTranscript>(
+            ['chat', id],
+            (current) =>
+              current && {
+                ...current,
+                messages: current.messages.map((item) =>
+                  item.id === event.responseId
+                    ? {
+                        ...item,
+                        tools: item.tools.some((call) => call.id === event.call.id)
+                          ? item.tools.map((call) =>
+                              call.id === event.call.id ? event.call : call,
+                            )
+                          : [...item.tools, event.call],
+                      }
                     : item,
                 ),
               },
@@ -305,7 +345,7 @@ export function ChatScreen({
             <h2>Start a conversation</h2>
             <p>
               Saved conversations with your configured models. Chat has no shell, repository access
-              or agent tools.
+              or agent tools; the model may only read the time, project memory and public web pages.
             </p>
             <Button disabled={!config?.available || creating} onClick={newChat}>
               {creating ? 'Creating…' : 'New chat'}
@@ -326,7 +366,7 @@ export function ChatScreen({
               <header className="chat-heading">
                 <div>
                   <h2>{conversation.title}</h2>
-                  <p className="fine">Tools disabled · No repository access</p>
+                  <p className="fine">Read-only tools · No repository access</p>
                   {project && (
                     <a
                       href={`/project/${encodeURIComponent(project.id)}`}

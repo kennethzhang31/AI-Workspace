@@ -77,7 +77,7 @@ export function ApprovalsStage() {
 export function ChatStage() {
   return (
     <Frame
-      label="A chat question is sent and the answer streams in, under the model that wrote it. Tools are disabled for this chat."
+      label="A chat question is sent and the answer streams in, under the model that wrote it. Chat tools are read-only."
       size={SIZES.ChatStage}
     >
       <ChatScene />

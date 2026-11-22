@@ -73,7 +73,7 @@ describe('orchestration state', () => {
        ALTER TABLE agent_sessions DROP COLUMN agent_snapshot; ALTER TABLE agent_sessions DROP COLUMN instructions_snapshot;
        DROP TABLE agent_configs;
        ALTER TABLE sessions DROP COLUMN parent_session_id;
-       ALTER TABLE chat_messages DROP COLUMN thinking;
+       ALTER TABLE chat_messages DROP COLUMN tools; ALTER TABLE chat_messages DROP COLUMN thinking;
        DELETE FROM __drizzle_migrations WHERE created_at>=1792843200009`,
     );
     store.close();
@@ -494,7 +494,7 @@ describe('orchestration state', () => {
        ALTER TABLE agent_tasks DROP COLUMN base_revision;
        DROP TABLE eval_trials; DROP TABLE eval_runs; DROP TABLE eval_cases; DROP TABLE review_proposals; DROP TABLE review_passes; DROP TABLE agent_task_outcomes; DROP TABLE agent_session_outcomes; DROP TABLE agent_token_usage; DROP TABLE mail_uploads; DROP TABLE mail_messages; DROP TABLE mail_accounts; DROP TABLE agent_summaries;
        DROP TABLE project_memories;
-       ALTER TABLE chat_messages DROP COLUMN thinking;
+       ALTER TABLE chat_messages DROP COLUMN tools; ALTER TABLE chat_messages DROP COLUMN thinking;
        DELETE FROM __drizzle_migrations WHERE created_at>=1792843200019`,
     );
     store.close();
@@ -535,6 +535,7 @@ describe('orchestration state', () => {
       '0031_outcomes',
       '0032_review_passes',
       '0033_evals',
+      '0034_chat_tools',
     ];
     for (const tag of later) await rm(join(folder, `${tag}.sql`));
     const journal = JSON.parse(await readFile(join(folder, 'meta', '_journal.json'), 'utf8'));
@@ -625,6 +626,7 @@ describe('orchestration state', () => {
       '0031_outcomes',
       '0032_review_passes',
       '0033_evals',
+      '0034_chat_tools',
     ];
     for (const tag of later) await rm(join(folder, `${tag}.sql`));
     const journal = JSON.parse(await readFile(join(folder, 'meta', '_journal.json'), 'utf8'));
@@ -685,9 +687,10 @@ describe('orchestration state', () => {
     const folder = join(directory, 'migrations');
     await cp(fileURLToPath(new URL('../migrations', import.meta.url)), folder, { recursive: true });
     await rm(join(folder, '0033_evals.sql'));
+    await rm(join(folder, '0034_chat_tools.sql'));
     const journal = JSON.parse(await readFile(join(folder, 'meta', '_journal.json'), 'utf8'));
     journal.entries = journal.entries.filter(
-      (entry: { tag: string }) => entry.tag !== '0033_evals',
+      (entry: { tag: string }) => !['0033_evals', '0034_chat_tools'].includes(entry.tag),
     );
     await writeFile(join(folder, 'meta', '_journal.json'), JSON.stringify(journal));
     migrate(drizzle(legacy), { migrationsFolder: folder });
@@ -1240,10 +1243,13 @@ describe('orchestration state', () => {
     await rm(join(folder, '0031_outcomes.sql'));
     await rm(join(folder, '0032_review_passes.sql'));
     await rm(join(folder, '0033_evals.sql'));
+    await rm(join(folder, '0034_chat_tools.sql'));
     const journal = JSON.parse(await readFile(join(folder, 'meta', '_journal.json'), 'utf8'));
     journal.entries = journal.entries.filter(
       (entry: { tag: string }) =>
-        !['0031_outcomes', '0032_review_passes', '0033_evals'].includes(entry.tag),
+        !['0031_outcomes', '0032_review_passes', '0033_evals', '0034_chat_tools'].includes(
+          entry.tag,
+        ),
     );
     await writeFile(join(folder, 'meta', '_journal.json'), JSON.stringify(journal));
     migrate(drizzle(legacy), { migrationsFolder: folder });
@@ -1301,9 +1307,11 @@ describe('orchestration state', () => {
     await cp(fileURLToPath(new URL('../migrations', import.meta.url)), folder, { recursive: true });
     await rm(join(folder, '0032_review_passes.sql'));
     await rm(join(folder, '0033_evals.sql'));
+    await rm(join(folder, '0034_chat_tools.sql'));
     const journal = JSON.parse(await readFile(join(folder, 'meta', '_journal.json'), 'utf8'));
     journal.entries = journal.entries.filter(
-      (entry: { tag: string }) => !['0032_review_passes', '0033_evals'].includes(entry.tag),
+      (entry: { tag: string }) =>
+        !['0032_review_passes', '0033_evals', '0034_chat_tools'].includes(entry.tag),
     );
     await writeFile(join(folder, 'meta', '_journal.json'), JSON.stringify(journal));
     migrate(drizzle(legacy), { migrationsFolder: folder });

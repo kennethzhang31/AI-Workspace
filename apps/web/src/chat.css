@@ -232,3 +232,52 @@
     min-width: 0;
   }
 }
+/* Tool calls the model made: collapsed rows above the answer, arguments and result as plain text. */
+.chat-workspace .chat-tool {
+  min-width: 0;
+  max-width: 100%;
+}
+.chat-workspace .chat-tool > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.chat-workspace .chat-tool > summary:hover {
+  background: var(--fill);
+  color: var(--foreground);
+}
+.chat-workspace .chat-tool > summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.chat-workspace .chat-tool-name {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.chat-workspace .chat-tool-status.error {
+  color: var(--danger, var(--muted));
+}
+.chat-workspace .chat-tool-text {
+  margin-top: 4px;
+  max-height: 240px;
+  overflow: auto;
+  padding: 8px 12px;
+  border-radius: var(--radius-small);
+  background: var(--fill);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--muted);
+}
+.chat-workspace .chat-tool-text pre {
+  margin: 0 0 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

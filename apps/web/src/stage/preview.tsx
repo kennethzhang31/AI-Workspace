@@ -1,6 +1,6 @@
 // Dev-only preview for filming the stage scenes. Not a Vite HTML input, so it
 // never reaches the production bundle. Query: scene (a name, or a comma list,
-// or "all"), theme (zen, editorial, space), mode (light, dark), width (px).
+// or "all"), theme (zen, editorial, space, dreamgirl), mode (light, dark), width (px).
 import { type ComponentType, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles.css';

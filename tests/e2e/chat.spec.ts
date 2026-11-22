@@ -83,6 +83,25 @@ for (const mobile of [false, true]) {
   });
 }
 
+test('Chat shows a tool call as a collapsed row and the answer that follows it', async ({
+  page,
+}) => {
+  await page.goto('/chat');
+  await page.getByRole('button', { name: 'New chat', exact: true }).last().click();
+  await expect(page).toHaveURL(/\/chat\/[a-f0-9-]+$/);
+  await page.getByLabel('Message', { exact: true }).fill('what time is it?');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  const row = page.locator('.chat-assistant .chat-tool').first();
+  await expect(row).toContainText('get_current_time');
+  await expect(row).toContainText('Done');
+  await expect(page.locator('.chat-assistant')).toContainText('The clock says it is now.');
+  await expect(row).not.toHaveAttribute('open', '');
+  await row.locator('summary').click();
+  await expect(row.locator('pre').last()).toContainText('timeZone');
+  await page.reload();
+  await expect(page.locator('.chat-assistant .chat-tool')).toHaveCount(1);
+});
+
 test('unconfigured Chat explains engine setup and preserves transcript without creation controls', async ({
   page,
 }, testInfo) => {
@@ -210,6 +229,7 @@ for (const outcome of ['completed', 'failed', 'interrupted'] as const) {
       status: 'streaming' as const,
       content: '',
       thinking: '',
+      tools: [],
       modelId: 'fake-model',
       errorCode: null,
       createdAt: timestamp,
@@ -489,7 +509,14 @@ async function orbitOffset(page: import('@playwright/test').Page) {
       .split(',')
       .map(Number);
     const box = layer?.getBoundingClientRect();
-    return { x: (box?.left ?? 0) + (x + 0.5) * 28, y: (box?.top ?? 0) + (y + 0.5) * 28, rx, ry };
+    // The orbit is in cells; the field says how many px a cell is.
+    const pitch = Number(layer?.dataset.pitch);
+    return {
+      x: (box?.left ?? 0) + (x + 0.5) * pitch,
+      y: (box?.top ?? 0) + (y + 0.5) * pitch,
+      rx,
+      ry,
+    };
   });
   return {
     dx: orbit.x - (area.left + area.width / 2),

@@ -5,14 +5,28 @@
  *
  * Zen has two koi circling on one shared elliptical orbit, bent along the path. Editorial
  * has an unframed newspaper with changing posts, a note being written, a steaming mug and a paper
- * plane. Space has comets (one with a lime head), a tilted spiral galaxy in its own gas, soft coloured gas
+ * plane. Dream girl is one ASCII portrait with flowing hair and a few drifting sparkles. Space has comets (one with a lime head), a tilted spiral galaxy in its own gas, soft coloured gas
  * clouds and stars.
  */
 
-/** Grid pitch in CSS px. The page grid in styles.css (.pixel-field) uses the same number. */
-export const PITCH = 28;
+import {
+  PORTRAIT_HAIR,
+  PORTRAIT_PALETTE,
+  PORTRAIT_TIERS,
+  type PortraitTier,
+} from './portrait-data';
+
+/**
+ * The design grid: every creature is drawn to this 28px pitch, and the page grid in styles.css
+ * (.pixel-field) uses the same number. Text keeps one design pitch of dimmed margin.
+ */
+export const BASE_PITCH = 28;
+/** Cells per design cell along each axis. 2 makes one design cell four cells: same size, 2x detail. */
+export const RES = 2;
+/** Grid pitch in CSS px. */
+export const PITCH = BASE_PITCH / RES;
 /** Space between a filled cell and its neighbours, in CSS px. */
-export const CELL_GAP = 3;
+export const CELL_GAP = 3 / RES;
 /** Simulation steps per second. Motion is cell-snapped, so more steps add nothing visible. */
 export const STEP_HZ = 14;
 /**
@@ -25,7 +39,7 @@ export const RAMP_MS = 300;
 /** One lap of the koi orbit, in seconds. */
 export const LAP_SECONDS = 75;
 
-export type FieldTheme = 'zen' | 'editorial' | 'space';
+export type FieldTheme = 'zen' | 'editorial' | 'space' | 'dreamgirl';
 
 export interface FieldPalette {
   /**
@@ -69,7 +83,7 @@ export interface Rect {
   top: number;
   right: number;
   bottom: number;
-  /** Margin of dimmed cells around the rect, in px. Text gets one pitch unless it says otherwise. */
+  /** Margin of dimmed cells around the rect, in px. Text gets one design pitch unless it says otherwise. */
   margin?: number;
 }
 
@@ -162,7 +176,15 @@ interface EditorialSpec {
   seed: number;
 }
 
+/** The Dream girl portrait. Its size and place come from the grid, so the spec carries no more. */
+interface PortraitSpec {
+  kind: 'portrait';
+  tier: 0 | 1;
+  seed: number;
+}
+
 export type Spec =
+  | PortraitSpec
   | KoiSpec
   | CometSpec
   | StationSpec
@@ -175,6 +197,11 @@ export interface Scene {
   theme: FieldTheme;
   cols: number;
   rows: number;
+  /**
+   * Cells per design cell along each axis. Every length below is written in design cells and is
+   * multiplied by this, so a creature has the same size on screen at any value.
+   */
+  res: number;
   /** The koi orbit. When null, the orbit is centred on the grid. */
   focus: Focus | null;
   specs: Spec[];
@@ -217,7 +244,7 @@ const MID = ['S', 'o', 't', 'X', '8', 'x'];
 const SPARSE = ['o', ':', ';', ',', '.', 't'];
 const SPECK = ['.', ',', "'"];
 const STAR = '+';
-/** Share of grid cells that hold a background star. */
+/** Share of design cells that hold a background star (a cell holds 1/res^2 of that share). */
 const STAR_SHARE = 0.02;
 
 /** Deterministic hash in [0, 1). The same cell always gets the same pick, so nothing flickers. */
@@ -245,10 +272,12 @@ export function createScene({
   cols,
   rows,
   theme,
+  res = RES,
 }: {
   cols: number;
   rows: number;
   theme: FieldTheme;
+  res?: number;
 }): Scene {
   const specs: Spec[] = [];
   if (theme === 'zen') {
@@ -289,11 +318,13 @@ export function createScene({
     specs.push({ kind: 'gas', tier: 0, seed: 60, fx: 0.16, fy: 0.76, hues: [0, 1], scale: 1.3 });
     specs.push({ kind: 'gas', tier: 0, seed: 61, fx: 0.56, fy: 0.93, hues: [0, 2], scale: 0.7 });
     specs.push({ kind: 'gas', tier: 0, seed: 62, fx: 0.38, fy: 0.88, hues: [3, 4] });
+  } else if (theme === 'dreamgirl') {
+    specs.push({ kind: 'portrait', tier: 0, seed: 90 });
   } else {
     specs.push({ kind: 'newspaper', tier: 0, seed: 80 });
     specs.push({ kind: 'note', tier: 0, seed: 81 });
   }
-  return { theme, cols, rows, focus: null, specs };
+  return { theme, cols, rows, res, focus: null, specs };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -304,8 +335,8 @@ export function createScene({
  * The orbit ellipse for a scene. Its centre is never moved: only the radii are limited, so the
  * ellipse stays inside the grid with room for the fish's width on every side.
  */
-export function orbitFor(scene: Pick<Scene, 'cols' | 'rows' | 'focus'>): Focus {
-  const { cols, rows } = scene;
+export function orbitFor(scene: Pick<Scene, 'cols' | 'rows' | 'focus' | 'res'>): Focus {
+  const { cols, rows, res } = scene;
   const base = scene.focus ?? {
     x: (cols - 1) / 2,
     y: (rows - 1) / 2,
@@ -313,9 +344,13 @@ export function orbitFor(scene: Pick<Scene, 'cols' | 'rows' | 'focus'>): Focus {
     ry: rows * 0.32,
   };
   // The fish needs room either side of its centre line; a phone has little to spare.
-  const side = Math.min(3, cols * 0.15);
-  const rx = clamp(base.rx, 3, Math.max(3, Math.min(base.x, cols - 1 - base.x) - side));
-  const ry = clamp(base.ry, 3, Math.max(3, Math.min(base.y, rows - 1 - base.y) - 3));
+  const side = Math.min(3 * res, cols * 0.15);
+  const rx = clamp(base.rx, 3 * res, Math.max(3 * res, Math.min(base.x, cols - 1 - base.x) - side));
+  const ry = clamp(
+    base.ry,
+    3 * res,
+    Math.max(3 * res, Math.min(base.y, rows - 1 - base.y) - 3 * res),
+  );
   return { x: base.x, y: base.y, rx, ry };
 }
 
@@ -415,13 +450,14 @@ export interface KoiCell {
  */
 export function koiField(
   spec: Pick<KoiSpec, 'seed' | 'phase'>,
-  scene: Pick<Scene, 'cols' | 'rows' | 'focus'>,
+  scene: Pick<Scene, 'cols' | 'rows' | 'focus' | 'res'>,
   step: number,
 ): { cells: Map<number, KoiCell>; length: number } {
+  const k = scene.res;
   const orbit = orbitFor(scene);
   const table = orbitTable(orbit.rx, orbit.ry);
-  const length = clamp(table.total / 4, 9, 26);
-  const widest = clamp(length * 0.14, 1.9, 2.5);
+  const length = clamp(table.total / 4, 9 * k, 26 * k);
+  const widest = clamp(length * 0.14, 1.9 * k, 2.5 * k);
   const lap = STEP_HZ * LAP_SECONDS;
   // The body's middle sits at `phase` of a lap at step 0; the head leads it by half a body.
   const head = spec.phase + step / lap + length / 2 / table.total;
@@ -434,7 +470,8 @@ export function koiField(
     const existing = cells.get(key);
     if (!existing || existing.density < density) cells.set(key, { density, u, t });
   };
-  const ds = 0.3;
+  // Samples are finer than a cell, so there are no gaps.
+  const ds = 0.3 * Math.min(k, 1.5);
   for (let s = 0; s <= length; s += ds) {
     const u = s / length;
     const at = orbitAt(table, orbit, head - s / table.total);
@@ -442,19 +479,19 @@ export function koiField(
     // bend, so the body never folds back over itself on a tight turn.
     const nx = at.ty;
     const ny = -at.tx;
-    const inner = Math.max(0.35, at.bend - 0.8);
+    const inner = Math.max(0.35 * k, at.bend - 0.8 * k);
     const place = (lateral: number, density: number, t: number) => {
       const offset = Math.max(lateral, -inner);
       put(at.x + nx * offset, at.y + ny * offset, density, u, t);
     };
     // The tail swishes: a lateral shift that grows toward the tip.
     const swish =
-      u > 0.55 ? Math.sin(step * 0.3 + spec.seed) * 1.1 * ((u - 0.55) / 0.45) ** 1.5 : 0;
+      u > 0.55 ? Math.sin(step * 0.3 + spec.seed) * 1.1 * k * ((u - 0.55) / 0.45) ** 1.5 : 0;
     let half: number;
     if (u < 0.16) half = widest * Math.sqrt(Math.max(0, 1 - ((0.16 - u) / 0.16) ** 2));
     else if (u < 0.62) half = widest * (1 - 0.78 * ((u - 0.16) / 0.46) ** 1.2);
     else half = widest * 0.22;
-    half = Math.max(half, 0.32);
+    half = Math.max(half, 0.32 * k);
     if (u <= 0.8) {
       for (let t = -half; t <= half; t += ds) {
         const density = 1.5 * (1 - Math.abs(t) / half);
@@ -463,8 +500,8 @@ export function koiField(
     } else {
       // Forked tail: two lobes that spread away from the peduncle.
       const tau = (u - 0.8) / 0.2;
-      const centre = 0.35 + 1.7 * tau;
-      const lobe = 0.6 * (1 - 0.35 * tau);
+      const centre = (0.35 + 1.7 * tau) * k;
+      const lobe = 0.6 * k * (1 - 0.35 * tau);
       for (const sign of [-1, 1]) {
         for (let t = centre - lobe; t <= centre + lobe; t += ds) {
           const density = 1.4 * (1 - Math.abs(t - centre) / lobe);
@@ -474,29 +511,39 @@ export function koiField(
     }
     // Pectoral fins: two small sweeps behind the shoulders, glyph-weight rather than solid.
     if (u >= 0.2 && u <= 0.36) {
-      const k = 1 - Math.abs(u - 0.28) / 0.08;
-      if (k > 0) {
+      const fin = 1 - Math.abs(u - 0.28) / 0.08;
+      if (fin > 0) {
         for (const sign of [-1, 1]) {
-          for (let reach = 0; reach <= 2.4 * k; reach += ds) {
-            const t = sign * (half + 0.2 + reach);
-            place(t, 0.42 * k * (1 - reach / (2.4 * k + 0.001)), t);
+          for (let reach = 0; reach <= 2.4 * k * fin; reach += ds) {
+            const t = sign * (half + 0.2 * k + reach);
+            place(t, 0.42 * fin * (1 - reach / (2.4 * k * fin + 0.001)), t);
           }
         }
       }
     }
   }
   // Specks drift off the body and trail away behind the tail.
-  for (let s = -1; s <= length + 9; s += 1.1) {
+  // A design cell holds k x k cells, so each design step along the body draws k rounds of specks to
+  // keep the same number of specks per area.
+  for (let s = -k; s <= length + 9 * k; s += 1.1) {
     const at = orbitAt(table, orbit, head - s / table.total);
     const nx = at.ty;
     const ny = -at.tx;
     const trail = Math.max(0, s - length);
-    const spread = widest + 1.2 + trail * 0.25;
+    const spread = widest + 1.2 * k + trail * 0.25;
     for (const sign of [-1, 1]) {
-      const h = hash(Math.round(s * 10), sign, spec.seed * 31 + Math.floor(step / 6));
-      if (h > 0.3 - Math.min(0.2, trail * 0.025)) continue;
-      const t = sign * (widest + 0.8 + hash(Math.round(s * 7), sign, spec.seed) * spread);
-      put(at.x + nx * t, at.y + ny * t, -0.1, clamp(s / length, 0, 1.2), t);
+      for (let round = 0; round < k; round++) {
+        const h = hash(
+          Math.round(s * 10),
+          sign,
+          spec.seed * 31 + Math.floor(step / 6) + round * 7919,
+        );
+        if (h > 0.3 - Math.min(0.2, (trail / k) * 0.025)) continue;
+        const t =
+          sign *
+          (widest + 0.8 * k + hash(Math.round(s * 7), sign, spec.seed + round * 7919) * spread);
+        put(at.x + nx * t, at.y + ny * t, -0.1, clamp(s / length, 0, 1.2), t);
+      }
     }
   }
   fillHoles(cells, scene.cols);
@@ -581,6 +628,7 @@ function koiCell(
   col: number,
   row: number,
   palette: FieldPalette,
+  res: number,
 ): { cell: FieldCell; cellAlpha: number } | null {
   const tone = KOI_TONES[spec.hue] ?? KOI_TONES[0];
   if (!tone) return null;
@@ -589,12 +637,13 @@ function koiCell(
   const glyph = (set: string[], salt: number) => glyphFrom(set, col, row, spec.seed, salt);
   if (density > 0.55) {
     // Coherent patches travel with the fish; the tone steps from bright head to darker back.
+    const across = sample.t / res;
     const blot =
-      Math.sin(sample.u * 11 + spec.seed * 2.3) * Math.cos(sample.t * 0.8 + spec.seed) +
-      0.4 * Math.sin(sample.u * 5 - sample.t);
+      Math.sin(sample.u * 11 + spec.seed * 2.3) * Math.cos(across * 0.8 + spec.seed) +
+      0.4 * Math.sin(sample.u * 5 - across);
     let index = sample.u < 0.12 ? tone.light : tone.base;
     if (sample.u >= 0.12 && blot > 0.62) index = tone.patch;
-    else if (sample.u > 0.55 || Math.abs(sample.t) > 1.1) index = tone.shade;
+    else if (sample.u > 0.55 || Math.abs(across) > 1.1) index = tone.shade;
     if (sample.u > 0.8) index = tone.light;
     // The odd cool cell, as in the reference.
     if (h < 0.05) index = h < 0.025 ? 6 : 7;
@@ -658,12 +707,14 @@ function koiCell(
 // ---------------------------------------------------------------------------------------------
 
 /** Comet head position for a step. */
-export function cometHead(c: CometSpec, scene: Pick<Scene, 'cols' | 'rows'>, step: number) {
-  const span = scene.rows + 2 * c.len + 6;
-  const travel = c.phase * span + step * c.speed;
+export function cometHead(c: CometSpec, scene: Pick<Scene, 'cols' | 'rows' | 'res'>, step: number) {
+  const k = scene.res;
+  const len = c.len * k;
+  const span = scene.rows + 2 * len + 6 * k;
+  const travel = c.phase * span + step * c.speed * k;
   const within = mod(travel, span);
-  const y = within - c.len - 3;
-  const initialY = c.phase * span - c.len - 3;
+  const y = within - len - 3 * k;
+  const initialY = c.phase * span - len - 3 * k;
   const drift = c.dir * 1.25;
   const x = scene.cols * (c.lime ? 0.45 : 0.72) + drift * (y - initialY);
   const length = Math.hypot(1, drift);
@@ -676,28 +727,37 @@ function cometDensity(
   head: { x: number; y: number; ux: number; uy: number },
   col: number,
   row: number,
+  k: number,
 ): number {
   const dx = col - head.x;
   const dy = row - head.y;
   const along = dx * head.ux + dy * head.uy;
   const across = -dx * head.uy + dy * head.ux;
-  const headDensity = 1 - Math.hypot(along / 2.1, across / (c.width * 0.9));
+  const headDensity = 1 - Math.hypot(along / (2.1 * k), across / (c.width * k * 0.9));
   if (along >= 0) return headDensity;
-  const t = -along / c.len;
+  const t = -along / (c.len * k);
   if (t > 1) return headDensity;
   // A clean tail that narrows and fades, with glyph-only cells at its edge.
-  const tailWidth = Math.max(0.3, c.width * 0.9 * (1 - 0.85 * t));
+  const tailWidth = Math.max(0.3 * k, c.width * k * 0.9 * (1 - 0.85 * t));
   const tail = (1 - Math.abs(across) / tailWidth) * (1 - t) ** 1.3;
   return Math.max(headDensity, tail);
 }
 
-function galaxyFrame(
-  g: { x: number; y: number; radius: number; rotation: number },
-  col: number,
-  row: number,
-) {
-  const dx = col - g.x;
-  const dy = row - g.y;
+/**
+ * Where a galaxy sits (cells) and how big it is (`radius`, in design cells; `res` converts). Its
+ * maths runs in design cells, so it looks the same however finely the grid is cut.
+ */
+interface GalaxyShape {
+  x: number;
+  y: number;
+  radius: number;
+  rotation: number;
+  res: number;
+}
+
+function galaxyFrame(g: GalaxyShape, col: number, row: number) {
+  const dx = (col - g.x) / g.res;
+  const dy = (row - g.y) / g.res;
   const cos = Math.cos(g.rotation);
   const sin = Math.sin(g.rotation);
   const u = dx * cos + dy * sin;
@@ -712,12 +772,7 @@ function galaxyFrame(
  * continuous band that is solid near the core and thins to sparse punctuation outward. Cells
  * between the arms hold no stars, only the thin haze from galaxyHaze, so the gaps stay darker.
  */
-function galaxyDensity(
-  g: { x: number; y: number; radius: number; rotation: number },
-  col: number,
-  row: number,
-  step: number,
-): number {
+function galaxyDensity(g: GalaxyShape, col: number, row: number, step: number): number {
   const { u, v, r, rr } = galaxyFrame(g, col, row);
   if (rr > 1.05) return -1;
   const core = 0.9 - 0.45 * (r / 3.4) ** 2;
@@ -762,7 +817,7 @@ const HAZE_PRIORITY = -0.2;
  * `knot` is high in the dense clumps, where the gas shows as star-forming pink.
  */
 function galaxyHaze(
-  g: { x: number; y: number; radius: number; rotation: number },
+  g: GalaxyShape,
   col: number,
   row: number,
   step: number,
@@ -786,13 +841,13 @@ function galaxyHaze(
 
 /** A soft gas cloud: density falls smoothly from the centre to nothing at the edge. */
 function gasDensity(
-  g: { x: number; y: number; radius: number },
+  g: { x: number; y: number; radius: number; res: number },
   col: number,
   row: number,
   seed: number,
 ): number {
-  const dx = col - g.x;
-  const dy = row - g.y;
+  const dx = (col - g.x) / g.res;
+  const dy = (row - g.y) / g.res;
   const rr = Math.hypot(dx, dy * 1.2) / g.radius;
   if (rr >= 1) return -1;
   const wobble = 0.8 + 0.2 * Math.sin(3 * Math.atan2(dy, dx) + seed);
@@ -847,9 +902,60 @@ const PLANE_FLIGHT = STEP_HZ * 32;
 const PLANE_CYCLE = STEP_HZ * 48;
 const PLANE_START = Math.round(PLANE_FLIGHT * 0.9);
 
-/** A pixel newspaper, memo, mug and paper plane, arranged like a small editorial desk. */
+/**
+ * How a design cell of the editorial desk becomes res x res cells. 'repeat' copies the glyph into
+ * every cell, 'letter' puts a letter in one cell and leaves the rest as paper (so words keep their
+ * spacing and stay readable), and a set re-picks the glyph per cell, so type and grain get finer.
+ */
+type SubMode = 'repeat' | 'letter' | readonly string[];
+
+/**
+ * The editorial desk is pixel art laid out in design cells (the newspaper's columns, the mug, the
+ * plane), so it is drawn on the design grid and then cut into finer cells.
+ */
 function editorialCells(scene: Scene, palette: FieldPalette, step: number): FieldCell[] {
+  const k = scene.res;
+  if (k === 1) return editorialDesign(scene, palette, step).cells;
+  const centre = (n: number) => (n + 0.5) / k - 0.5;
+  const design: Scene = {
+    ...scene,
+    cols: Math.ceil(scene.cols / k),
+    rows: Math.ceil(scene.rows / k),
+    res: 1,
+    focus: scene.focus && {
+      x: centre(scene.focus.x),
+      y: centre(scene.focus.y),
+      rx: scene.focus.rx / k,
+      ry: scene.focus.ry / k,
+    },
+  };
+  const { cells, modes } = editorialDesign(design, palette, step);
+  const out: FieldCell[] = [];
+  for (const cell of cells) {
+    const mode = modes.get(cell) ?? 'repeat';
+    for (let j = 0; j < k; j++) {
+      for (let i = 0; i < k; i++) {
+        const col = cell.col * k + i;
+        const row = cell.row * k + j;
+        if (col >= scene.cols || row >= scene.rows) continue;
+        let glyph = cell.glyph;
+        if (mode === 'letter') {
+          if (i !== 0 || j !== k - 1) glyph = '';
+        } else if (mode !== 'repeat' && glyph) {
+          glyph = mode[Math.floor(hash(col, row, 95) * mode.length)] ?? glyph;
+        }
+        out.push({ ...cell, col, row, glyph });
+      }
+    }
+  }
+  return out;
+}
+
+/** A pixel newspaper, memo, mug and paper plane, arranged like a small editorial desk. */
+function editorialDesign(scene: Scene, palette: FieldPalette, step: number) {
   const cells = new Map<number, FieldCell>();
+  const modes = new Map<FieldCell, SubMode>();
+  let sub: SubMode = 'repeat';
   const ink = palette.colours[0] ?? palette.ink;
   const spot = palette.colours[4] ?? ink;
   const blue = palette.colours[6] ?? ink;
@@ -868,7 +974,9 @@ function editorialCells(scene: Scene, palette: FieldPalette, step: number): Fiel
     alpha = 0.8,
   ) => {
     if (col < 0 || row < top || col >= scene.cols || row >= scene.rows) return;
-    cells.set(row * scene.cols + col, { col, row, glyph, color, fill, fillAlpha, alpha });
+    const cell = { col, row, glyph, color, fill, fillAlpha, alpha };
+    cells.set(row * scene.cols + col, cell);
+    if (sub !== 'repeat') modes.set(cell, sub);
   };
   const stacked = scene.cols < 25;
   const available = Math.max(1, scene.rows - top);
@@ -888,9 +996,11 @@ function editorialCells(scene: Scene, palette: FieldPalette, step: number): Fiel
     color = ink,
     shade = paperShade,
   ) => {
+    sub = 'letter';
     [...value.slice(0, Math.max(0, limit))].forEach((letter, index) => {
       draw(left + index, top, letter, color, shade);
     });
+    sub = 'repeat';
   };
   const spacious = !stacked && height >= 23;
   const title = fitting(['THE DAILY POST', 'DAILY POST', 'DAILY'], width - 2);
@@ -901,9 +1011,11 @@ function editorialCells(scene: Scene, palette: FieldPalette, step: number): Fiel
   }
   // Solid ink cells with a reversed glyph, the same grammar as the koi and the comets.
   const solidText = (left: number, top: number, value: string, fill: string) => {
+    sub = 'letter';
     [...value].forEach((letter, index) => {
       draw(left + index, top, letter, palette.ink, SOLID_SHADE, fill, 1);
     });
+    sub = 'repeat';
   };
   for (let col = 1; col < width - 1; col++)
     draw(x + col, y + titleRow, '', ink, SOLID_SHADE, ink, 1);
@@ -987,7 +1099,9 @@ function editorialCells(scene: Scene, palette: FieldPalette, step: number): Fiel
         // Word gaps stay open, so a column reads as set type and not as a filled bar.
         if (hash(col, row + post * 7, 29) < 0.17) continue;
         const sort = TYPE_SORTS[Math.floor(hash(col, row + post * 7, 30) * TYPE_SORTS.length)];
+        sub = [...TYPE_SORTS];
         draw(textX + col, postY + row, sort ?? 'e', ink, paperShade, ink, 0.62);
+        sub = 'repeat';
       }
     }
     // A one-row post has no spare row: a rule there would print over its image and label.
@@ -1033,7 +1147,9 @@ function editorialCells(scene: Scene, palette: FieldPalette, step: number): Fiel
           draw(left, down, '', ink, 0.42, palette.colours[1] ?? ink, 0.9);
         } else if (mark === 'B') {
           const grain = MUG_GRAIN[Math.floor(hash(left, down, 93) * MUG_GRAIN.length)];
+          sub = MUG_GRAIN;
           draw(left, down, grain ?? '8', palette.ink, 0.75, ochre, 0.9);
+          sub = 'repeat';
         }
       });
     });
@@ -1109,12 +1225,15 @@ function editorialCells(scene: Scene, palette: FieldPalette, step: number): Fiel
       for (const [dx, dy] of PLANE_FOLD) draw(nose.col + dx, nose.row + dy, '\\', ink, 0.5, dark);
     }
   }
-  return [...cells.values()];
+  return { cells: [...cells.values()], modes };
 }
 
 function emitters(scene: Scene, palette: FieldPalette, step: number): Emitter[] {
   const out: Emitter[] = [];
-  const gridRadius = Math.min(scene.cols, scene.rows);
+  const k = scene.res;
+  // Sizes that depend on the grid are decided in design cells, so a creature is the same size at
+  // every resolution.
+  const gridRadius = Math.min(scene.cols, scene.rows) / k;
   for (const spec of scene.specs) {
     if (spec.kind === 'koi') {
       const orbit = orbitFor(scene);
@@ -1127,19 +1246,19 @@ function emitters(scene: Scene, palette: FieldPalette, step: number): Emitter[] 
         tier: spec.tier,
         x: cx,
         y: cy,
-        rx: Math.ceil(orbit.rx) + 8,
-        ry: Math.ceil(orbit.ry) + 8,
+        rx: Math.ceil(orbit.rx) + 8 * scene.res,
+        ry: Math.ceil(orbit.ry) + 8 * scene.res,
         colours: palette.colours,
         pick: [0],
         density: (dx, dy) => sampleAt(dx, dy)?.density ?? -1,
         appearance: (dx, dy, density, col, row) => {
           const sample = sampleAt(dx, dy);
-          return sample ? koiCell(spec, sample, density, col, row, palette) : null;
+          return sample ? koiCell(spec, sample, density, col, row, palette, scene.res) : null;
         },
       });
     } else if (spec.kind === 'comet') {
       const head = cometHead(spec, scene, step);
-      const reach = spec.len + 4;
+      const reach = (spec.len + 4) * scene.res;
       out.push({
         seed: spec.seed,
         tier: spec.tier,
@@ -1151,11 +1270,11 @@ function emitters(scene: Scene, palette: FieldPalette, step: number): Emitter[] 
         pick: [0, 1, 2],
         lime: spec.lime,
         foreground: true,
-        density: (dx, dy) => cometDensity(spec, head, head.x + dx, head.y + dy),
+        density: (dx, dy) => cometDensity(spec, head, head.x + dx, head.y + dy, scene.res),
       });
     } else if (spec.kind === 'station') {
       const sprite =
-        scene.cols < 24
+        scene.cols / k < 24
           ? ['   B   ', 'PP-C-PP', 'PP C PP']
           : [
               '     B     ',
@@ -1167,21 +1286,23 @@ function emitters(scene: Scene, palette: FieldPalette, step: number): Emitter[] 
             ];
       const w = sprite[0]?.length ?? 0;
       const h = sprite.length;
+      // Each sprite mark is a k x k block of cells. The centre mark's block starts at the centre.
       const markAt = (dx: number, dy: number) =>
-        sprite[dy + Math.floor(h / 2)]?.[dx + Math.floor(w / 2)] ?? ' ';
-      const rx = Math.floor(w / 2);
-      const ry = Math.floor(h / 2);
+        sprite[Math.floor(dy / k) + Math.floor(h / 2)]?.[Math.floor(dx / k) + Math.floor(w / 2)] ??
+        ' ';
+      const rx = Math.floor(w / 2) * k;
+      const ry = Math.floor(h / 2) * k;
       const centreY = clamp(
         Math.round(scene.rows * spec.fy),
-        ry + 1,
-        Math.max(ry + 1, scene.rows - ry - 1),
+        ry + k,
+        Math.max(ry + k, scene.rows - ry - k),
       );
-      const shift = [0, 1, 0, -1][Math.floor(mod(step, STEP_HZ * 4) / STEP_HZ)] ?? 0;
-      const rise = mod(step, STEP_HZ * 3) < STEP_HZ * 1.5 ? 0 : 1;
+      const shift = ([0, 1, 0, -1][Math.floor(mod(step, STEP_HZ * 4) / STEP_HZ)] ?? 0) * k;
+      const rise = mod(step, STEP_HZ * 3) < STEP_HZ * 1.5 ? 0 : k;
       const centreX = clamp(
         Math.round(scene.cols * spec.fx),
-        rx + 1,
-        Math.max(rx + 1, scene.cols - rx - 2),
+        rx + k,
+        Math.max(rx + k, scene.cols - rx - 2 * k),
       );
       const pulsePhase = (mod(step, STEP_HZ * 6) / (STEP_HZ * 6)) * Math.PI * 2;
       const glyphShift = Math.floor(step / (STEP_HZ * 0.75));
@@ -1190,15 +1311,19 @@ function emitters(scene: Scene, palette: FieldPalette, step: number): Emitter[] 
       out.push({
         seed: spec.seed,
         tier: spec.tier,
-        x: clamp(centreX + shift, rx, Math.max(rx, scene.cols - rx - 1)),
+        x: clamp(centreX + shift, rx, Math.max(rx, scene.cols - rx - k)),
         y: Math.max(ry, centreY - rise),
-        rx,
-        ry,
+        // One block more than the sprite's half size, as the block of the last mark reaches past it.
+        rx: rx + k,
+        ry: ry + k,
         colours: palette.colours,
         pick: [1],
         density: (dx, dy) => (markAt(dx, dy) === ' ' ? -1 : 1),
         appearance: (dx, dy, _density, col, row) => {
           const mark = markAt(dx, dy);
+          // Lighting and the panel shimmer run in design cells, so they look the same at any k.
+          const bx = dx / k;
+          const by = dy / k;
           // Struts are thin lines, so the wings and mast read as joined by something slight.
           if (mark === '|' || mark === '-') {
             return {
@@ -1216,12 +1341,12 @@ function emitters(scene: Scene, palette: FieldPalette, step: number): Emitter[] 
           }
           const grain = glyphFrom(DENSE, dx + glyphShift, dy, spec.seed, 2);
           // The hull is lit from the upper left, so it reads as a solid module.
-          const lit = clamp(0.78 - 0.1 * (dx + dy), 0.55, 0.95);
+          const lit = clamp(0.78 - 0.1 * (bx + by), 0.55, 0.95);
           const looks: Record<string, { glyph: string; fill: number; fillAlpha: number }> = {
             P: {
               glyph: '=',
               fill: 6,
-              fillAlpha: 0.6 + 0.15 * Math.sin(dx * 0.65 - pulsePhase),
+              fillAlpha: 0.6 + 0.15 * Math.sin(bx * 0.65 - pulsePhase),
             },
             W: { glyph: 'o', fill: 4, fillAlpha: 0.9 },
             B: { glyph: '*', fill: 4, fillAlpha: beaconOn ? 0.95 : 0.25 },
@@ -1261,7 +1386,7 @@ function emitters(scene: Scene, palette: FieldPalette, step: number): Emitter[] 
         if (reach < RING_INNER || reach > RING_OUTER) return null;
         return { inFront: v > 0, across: (reach - RING_INNER) / (RING_OUTER - RING_INNER), u, v };
       };
-      const reach = Math.ceil(radius * (spec.ringed ? RING_OUTER : 1) + glowWidth);
+      const reach = Math.ceil((radius * (spec.ringed ? RING_OUTER : 1) + glowWidth) * k);
       const phase = (mod(step, STEP_HZ * 24) / (STEP_HZ * 24)) * Math.PI * 2;
       out.push({
         seed: spec.seed,
@@ -1272,14 +1397,19 @@ function emitters(scene: Scene, palette: FieldPalette, step: number): Emitter[] 
         ry: reach,
         colours: palette.colours,
         pick: [spec.hue],
-        density: (dx, dy) => {
+        density: (cx, cy) => {
+          // The planet is shaped in design cells (radius, glow, ring), then sampled per cell.
+          const dx = cx / k;
+          const dy = cy / k;
           const distance = Math.hypot(dx, dy);
           const ring = ringAt(dx, dy);
           if (distance <= radius) return ring?.inFront ? 0.95 : 0.9;
           if (ring) return 0.95;
           return distance <= radius + glowWidth ? 0.6 : -1;
         },
-        appearance: (dx, dy, _density, col, row) => {
+        appearance: (cx, cy, _density, col, row) => {
+          const dx = cx / k;
+          const dy = cy / k;
           const distance = Math.hypot(dx, dy);
           const hue = palette.colours[spec.hue] ?? '';
           const ring = ringAt(dx, dy);
@@ -1293,8 +1423,8 @@ function emitters(scene: Scene, palette: FieldPalette, step: number): Emitter[] 
                 row,
                 glyph: glyphFrom(
                   DENSE,
-                  Math.floor(angle * radius),
-                  Math.floor(ring.across * 5),
+                  Math.floor(angle * radius * k),
+                  Math.floor(ring.across * 5 * k),
                   spec.seed,
                   4,
                 ),
@@ -1338,8 +1468,8 @@ function emitters(scene: Scene, palette: FieldPalette, step: number): Emitter[] 
               row,
               glyph: glyphFrom(
                 DENSE,
-                Math.floor(mod(longitude + phase, Math.PI * 2) * radius),
-                Math.round(ny * radius),
+                Math.floor(mod(longitude + phase, Math.PI * 2) * radius * k),
+                Math.round(ny * radius * k),
                 spec.seed,
                 2,
               ),
@@ -1353,23 +1483,25 @@ function emitters(scene: Scene, palette: FieldPalette, step: number): Emitter[] 
         },
       });
     } else if (spec.kind === 'galaxy') {
-      const g = {
+      const g: GalaxyShape = {
         x: scene.cols * spec.fx,
         y: scene.rows * spec.fy,
+        // In design cells, like the gas and the planets.
         radius: clamp(
-          Math.round(scene.cols * 0.3),
+          Math.round((scene.cols / k) * 0.3),
           10,
           Math.max(10, Math.floor(gridRadius * 0.45)),
         ),
         rotation: spec.rotation,
+        res: k,
       };
       const stars: Emitter = {
         seed: spec.seed,
         tier: spec.tier,
         x: g.x,
         y: g.y,
-        rx: g.radius + 1,
-        ry: g.radius + 1,
+        rx: (g.radius + 1) * k,
+        ry: (g.radius + 1) * k,
         colours: palette.colours,
         pick: [4],
         density: (dx, dy) => galaxyDensity(g, g.x + dx, g.y + dy, step),
@@ -1379,7 +1511,7 @@ function emitters(scene: Scene, palette: FieldPalette, step: number): Emitter[] 
           return r < 3.4 ? 4 : rr < 0.4 ? 5 : rr < 0.7 ? 6 : 7;
         },
       };
-      const reach = Math.ceil(g.radius * HAZE_REACH);
+      const reach = Math.ceil(g.radius * HAZE_REACH * k);
       out.push({
         ...stars,
         rx: reach,
@@ -1422,15 +1554,17 @@ function emitters(scene: Scene, palette: FieldPalette, step: number): Emitter[] 
       const g = {
         x: scene.cols * spec.fx,
         y: scene.rows * spec.fy,
-        radius: Math.round(clamp(Math.round(scene.cols * 0.24), 8, 13) * (spec.scale ?? 1)),
+        // In design cells, as the density maths expects.
+        radius: Math.round(clamp(Math.round((scene.cols / k) * 0.24), 8, 13) * (spec.scale ?? 1)),
+        res: k,
       };
       out.push({
         seed: spec.seed,
         tier: spec.tier,
         x: g.x,
         y: g.y,
-        rx: g.radius,
-        ry: g.radius,
+        rx: g.radius * k,
+        ry: g.radius * k,
         colours: palette.gas,
         pick: [spec.hues[0]],
         tint: true,
@@ -1438,7 +1572,7 @@ function emitters(scene: Scene, palette: FieldPalette, step: number): Emitter[] 
         density: (dx, dy) => gasDensity(g, g.x + dx, g.y + dy, spec.seed),
         colourAt: (dx, dy) => {
           // The cloud shades from one hue into another across its width.
-          const shade = dx / g.radius + 0.25 * Math.sin(dy * 0.5 + spec.seed);
+          const shade = dx / (g.radius * k) + 0.25 * Math.sin((dy / k) * 0.5 + spec.seed);
           return shade < 0 ? spec.hues[0] : spec.hues[1];
         },
       });
@@ -1558,14 +1692,19 @@ function cellFor(
  * Cells that sit under page text. A cell is ghosted if its square, grown by the rect's margin,
  * touches a text rect. Ghosted cells are drawn at DIM_ALPHA, so text always has a dim background.
  */
-export function buildGhostMask(rects: readonly Rect[], cols: number, rows: number): Uint8Array {
+export function buildGhostMask(
+  rects: readonly Rect[],
+  cols: number,
+  rows: number,
+  pitch = PITCH,
+): Uint8Array {
   const mask = new Uint8Array(cols * rows);
   for (const rect of rects) {
-    const margin = rect.margin ?? PITCH;
-    const c0 = Math.max(0, Math.floor((rect.left - margin) / PITCH));
-    const c1 = Math.min(cols - 1, Math.floor((rect.right + margin) / PITCH));
-    const r0 = Math.max(0, Math.floor((rect.top - margin) / PITCH));
-    const r1 = Math.min(rows - 1, Math.floor((rect.bottom + margin) / PITCH));
+    const margin = rect.margin ?? BASE_PITCH;
+    const c0 = Math.max(0, Math.floor((rect.left - margin) / pitch));
+    const c1 = Math.min(cols - 1, Math.floor((rect.right + margin) / pitch));
+    const r0 = Math.max(0, Math.floor((rect.top - margin) / pitch));
+    const r1 = Math.min(rows - 1, Math.floor((rect.bottom + margin) / pitch));
     for (let row = r0; row <= r1; row++) {
       for (let col = c0; col <= c1; col++) mask[row * cols + col] = 1;
     }
@@ -1629,12 +1768,14 @@ export function frameCells(
     }
   }
   if (scene.theme === 'space') {
+    // The same number of stars per screen area at any resolution.
+    const share = STAR_SHARE / (scene.res * scene.res);
     for (let row = 0; row < scene.rows; row++) {
       for (let col = 0; col < scene.cols; col++) {
         const star = hash(col, row, 777);
-        if (star < STAR_SHARE) {
+        if (star < share) {
           // A third of the stars are bright, the rest fainter, so the sky has some depth.
-          const bright = star < STAR_SHARE / 3;
+          const bright = star < share / 3;
           put(
             {
               cell: {
@@ -1655,9 +1796,27 @@ export function frameCells(
       }
     }
   }
+  if (scene.theme === 'dreamgirl') {
+    // Hair is denser than petals' 0.8 only where it is skin: petals pass over hair, never over
+    // the face, eyes, hand or shoulder.
+    for (const cell of portraitCells(scene, step)) {
+      put({ cell, cellAlpha: cell.alpha }, PETAL_FLOW.has(cell.fill ?? '') ? 0.5 : 1, 0);
+    }
+    // The tree is behind everything: hair is 0.5, so wherever any portrait cell is this frame, it wins.
+    for (const cell of treeCells(scene, palette, step)) {
+      put({ cell, cellAlpha: cell.alpha }, TREE_DENSITY, 0);
+    }
+    for (const { cell, tier } of petalCells(scene, palette, step)) {
+      put({ cell, cellAlpha: cell.alpha }, 0.8, tier);
+    }
+    // Sparkles never cover the portrait: their density is below any portrait cell's.
+    for (const cell of sparkleCells(scene, palette, step)) {
+      put({ cell, cellAlpha: cell.alpha }, -0.5, 0);
+    }
+  }
   if (scene.theme === 'zen') {
     // Pads float above the koi, including their feathered rims.
-    for (const pad of padCells(scene.cols, scene.rows)) {
+    for (const pad of padCells(scene.cols, scene.rows, scene.res)) {
       if (pad.col >= scene.cols || pad.row >= scene.rows) continue;
       put(padCell(pad.mark, pad.col, pad.row, palette), Number.POSITIVE_INFINITY, 0);
     }
@@ -1699,6 +1858,854 @@ export function frameCells(
  */
 export function fixedOrbit(centre: { x: number; y: number }, cols: number, rows: number): Focus {
   return { x: centre.x, y: centre.y, rx: cols * 0.4, ry: rows * 0.33 };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dream girl: an ASCII portrait
+// ---------------------------------------------------------------------------------------------
+
+/** Share of the grid height the portrait fills, and of the grid width it may not exceed. */
+const PORTRAIT_HEIGHT = 0.86;
+const PORTRAIT_WIDTH = 0.92;
+/** Empty columns between the portrait and the right edge. */
+const PORTRAIT_MARGIN = 2;
+const TONE_DIGITS = '0123456789abcdefghijklmnopqrstuv';
+/** Fill strength under a portrait glyph, and the alpha of a faint edge cell. */
+const PORTRAIT_FILL = 0.9;
+const PORTRAIT_FAINT = 0.5;
+
+export interface PortraitPlacement {
+  tier: PortraitTier;
+  /** Size on the grid, in cells. Equal to the tier's own size unless the grid is too small for it. */
+  cols: number;
+  rows: number;
+  /** Top left corner on the grid. */
+  left: number;
+  top: number;
+}
+
+/**
+ * Where the portrait sits. It takes the biggest stored size that fits the grid; if even the
+ * smallest is too big, that one is sampled down, so the face is never cropped. It sits against the
+ * right edge and the bottom, where the photo's own crop ends, leaving the left for page text.
+ */
+export function portraitPlacement(cols: number, rows: number): PortraitPlacement {
+  const first = PORTRAIT_TIERS[0] as PortraitTier;
+  const aspect = first.cols / first.rows;
+  const height = Math.max(
+    8,
+    Math.floor(Math.min(rows * PORTRAIT_HEIGHT, (cols * PORTRAIT_WIDTH) / aspect)),
+  );
+  let tier = first;
+  // A stored size up to 12% over is sampled down a little rather than dropping to a smaller one.
+  for (const candidate of PORTRAIT_TIERS) if (candidate.rows <= height * 1.12) tier = candidate;
+  const h = Math.min(tier.rows, height);
+  const w = Math.max(1, Math.round((h * tier.cols) / tier.rows));
+  return {
+    tier,
+    cols: w,
+    rows: h,
+    left: Math.max(0, cols - w - PORTRAIT_MARGIN),
+    top: Math.max(0, rows - h),
+  };
+}
+
+let glyphInks: string[] | null = null;
+/** For each palette colour, the glyph colour that reads on it: dark on pale, pale on dark. */
+function portraitInks(): string[] {
+  if (glyphInks) return glyphInks;
+  glyphInks = PORTRAIT_PALETTE.map((hex) => {
+    const rgb = [1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16));
+    const lum = (0.299 * (rgb[0] ?? 0) + 0.587 * (rgb[1] ?? 0) + 0.114 * (rgb[2] ?? 0)) / 255;
+    // Pale cells get a deep plum glyph, dark cells (hair) a lifted, warm one.
+    const mix = lum > 0.45 ? [58, 28, 62] : [240, 190, 200];
+    const k = lum > 0.45 ? 0.52 : 0.42;
+    const out = rgb.map((v, i) => Math.round(v * (1 - k) + (mix[i] ?? 0) * k));
+    return `rgb(${out.join(' ')})`;
+  });
+  return glyphInks;
+}
+
+/**
+ * Hair streams in a steady wind from the right. Each hair cell is read from a cell a little to
+ * one side of it (sampling, so no hole opens behind it). That offset is a constant lean to the
+ * left that grows toward the tips, plus a wave travelling down the hair, all scaled by a slow gust
+ * envelope so the wind breathes. The left mass leans and ripples far more than the right. Nothing
+ * moves at the crown. Skin, face, hand and rings are held still and always win.
+ *
+ * Lengths are in cells for a 52-row portrait and scale with its size.
+ */
+const HAIR_LEAN_LEFT = 14;
+const HAIR_LEAN_RIGHT = 3;
+const HAIR_WAVE_LEFT = 5.5;
+const HAIR_WAVE_RIGHT = 2.6;
+/** A faster, tighter ripple that only wakes in a gust, so the inside of the hair bends too. */
+const HAIR_RIPPLE = 1.6;
+const HAIR_RIPPLE_WAVELENGTH = 0.17;
+const HAIR_RIPPLE_SECONDS = 3.1;
+const HAIR_RIPPLE_FROM = 0.65;
+/** The portrait height the lengths above are written for. */
+const HAIR_REFERENCE_ROWS = 52;
+/** Rows of the portrait over which the effect grows from nothing to full (share of height). */
+const HAIR_CROWN = 0.14;
+/** One wave down the hair: seconds per cycle, and the share of the portrait height per wavelength. */
+const HAIR_SECONDS = 6.5;
+const HAIR_WAVELENGTH = 0.42;
+const HAIR_SLOW_SECONDS = 11;
+/** The right of the hair lags the left by this many radians. */
+const HAIR_SIDE_PHASE = 1.1;
+/** Gusts: the wind swells and eases over these periods, in seconds. */
+const GUST_SECONDS = 8.3;
+const GUST_SLOW_SECONDS = 13.7;
+/** The hair sides blend between these shares of the portrait width, from the left edge. */
+const HAIR_SIDE_FROM = 0.3;
+const HAIR_SIDE_TO = 0.55;
+
+/** Gust strength: a base, a swing every 8 s and a slow swell, so it ranges 0.34 to 1.40. */
+const GUST_BASE = 0.87;
+const GUST_SWING = 0.38;
+const GUST_SWELL = 0.15;
+export const GUST_MAX = GUST_BASE + GUST_SWING + GUST_SWELL;
+
+export function gust(seconds: number): number {
+  const tau = 2 * Math.PI;
+  return (
+    GUST_BASE +
+    GUST_SWING * Math.sin(tau * (seconds / GUST_SECONDS)) +
+    GUST_SWELL * Math.sin(tau * (seconds / GUST_SLOW_SECONDS) + 1.3)
+  );
+}
+
+/**
+ * The distance the wind has carried things by `seconds`: the integral of the gust. A petal moves
+ * by its own speed times the change in this, so it runs faster in a gust and slower in a lull,
+ * and its position is still a pure function of time.
+ */
+export function windDistance(seconds: number): number {
+  const tau = 2 * Math.PI;
+  const swing = (GUST_SECONDS / tau) * (1 - Math.cos(tau * (seconds / GUST_SECONDS)));
+  const swell =
+    (GUST_SLOW_SECONDS / tau) *
+    (Math.cos(1.3) - Math.cos(tau * (seconds / GUST_SLOW_SECONDS) + 1.3));
+  return GUST_BASE * seconds + GUST_SWING * swing + GUST_SWELL * swell;
+}
+
+/**
+ * How far, in cells, the hair at row `r` of `rows` and across-share `x` (0 left edge to 1 right
+ * edge of the portrait) is read from, at time `seconds`. Negative reads from the right, so the
+ * hair appears pushed left. `scale` is the portrait's rows over the reference rows.
+ */
+export function hairOffset(r: number, rows: number, x: number, seconds: number, scale = 1): number {
+  const u = r / Math.max(1, rows - 1);
+  const grow = clamp((u - HAIR_CROWN) / (1 - HAIR_CROWN), 0, 1);
+  if (grow === 0) return 0;
+  const weight = grow * grow * (3 - 2 * grow);
+  const side = clamp((x - HAIR_SIDE_FROM) / (HAIR_SIDE_TO - HAIR_SIDE_FROM), 0, 1);
+  const right = side * side * (3 - 2 * side);
+  const tau = 2 * Math.PI;
+  const phase = right * HAIR_SIDE_PHASE;
+  const wave =
+    Math.sin(tau * (u / HAIR_WAVELENGTH - seconds / HAIR_SECONDS) + phase) * 0.72 +
+    Math.sin(tau * (u / (HAIR_WAVELENGTH * 2.1) - seconds / HAIR_SLOW_SECONDS) + 2 + phase) * 0.28;
+  const lean = HAIR_LEAN_LEFT + (HAIR_LEAN_RIGHT - HAIR_LEAN_LEFT) * right;
+  const sway = HAIR_WAVE_LEFT + (HAIR_WAVE_RIGHT - HAIR_WAVE_LEFT) * right;
+  const wind = gust(seconds);
+  const ripple =
+    HAIR_RIPPLE *
+    Math.max(0, wind - HAIR_RIPPLE_FROM) *
+    Math.sin(tau * (u / HAIR_RIPPLE_WAVELENGTH - seconds / HAIR_RIPPLE_SECONDS) + phase * 2);
+  return scale * weight * (-lean * wind + sway * wave * (0.5 + 0.5 * wind) + ripple);
+}
+
+/** The most `hairOffset` can reach, either way, for a portrait of this scale. */
+export function hairReach(scale = 1): number {
+  const wave = HAIR_WAVE_LEFT * (0.5 + 0.5 * GUST_MAX);
+  return Math.ceil(
+    (HAIR_LEAN_LEFT * GUST_MAX + wave + HAIR_RIPPLE * (GUST_MAX - HAIR_RIPPLE_FROM)) * scale,
+  );
+}
+
+/**
+ * An occasional wink. Time is cut into slots; each slot holds one wink at a hashed offset, so the
+ * gap between winks is 12 to 24 seconds and never a fixed loop.
+ */
+const WINK_SLOT_SECONDS = 18;
+const WINK_FIRST = 3;
+const WINK_SPREAD = 6;
+/** Total time of one wink: 9 steps, as half 2, closed 5, half 2. */
+const WINK_SECONDS = 9 / STEP_HZ;
+
+/** 0 eye open, 1 half closed, 2 closed. */
+export function winkPhase(seconds: number): 0 | 1 | 2 {
+  if (seconds < 0) return 0;
+  const slot = Math.floor(seconds / WINK_SLOT_SECONDS);
+  const start = slot * WINK_SLOT_SECONDS + WINK_FIRST + hash(slot, 1, 99) * WINK_SPREAD;
+  const u = (seconds - start) / WINK_SECONDS;
+  if (u < 0 || u >= 1) return 0;
+  return u < 2 / 9 || u >= 7 / 9 ? 1 : 2;
+}
+
+/** The most the hair's edge may move between neighbouring rows, in cells: no stair-step tears. */
+const HAIR_ROW_STEP = 0.9;
+
+/**
+ * Per row, how far the hair's outer edge moves, left edge and right edge. Each is the wave and
+ * lean at that row, then limited so neighbouring rows never differ by more than HAIR_ROW_STEP and
+ * the outline stays one smooth curve.
+ */
+function hairEdgeShifts(rows: number, seconds: number, scale: number) {
+  const left: number[] = [];
+  const right: number[] = [];
+  for (const [side, x] of [
+    [left, 0],
+    [right, 1],
+  ] as const) {
+    let previous = 0;
+    for (let r = 0; r < rows; r++) {
+      const wanted = hairOffset(r, rows, x, seconds, scale);
+      const limited = clamp(wanted, previous - HAIR_ROW_STEP, previous + HAIR_ROW_STEP);
+      side.push(limited);
+      previous = limited;
+    }
+  }
+  return { left, right };
+}
+
+export function portraitCells(scene: Scene, step: number): FieldCell[] {
+  const place = portraitPlacement(scene.cols, scene.rows);
+  const { tier } = place;
+  const inks = portraitInks();
+  const hair = new Set(PORTRAIT_HAIR);
+  const out: FieldCell[] = [];
+  const seconds = step / STEP_HZ;
+  const scale = place.rows / HAIR_REFERENCE_ROWS;
+  const edges = hairEdgeShifts(place.rows, seconds, scale);
+  const eye = tier.wink;
+  const lid = winkPhase(seconds);
+  const patch = lid === 0 ? null : lid === 1 ? eye.half : eye.closed;
+  const sourceRow = (r: number) =>
+    Math.min(tier.rows - 1, Math.floor(((r + 0.5) * tier.rows) / place.rows));
+  const sourceCol = (c: number) => Math.floor(((c + 0.5) * tier.cols) / place.cols);
+  // Per row: 0 nothing, 1 hair, 2 held (skin, face, hand, eyes).
+  const kind = new Uint8Array(place.cols);
+  const tone = new Int8Array(place.cols);
+  const push = (c: number, row: number, from: number, glyphs: string) => {
+    const code = tone[from] as number;
+    const colour = code % 16;
+    const glyph = glyphs[sourceCol(from)] ?? ' ';
+    out.push({
+      col: place.left + c,
+      row,
+      glyph: glyph === ' ' ? '' : glyph,
+      color: inks[colour] ?? '',
+      fill: PORTRAIT_PALETTE[colour] ?? null,
+      fillAlpha: PORTRAIT_FILL,
+      alpha: code >= 16 ? PORTRAIT_FAINT : 1,
+    });
+  };
+  for (let r = 0; r < place.rows; r++) {
+    const row = place.top + r;
+    if (row >= scene.rows) continue;
+    const sr = sourceRow(r);
+    let glyphs = tier.glyphs[sr] ?? '';
+    let tones = tier.tones[sr] ?? '';
+    if (patch && sr >= eye.row && sr < eye.row + eye.rows) {
+      // The winking eye: swap the patch's cells into this row. Hair never reads them as hair.
+      const at = (line: string, part: string | undefined) =>
+        line.slice(0, eye.col) + (part ?? '') + line.slice(eye.col + eye.cols);
+      glyphs = at(glyphs, patch.glyphs[sr - eye.row]);
+      tones = at(tones, patch.tones[sr - eye.row]);
+    }
+    for (let c = 0; c < place.cols; c++) {
+      const t = TONE_DIGITS.indexOf(tones[sourceCol(c)] ?? '.');
+      tone[c] = t;
+      kind[c] = t < 0 ? 0 : hair.has(t % 16) ? 1 : 2;
+      // Held cells never move.
+      if (kind[c] === 2 && place.left + c >= 0 && place.left + c < scene.cols) {
+        push(c, row, c, glyphs);
+      }
+    }
+    // Each run of hair is stretched, not slid. A side that meets a held cell stays put; a free
+    // side moves with the wind. Every output cell between the two edges reads a hair cell from
+    // the run, so the hair stays one piece however far its edge goes.
+    const shiftLeft = edges.left[r] ?? 0;
+    const shiftRight = edges.right[r] ?? 0;
+    for (let a = 0; a < place.cols; a++) {
+      if (kind[a] !== 1 || (a > 0 && kind[a - 1] === 1)) continue;
+      let b = a;
+      while (b < place.cols && kind[b] === 1) b++;
+      const anchoredLeft = a > 0 && kind[a - 1] === 2;
+      const anchoredRight = b < place.cols && kind[b] === 2;
+      const dLeft = anchoredLeft || a / place.cols >= 0.5 ? 0 : Math.round(shiftLeft);
+      const dRight = anchoredRight || b / place.cols < 0.5 ? 0 : Math.round(shiftRight);
+      const from = a + dLeft;
+      const to = Math.max(from + 1, b + dRight);
+      for (let c = from; c < to; c++) {
+        const col = place.left + c;
+        if (col < 0 || col >= scene.cols) continue;
+        if (c >= 0 && c < place.cols && kind[c] === 2) continue;
+        const source = clamp(a + Math.floor(((c - from + 0.5) * (b - a)) / (to - from)), a, b - 1);
+        push(c, row, source, glyphs);
+      }
+    }
+  }
+  // A faint cell marks the outline. One with lit cells on all four sides (where displaced hair
+  // lands next to the shoulder) would read as a dark hole, so it is drawn at full strength.
+  const lit = new Uint8Array(scene.cols * scene.rows);
+  for (const cell of out) lit[cell.row * scene.cols + cell.col] = 1;
+  for (const cell of out) {
+    // Only hair moves, so only hair cells are promoted; held cells never change.
+    if (cell.alpha >= 1 || cell.col < 1 || cell.row < 1 || !PETAL_FLOW.has(cell.fill ?? ''))
+      continue;
+    const k = cell.row * scene.cols + cell.col;
+    if (lit[k - 1] && lit[k + 1] && lit[k - scene.cols] && lit[k + scene.cols]) cell.alpha = 1;
+  }
+  if (lid === 2) {
+    // A small glint beside the eye while it is closed: the cell up and to the right of it.
+    const col = place.left + Math.round(((eye.col + eye.cols + 0.5) * place.cols) / tier.cols);
+    const row = place.top + Math.round(((eye.row - 0.5) * place.rows) / tier.rows);
+    const glint = out.find((cell) => cell.col === col && cell.row === row);
+    if (glint) {
+      glint.glyph = '+';
+      glint.color = '#d0507a';
+    }
+  }
+  return out;
+}
+
+/** About one sparkle per this many grid cells, never fewer than 4 nor more than 12. */
+const SPARKLE_AREA = 1000;
+const SPARKLE_SECONDS = 7;
+const SPARKLE_GLYPHS = ['.', '+', '*', '+', '.'];
+
+/** A few petals of light that drift down and left across the whole field, twinkling as they go. */
+function sparkleCells(scene: Scene, palette: FieldPalette, step: number): FieldCell[] {
+  const count = clamp(Math.round((scene.cols * scene.rows) / SPARKLE_AREA), 4, 12);
+  const seconds = step / STEP_HZ;
+  const out: FieldCell[] = [];
+  for (let i = 0; i < count; i++) {
+    const period = SPARKLE_SECONDS * (0.8 + hash(i, 1, 94) * 0.6);
+    const cycle = seconds / period + hash(i, 2, 94);
+    const phase = mod(cycle, 1);
+    const lap = Math.floor(cycle);
+    // Each lap starts somewhere new, then drifts a short way: down and to the left.
+    const x = hash(i, lap, 95) * scene.cols - phase * 4 * scene.res;
+    const y = hash(i, lap, 96) * scene.rows + phase * 6 * scene.res;
+    const col = Math.floor(mod(x, scene.cols));
+    const row = Math.floor(mod(y, scene.rows));
+    out.push({
+      col,
+      row,
+      glyph:
+        SPARKLE_GLYPHS[
+          Math.min(SPARKLE_GLYPHS.length - 1, Math.floor(phase * SPARKLE_GLYPHS.length))
+        ] ?? '.',
+      color: i % 3 === 0 ? (palette.colours[1] ?? '') : palette.accent,
+      fill: null,
+      fillAlpha: 1,
+      alpha: 0.85 * Math.sin(Math.PI * phase),
+    });
+  }
+  // Loose strands peel off the left of the hair when a gust is up and ride the wind, then fade.
+  const place = portraitPlacement(scene.cols, scene.rows);
+  const inks = portraitInks();
+  const loose = PORTRAIT_HAIR[PORTRAIT_HAIR.length - 1] ?? 0;
+  const wind = gust(seconds);
+  const reach = place.rows / HAIR_REFERENCE_ROWS;
+  for (let i = 0; i < LOOSE_STRANDS; i++) {
+    // Strand i only wakes once the gust passes its own threshold, so there are more in a strong gust.
+    const awake = clamp((wind - (0.5 + i * 0.045)) / 0.15, 0, 1);
+    if (awake <= 0) continue;
+    const period = LOOSE_SECONDS * (0.8 + hash(i, 3, 94) * 0.5);
+    const cycle = seconds / period + hash(i, 4, 94);
+    const phase = mod(cycle, 1);
+    const lap = Math.floor(cycle);
+    const launch = (lap - hash(i, 4, 94)) * period;
+    const rowIn = Math.floor((0.5 + hash(i, lap, 97) * 0.45) * place.rows);
+    const row = place.top + rowIn;
+    // It leaves from where the hair's edge is when it lets go, then the wind carries it on.
+    const edge =
+      place.left +
+      Math.round(place.cols * 0.06) +
+      Math.round(hairOffset(rowIn, place.rows, 0.05, launch, reach));
+    const speed = (4 + hash(i, lap, 99) * 3) * scene.res;
+    const col = Math.round(edge - speed * (windDistance(seconds) - windDistance(launch)));
+    if (col < 0 || col >= scene.cols || row >= scene.rows) continue;
+    out.push({
+      col,
+      row,
+      glyph: LOOSE_GLYPHS[Math.floor(hash(i, lap, 98) * LOOSE_GLYPHS.length)] ?? '~',
+      color: inks[loose] ?? '',
+      fill: null,
+      fillAlpha: 1,
+      alpha: 0.75 * Math.sin(Math.PI * phase) * awake,
+    });
+  }
+  return out;
+}
+
+const LOOSE_STRANDS = 15;
+const LOOSE_SECONDS = 3.2;
+const LOOSE_GLYPHS = ['~', '-', '=', '('];
+
+// ---------------------------------------------------------------------------------------------
+// Sakura petals (Dream girl only)
+// ---------------------------------------------------------------------------------------------
+
+/** One petal per this many grid cells, between the bounds below. */
+const PETAL_AREA = 200;
+const PETAL_MIN = 10;
+const PETAL_MAX = 40;
+/** Columns beyond each side of the field where petals enter and leave. */
+const PETAL_MARGIN = 3;
+const PETAL_GLYPHS = ['*', "'", ',', '.', '+', '`'];
+/** Every fourth petal is carried off the hair's left edge instead of entering from the right. */
+const PETAL_FROM_HAIR = 4;
+/** Petals with this remainder (of PETAL_FROM_HAIR) are shaken loose from the blossom canopy. */
+const PETAL_FROM_TREE = 2;
+const PETAL_FLOW = new Set(PORTRAIT_HAIR.map((i) => PORTRAIT_PALETTE[i]));
+
+/** Petals blowing right to left with the gust: pink, tumbling, fluttering up and down. */
+export function petalCells(
+  scene: Scene,
+  palette: FieldPalette,
+  step: number,
+): { cell: FieldCell; tier: 0 | 1; index: number }[] {
+  const count = clamp(Math.round((scene.cols * scene.rows) / PETAL_AREA), PETAL_MIN, PETAL_MAX);
+  const seconds = step / STEP_HZ;
+  const wind = gust(seconds);
+  const carried = windDistance(seconds);
+  const place = portraitPlacement(scene.cols, scene.rows);
+  const reach = place.rows / HAIR_REFERENCE_ROWS;
+  const span = scene.cols + 2 * PETAL_MARGIN;
+  const tree = treeShape(scene.cols, scene.rows);
+  const tints = [palette.colours[0], palette.colours[2], palette.colours[5], palette.colours[0]];
+  const out: { cell: FieldCell; tier: 0 | 1; index: number }[] = [];
+  for (let j = 0; j < count; j++) {
+    const speed = (2.4 + hash(j, 1, 201) * 2.6) * scene.res;
+    const flutterRate = 0.5 + hash(j, 2, 201) * 0.5;
+    const flutterPhase = hash(j, 3, 201);
+    let x: number;
+    let y: number;
+    let fade = 1;
+    let lap: number;
+    if (j % PETAL_FROM_HAIR === 0) {
+      // Let go of the hair's left edge, then blown on across the field.
+      const life = 6 + hash(j, 4, 201) * 4;
+      const cycle = seconds / life + hash(j, 5, 201);
+      lap = Math.floor(cycle);
+      const phase = cycle - lap;
+      const launch = (lap - hash(j, 5, 201)) * life;
+      const rowIn = Math.floor((0.35 + hash(j, lap, 202) * 0.5) * place.rows);
+      const edge =
+        place.left +
+        Math.round(place.cols * 0.08) +
+        Math.round(hairOffset(rowIn, place.rows, 0.05, launch, reach));
+      x = edge - speed * 1.2 * (carried - windDistance(launch));
+      y = place.top + rowIn;
+      fade = Math.min(1, phase * 8, (1 - phase) * 4);
+    } else if (tree && tree.blooms.length > 0 && j % PETAL_FROM_HAIR === PETAL_FROM_TREE) {
+      // Shaken off a blossom where the canopy is at that moment, then blown left and sinking.
+      const life = 5 + hash(j, 4, 205) * 4;
+      const cycle = seconds / life + hash(j, 5, 205);
+      lap = Math.floor(cycle);
+      const phase = cycle - lap;
+      const launch = (lap - hash(j, 5, 205)) * life;
+      const bloom = tree.blooms[Math.floor(hash(j, lap, 206) * tree.blooms.length)] as TreeCell;
+      const run = carried - windDistance(launch);
+      x = bloom.col + treeSway(tree, bloom, launch) - speed * 1.2 * run;
+      y = bloom.row + 0.25 * speed * run;
+      fade = Math.min(1, phase * 8, (1 - phase) * 4);
+    } else {
+      const raw = hash(j, 6, 201) * span - speed * carried;
+      lap = Math.floor(raw / span);
+      x = raw - lap * span - PETAL_MARGIN;
+      // Each trip across starts at a new height, and the petal sinks a little as it goes.
+      y = mod(hash(j, lap, 202) * scene.rows + 0.5 * speed * carried, scene.rows);
+    }
+    const flutter =
+      (1.2 + hash(j, 7, 201) * 1.8) *
+      scene.res *
+      (0.4 + 0.6 * wind) *
+      Math.sin(2 * Math.PI * (carried * flutterRate + flutterPhase));
+    const col = Math.floor(x);
+    const row = Math.floor(y + flutter);
+    if (fade <= 0 || col < 0 || col >= scene.cols || row < 0 || row >= scene.rows) continue;
+    const tumble = Math.floor(carried * (1.6 + hash(j, 8, 201)) * 2 + hash(j, 9, 201) * 6);
+    const fill = tints[Math.floor(hash(j, 10, 201) * tints.length)] ?? '';
+    out.push({
+      tier: j % 3 === 0 ? 0 : 1,
+      index: j,
+      cell: {
+        col,
+        row,
+        glyph: PETAL_GLYPHS[mod(tumble, PETAL_GLYPHS.length)] ?? '*',
+        color: palette.colours[1] ?? '',
+        fill,
+        fillAlpha: 0.85,
+        alpha: (0.8 + 0.2 * hash(j, lap, 203)) * fade,
+      },
+    });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sakura tree (Dream girl only)
+// ---------------------------------------------------------------------------------------------
+
+/** Behind the portrait's hair (0.5) and below petals (0.8). */
+const TREE_DENSITY = 0.3;
+/** The most a branch tip is blown left, in cells, for a portrait of the reference size. */
+const TREE_SWAY = 2.6;
+/** Bark: shadow side, lit side and the body between, with the glyph colour that reads on them. */
+const TREE_SHADOW = '#3e2b2d';
+const TREE_MID = '#5f4541';
+const TREE_LIT = '#8e7060';
+const TREE_BARK_INK = '#c2a38e';
+const TREE_WHITE = '#e3dadb';
+
+const mutedColours = new Map<string, string>();
+/** The tree sits back behind the girl: a quarter less saturation and a tenth darker. Non-hex passes through. */
+function mute(colour: string): string {
+  const known = mutedColours.get(colour);
+  if (known) return known;
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(colour);
+  let out = colour;
+  if (m) {
+    const [r, g, b] = [m[1], m[2], m[3]].map((x) => Number.parseInt(x as string, 16)) as [
+      number,
+      number,
+      number,
+    ];
+    const y = 0.299 * r + 0.587 * g + 0.114 * b;
+    const k = (c: number) => Math.round((y + (c - y) * 0.75) * 0.9);
+    out = `#${[r, g, b].map((c) => k(c).toString(16).padStart(2, '0')).join('')}`;
+  }
+  mutedColours.set(colour, out);
+  return out;
+}
+/** Fewer rows than this and the portrait is too small for a tree beside it. */
+const TREE_MIN_ROWS = 14;
+/** The trunk's centre at the base, in portrait widths from its left edge, and where it forks (share of rows). */
+const TREE_TRUNK_AT = 0.9;
+const TREE_FORK = 0.24;
+/**
+ * Main limbs. Each starts on the trunk's top (`from`, in rows below the fork, as a share of rows)
+ * and arches to a crown: `x` in portrait widths from its left edge, `y` as a share of the grid's
+ * rows, `bend` the arch (positive bows up for a limb going left), `thick` its width in cells at
+ * the trunk, and `rx`/`ry` the crown's radii (portrait widths, share of rows).
+ */
+const TREE_LIMBS: readonly {
+  from: number;
+  x: number;
+  y: number;
+  bend: number;
+  thick: number;
+  rx: number;
+  ry: number;
+}[] = [
+  { from: 0, x: 0.58, y: 0.11, bend: 0.3, thick: 5, rx: 0.2, ry: 0.085 },
+  { from: 0.03, x: 0.06, y: 0.15, bend: 0.3, thick: 5, rx: 0.2, ry: 0.09 },
+  { from: 0, x: 0.99, y: 0.04, bend: -0.1, thick: 4, rx: 0.17, ry: 0.07 },
+  { from: 0.09, x: -0.18, y: 0.25, bend: 0.18, thick: 3, rx: 0.1, ry: 0.055 },
+  // Lower limbs, some reaching out and down rather than up.
+  { from: 0.12, x: 0.36, y: 0.3, bend: 0.15, thick: 4, rx: 0.16, ry: 0.07 },
+  { from: 0.05, x: 0.46, y: 0.35, bend: -0.15, thick: 3, rx: 0.13, ry: 0.06 },
+  { from: 0.16, x: 1.02, y: 0.37, bend: -0.2, thick: 3, rx: 0.1, ry: 0.06 },
+  { from: 0.2, x: 0.74, y: 0.43, bend: 0.1, thick: 3, rx: 0.12, ry: 0.06 },
+];
+
+export interface TreeCell {
+  col: number;
+  row: number;
+  glyph: string;
+  /** 0 bark shadow, 1 bark lit, 6 bark body, 2 white blossom, 3 light pink, 4 mid pink, 5 deep pink. */
+  tone: number;
+  /** How far the wind moves it: 0 for the trunk, up to 1 at the tips of the canopy. */
+  weight: number;
+  fill: boolean;
+  alpha: number;
+}
+
+export interface TreeShape {
+  cells: TreeCell[];
+  /** The cells worth drawing: those that can ever show, so not the ones always behind her skin. */
+  visible: TreeCell[];
+  blooms: TreeCell[];
+  scale: number;
+}
+
+const BLOOM_GLYPHS: readonly (readonly string[])[] = [
+  ['@', '*'],
+  ['*', 'o'],
+  ['o', '%'],
+  ['%', '#', '@'],
+];
+
+let treeCache: { key: string; shape: TreeShape | null } | null = null;
+
+/** The tree's still shape for a grid, built once and reused for every frame. */
+export function treeShape(cols: number, rows: number): TreeShape | null {
+  const key = `${cols}x${rows}`;
+  if (treeCache?.key === key) return treeCache.shape;
+  const shape = buildTree(cols, rows);
+  treeCache = { key, shape };
+  return shape;
+}
+
+function buildTree(cols: number, rows: number): TreeShape | null {
+  const place = portraitPlacement(cols, rows);
+  if (place.rows < TREE_MIN_ROWS) return null;
+  const { left: L, cols: w, rows: h } = place;
+  const scale = h / HAIR_REFERENCE_ROWS;
+  // Nothing past this on the left: the crown only overhangs, it never fills the text column.
+  const minCol = Math.max(0, Math.round(L - 0.32 * w));
+  const map = new Map<number, TreeCell>();
+  const inside = (c: number, r: number) => c >= minCol && c < cols && r >= 0 && r < rows;
+  const forkY = Math.max(3, Math.round(rows * TREE_FORK));
+  const base = rows - 1;
+  const span = Math.max(1, base - forkY);
+  const baseHalf = Math.max(3.5, 0.08 * w);
+  const trunkX = (s: number) => L + TREE_TRUNK_AT * w - 0.05 * w * s + 0.015 * w * Math.sin(s * 5);
+  const forkX = trunkX(1);
+  const farthest = 1.1 * w;
+  const bloomWeight = (c: number, r: number) =>
+    clamp(Math.hypot(c - forkX, (r - forkY) * 1.3) / farthest, 0.3, 1);
+  const stamp = (c: number, r: number, glyph: string, tone: number, weight: number) => {
+    if (!inside(c, r)) return;
+    map.set(r * cols + c, { col: c, row: r, glyph, tone, weight, fill: true, alpha: 0.95 });
+  };
+  // Trunk: from the bottom edge, flaring at the roots, tapering toward the fork. Shadow on the
+  // left, lit on the right, textured bark between.
+  const BARK = ['#', '%', ')', '|', '#', '('];
+  for (let r = base; r >= forkY; r--) {
+    const s = (base - r) / span;
+    const half = baseHalf * (1 - 0.5 * s) + 4 * (1 - s) ** 5;
+    const x = trunkX(s);
+    const lo = Math.round(x - half);
+    const hi = Math.round(x + half);
+    for (let c = lo; c <= hi; c++) {
+      const edge = c <= lo + 1 ? 0 : c >= hi - 1 ? 1 : 6;
+      const glyph =
+        c === lo ? '(' : c === hi ? ')' : (BARK[Math.floor(hash(c, r, 320) * BARK.length)] ?? '#');
+      stamp(c, r, glyph, edge, 0);
+    }
+  }
+  const crowns: { x: number; y: number; rx: number; ry: number; hang?: boolean }[] = [];
+  // A tapering stroke along a curve, wider across the way it runs.
+  const limb = (
+    sx: number,
+    sy: number,
+    ex: number,
+    ey: number,
+    bend: number,
+    thick: number,
+    seed: number,
+  ) => {
+    const len = Math.hypot(ex - sx, ey - sy);
+    const mx = (sx + ex) / 2 - ((ey - sy) / len) * bend * len;
+    const my = (sy + ey) / 2 + ((ex - sx) / len) * bend * len;
+    const steps = Math.ceil(len * 2.5);
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const u = 1 - t;
+      const x = u * u * sx + 2 * u * t * mx + t * t * ex;
+      const y = u * u * sy + 2 * u * t * my + t * t * ey;
+      const dx = 2 * u * (mx - sx) + 2 * t * (ex - mx);
+      const dy = 2 * u * (my - sy) + 2 * t * (ey - my);
+      const flat = Math.abs(dx) > Math.abs(dy);
+      const width = Math.max(1, Math.round(thick * (1 - t) + 1 * t));
+      const first = -Math.floor((width - 1) / 2);
+      const weight = clamp(t ** 1.2, 0, 1) * 0.85;
+      const c0 = Math.round(x);
+      const r0 = Math.round(y);
+      for (let k = first; k < first + width; k++) {
+        const edge =
+          width === 1
+            ? 6
+            : k === first
+              ? flat
+                ? 1
+                : 0
+              : k === first + width - 1
+                ? flat
+                  ? 0
+                  : 1
+                : 6;
+        const glyph =
+          edge === 6
+            ? (BARK[Math.floor(hash(c0 + k, r0, 321 + seed) * BARK.length)] ?? '#')
+            : Math.abs(dx) < 0.4 * Math.abs(dy)
+              ? '|'
+              : Math.abs(dy) < 0.4 * Math.abs(dx)
+                ? '-'
+                : dx * dy < 0
+                  ? '/'
+                  : '\\';
+        stamp(flat ? c0 : c0 + k, flat ? r0 + k : r0, glyph, edge, weight);
+      }
+    }
+  };
+  TREE_LIMBS.forEach((spec, n) => {
+    const sy = forkY + spec.from * rows;
+    const sx = trunkX((base - sy) / span);
+    const ex = L + spec.x * w;
+    const ey = spec.y * rows;
+    limb(sx, sy, ex, ey, spec.bend, spec.thick, n * 7);
+    crowns.push({ x: ex, y: ey, rx: spec.rx * w * 1.25, ry: spec.ry * rows * 1.25 });
+    // Three or four secondary branches off the limb, each forking into twigs that end in clusters.
+    const run = Math.hypot(ex - sx, ey - sy);
+    const along = (t: number) => ({
+      x: sx + (ex - sx) * t,
+      y: sy + (ey - sy) * t - Math.sin(Math.PI * t) * spec.bend * run,
+    });
+    [0.3, 0.5, 0.68, 0.85].forEach((t, i) => {
+      const side = i % 2 === 0 ? 1 : -1;
+      const from = along(t);
+      const tx = from.x - 0.1 * w * (0.3 + hash(n, i, 323));
+      const ty = from.y - side * 0.05 * rows - 0.02 * rows;
+      limb(from.x, from.y, tx, ty, 0.2 * side, 3, n * 7 + i);
+      crowns.push({ x: tx, y: ty, rx: 0.07 * w, ry: 0.04 * rows });
+      // One or two twigs off the branch's tip, each with its own small cluster.
+      for (let k = 0; k < 1 + (i % 2); k++) {
+        const wx = tx - 0.07 * w * (0.4 + hash(n, i * 3 + k, 324));
+        const wy = ty + (k === 0 ? -1 : 1) * (0.03 + 0.03 * hash(n, i, 325)) * rows;
+        limb(tx, ty, wx, wy, 0.15, 1, n * 7 + i + k);
+        crowns.push({ x: wx, y: wy, rx: 0.045 * w, ry: 0.028 * rows });
+      }
+    });
+    const mid = along(0.58);
+    crowns.push({ x: mid.x, y: mid.y - 0.02 * rows, rx: 0.07 * w, ry: 0.04 * rows });
+  });
+  // Hanging sprays: pendulous clumps under the crowns, thinner and longer, that sway a little more.
+  const hanging: typeof crowns = [];
+  crowns.forEach((crown, n) => {
+    if (crown.hang || crown.y > rows * 0.42 || crown.x < L) return;
+    const count = crown.rx > 0.12 * w ? 2 : hash(n, 9, 330) < 0.5 ? 1 : 0;
+    for (let k = 0; k < count; k++) {
+      const jitter = hash(n, k, 326) - 0.5;
+      hanging.push({
+        x: crown.x + jitter * crown.rx * 1.2,
+        y: Math.min(rows * 0.42, crown.y + crown.ry * (1.5 + 0.8 * k + hash(n, k, 327))),
+        rx: crown.rx * (0.4 + 0.15 * hash(n, k, 328)),
+        ry: crown.ry * (0.9 + 0.6 * hash(n, k, 329)),
+        hang: true,
+      });
+    }
+  });
+  crowns.push(...hanging);
+  // Blossom clusters: dense at the heart, dithered and lumpy at the rim, pale on top, deeper below.
+  const bloomKeys = new Set<number>();
+  crowns.forEach(({ x: cx, y: cy, rx, ry, hang }, n) => {
+    for (let r = Math.floor(cy - ry * 1.3 - 1); r <= Math.ceil(cy + ry * 1.3 + 1); r++) {
+      for (let c = Math.floor(cx - rx * 1.3 - 1); c <= Math.ceil(cx + rx * 1.3 + 1); c++) {
+        if (!inside(c, r)) continue;
+        const angle = Math.atan2((r - cy) / ry, (c - cx) / rx);
+        const d = Math.hypot((c - cx) / rx, (r - cy) / ry) / (1 + 0.28 * Math.sin(3 * angle + n));
+        const lump = hash(c >> 1, r >> 1, 311 + n) * 0.6 + hash(c, r, 312) * 0.4;
+        if (1 - d + (lump - 0.5) * 0.5 < 0.04) continue;
+        if (hash(c, r, 313) > 0.55 + 0.45 * Math.sqrt(Math.max(0, 1 - d))) continue;
+        const key = r * cols + c;
+        const old = map.get(key);
+        if (
+          old &&
+          (old.tone >= 2 && old.tone <= 5
+            ? true
+            : old.weight === 0 || d > 0.5 || hash(c, r, 318) < 0.4)
+        )
+          continue;
+        const v = hash(c, r, 314) + ((r - cy) / ry) * 0.25;
+        const tone = v < 0.22 ? 2 : v < 0.5 ? 3 : v < 0.8 ? 4 : 5;
+        const glyphs = BLOOM_GLYPHS[tone - 2] as readonly string[];
+        const cell: TreeCell = {
+          col: c,
+          row: r,
+          glyph: glyphs[Math.floor(hash(c, r, 316) * glyphs.length)] ?? '*',
+          tone,
+          weight: hang ? Math.max(0.9, bloomWeight(c, r)) : bloomWeight(c, r),
+          fill: tone >= 3 || hash(c, r, 317) < 0.5,
+          alpha: 0.8 + 0.2 * hash(c, r, 330),
+        };
+        map.set(key, cell);
+        bloomKeys.add(key);
+      }
+    }
+  });
+  const cells = [...map.values()];
+  const blooms = cells.filter((cell) => cell.tone >= 2 && cell.tone <= 5);
+  // Cells that stay under held portrait cells (skin, face, hand) however far the wind pushes them
+  // are never seen, so frames skip them.
+  const held = new Set<number>();
+  for (const cell of portraitCells({ cols, rows } as Scene, 0)) {
+    if (!PETAL_FLOW.has(cell.fill ?? '')) held.add(cell.row * cols + cell.col);
+  }
+  const maxPush = Math.ceil(TREE_SWAY * scale * (0.78 * GUST_MAX + 0.22));
+  const visible = cells.filter((cell) => {
+    const reach = Math.ceil(maxPush * cell.weight);
+    for (let d = 0; d <= reach; d++) if (!held.has(cell.row * cols + cell.col - d)) return true;
+    return false;
+  });
+  return { cells, visible, blooms, scale };
+}
+
+/** Cells a blossom or branch is blown left by at `seconds`: nothing at the trunk, most at the tips. */
+function treeSway(shape: TreeShape, cell: TreeCell, seconds: number): number {
+  if (cell.weight === 0) return 0;
+  const lull = Math.sin(2 * Math.PI * (seconds / 4.3 + cell.row * 0.035));
+  return -Math.round(TREE_SWAY * shape.scale * cell.weight * (0.78 * gust(seconds) + 0.22 * lull));
+}
+
+/** The tree's cells for a step. It is a pure function of the step; the trunk never moves. */
+export function treeCells(scene: Scene, palette: FieldPalette, step: number): FieldCell[] {
+  const shape = treeShape(scene.cols, scene.rows);
+  if (!shape) return [];
+  const seconds = step / STEP_HZ;
+  const bloomColours = [
+    TREE_WHITE,
+    mute(palette.colours[0] ?? ''),
+    mute(palette.colours[2] ?? ''),
+    mute(palette.colours[5] ?? ''),
+  ];
+  const out: FieldCell[] = [];
+  const wind = 0.78 * gust(seconds);
+  const reach = TREE_SWAY * shape.scale;
+  const lulls = new Float64Array(scene.rows).fill(Number.NaN);
+  for (const cell of shape.visible) {
+    let col = cell.col;
+    if (cell.weight !== 0) {
+      let lull = lulls[cell.row] as number;
+      if (Number.isNaN(lull)) {
+        lull = 0.22 * Math.sin(2 * Math.PI * (seconds / 4.3 + cell.row * 0.035));
+        lulls[cell.row] = lull;
+      }
+      col -= Math.round(reach * cell.weight * (wind + lull));
+    }
+    if (col < 0 || col >= scene.cols) continue;
+    if (cell.tone <= 1 || cell.tone === 6) {
+      out.push({
+        col,
+        row: cell.row,
+        glyph: cell.glyph,
+        color: TREE_BARK_INK,
+        fill: cell.tone === 0 ? TREE_SHADOW : cell.tone === 1 ? TREE_LIT : TREE_MID,
+        fillAlpha: 0.95,
+        alpha: 0.95,
+      });
+      continue;
+    }
+    const colour = bloomColours[cell.tone - 2] ?? '';
+    out.push({
+      col,
+      row: cell.row,
+      glyph: cell.glyph,
+      color: colour,
+      fill: cell.fill ? colour : null,
+      fillAlpha: cell.tone >= 4 ? 0.55 : 0.35,
+      alpha: cell.alpha,
+    });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1790,22 +2797,33 @@ interface PadCell {
   mark: string;
 }
 
-/** Corner pads remain inset; overflowing edge pads are clipped to the grid. */
-export function padCells(cols: number, rows: number): PadCell[] {
+/**
+ * Corner pads remain inset; overflowing edge pads are clipped to the grid. Pads are laid out on the
+ * design grid (`cols` x `rows` cells, `res` of them per design cell), and each mark of a sprite
+ * becomes a res x res block of cells.
+ */
+export function padCells(cols: number, rows: number, res = 1): PadCell[] {
   const out: PadCell[] = [];
-  for (const place of padPlacements(cols, rows)) {
+  const designCols = Math.ceil(cols / res);
+  const designRows = Math.ceil(rows / res);
+  for (const place of padPlacements(designCols, designRows)) {
     const sprite = spriteFor(place.sprite);
     const h = sprite.length;
     const w = sprite[0]?.length ?? 0;
-    const col0 = clamp(Math.round(place.fx * cols - w / 2), 0, Math.max(0, cols - w));
-    const desiredRow = Math.round(place.fy * rows - h / 2);
-    const row0 = place.overflow ? desiredRow : clamp(desiredRow, 3, Math.max(3, rows - h - 2));
+    const col0 = clamp(Math.round(place.fx * designCols - w / 2), 0, Math.max(0, designCols - w));
+    const desiredRow = Math.round(place.fy * designRows - h / 2);
+    const row0 = place.overflow
+      ? desiredRow
+      : clamp(desiredRow, 3, Math.max(3, designRows - h - 2));
     sprite.forEach((line, r) => {
       [...line].forEach((mark, c) => {
-        const col = col0 + c;
-        const row = row0 + r;
-        if (mark !== ' ' && col >= 0 && col < cols && row >= 0 && row < rows) {
-          out.push({ col, row, mark });
+        if (mark === ' ') return;
+        for (let j = 0; j < res; j++) {
+          for (let i = 0; i < res; i++) {
+            const col = (col0 + c) * res + i;
+            const row = (row0 + r) * res + j;
+            if (col >= 0 && col < cols && row >= 0 && row < rows) out.push({ col, row, mark });
+          }
         }
       });
     });
@@ -1864,6 +2882,11 @@ export function shouldMeasure(target: number, presence: number): boolean {
 }
 
 /** Whether a box (in px from the top of the viewport) is near enough to the screen to matter. */
-export function nearView(top: number, bottom: number, height: number, pad = PITCH * 3): boolean {
+export function nearView(
+  top: number,
+  bottom: number,
+  height: number,
+  pad = BASE_PITCH * 3,
+): boolean {
   return bottom >= -pad && top <= height + pad;
 }

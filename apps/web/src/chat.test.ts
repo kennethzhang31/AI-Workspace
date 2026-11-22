@@ -15,6 +15,7 @@ const message = {
   status: 'streaming' as const,
   content: '',
   thinking: '',
+  tools: [],
   modelId: 'fake-model',
   errorCode: null,
   createdAt: '',
@@ -189,3 +190,41 @@ it.each(['response.error', 'response.interrupted'] as const)(
     expect(fetcher).toHaveBeenCalledTimes(1);
   },
 );
+it('accepts tool events for the active response and rejects them for another', async () => {
+  const call = {
+    id: 'call_1',
+    name: 'get_current_time',
+    arguments: '{}',
+    status: 'running' as const,
+    result: '',
+  };
+  const received: ChatEvent[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        stream([
+          start,
+          { event: 'response.tool', responseId, call },
+          { event: 'response.tool', responseId, call: { ...call, status: 'ok', result: 'now' } },
+          terminal,
+        ]),
+      ),
+  );
+  await createApi().sendChat(id, 'Hi', 'fake-model', new AbortController().signal, (event) =>
+    received.push(event),
+  );
+  expect(received.filter((event) => event.event === 'response.tool')).toHaveLength(2);
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        stream([start, { event: 'response.tool', responseId: randomUUID(), call }, terminal]),
+      ),
+  );
+  await expect(
+    createApi().sendChat(id, 'Hi', 'fake-model', new AbortController().signal, () => {}),
+  ).rejects.toThrow();
+});

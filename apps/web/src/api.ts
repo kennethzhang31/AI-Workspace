@@ -356,7 +356,8 @@ export function createApi() {
       let responseId = '',
         terminal = false,
         outputBytes = 0,
-        thinkingBytes = 0;
+        thinkingBytes = 0,
+        toolEvents = 0;
       for await (const frame of readSSE(response.body, CHAT_LIMITS.streamFrameBytes)) {
         const event = chatEventSchema.parse(JSON.parse(frame.data));
         if (frame.event !== event.event || terminal) throw new Error('Invalid chat stream');
@@ -384,6 +385,11 @@ export function createApi() {
             // Thinking has its own budget, so it never counts against the answer.
             thinkingBytes += new TextEncoder().encode(event.text).length;
             if (thinkingBytes > CHAT_LIMITS.thinkingBytes) throw new Error('Response limit');
+          } else if (event.event === 'response.tool') {
+            // Each call is sent once when it starts and once when it finishes.
+            toolEvents++;
+            if (toolEvents > CHAT_LIMITS.toolRounds * CHAT_LIMITS.toolCallsPerRound * 2)
+              throw new Error('Response limit');
           } else {
             if (
               event.message.id !== responseId ||

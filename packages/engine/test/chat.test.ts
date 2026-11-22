@@ -51,8 +51,7 @@ async function parts(config: ChatProvider) {
 }
 async function collect(config: ChatProvider) {
   return (await parts(config))
-    .filter((part) => part.kind === 'text')
-    .map((part) => part.text)
+    .flatMap((part) => (part.kind === 'text' ? [part.text] : []))
     .join('');
 }
 it('configuration is unavailable only when all unset; rejects partial/malformed and unsafe URLs without exposing values', () => {
@@ -85,7 +84,7 @@ it('configuration is unavailable only when all unset; rejects partial/malformed 
     chatProviderFromEnv({ ...valid, AI_WORKSPACE_CHAT_BASE_URL: 'http://127.0.0.1:9999/v1' }),
   ).toBeDefined();
 });
-it('streams fragmented UTF8/CRLF and sends only configured model, history and stream with no tool authority', async () => {
+it('streams fragmented UTF8/CRLF and sends only configured model, history and stream when no tools are offered', async () => {
   const fetcher = vi
     .fn<typeof fetch>()
     .mockResolvedValue(response(`: heartbeat\r\n\r\n${chunk('Hello 🌍')}${end}`, true));

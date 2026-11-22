@@ -3,14 +3,23 @@ import {
   CHAT_LIMITS,
   type ChatErrorCode,
   type ChatEvent,
-  type ChatHistoryMessage,
   type ChatMessage,
+  type ChatProviderMessage,
+  type ChatToolCall,
   chatModelId,
   chatStopInput,
   readSSE,
   WorkspaceError,
   withAbort,
 } from '@ai-workspace/shared';
+import {
+  type ChatTool,
+  type ChatToolDeps,
+  clipBytes,
+  createChatTools,
+  SEARCH_TOOL_NAME,
+  ToolError,
+} from './chat-tools.js';
 
 export type ChatProvider = {
   baseUrl: string;
@@ -20,6 +29,11 @@ export type ChatProvider = {
   idleMs?: number;
   totalMs?: number;
   writeMs?: number;
+  /** Read-only tools offered to the model. On unless AI_WORKSPACE_CHAT_TOOLS=off. */
+  toolsEnabled?: boolean;
+  /** LiteLLM `search_tool_name`; offers `web_search` when set. */
+  searchTool?: string;
+  toolDeps?: ChatToolDeps;
 };
 export function chatProviderFromEnv(env: NodeJS.ProcessEnv): ChatProvider | undefined {
   const values = [
@@ -51,7 +65,16 @@ export function chatProviderFromEnv(env: NodeJS.ProcessEnv): ChatProvider | unde
     )
       throw invalid();
     new Headers({ Authorization: `Bearer ${values[1]}` });
-    return { baseUrl: url.href.replace(/\/+$/, ''), apiKey: values[1] ?? '', models };
+    const { AI_WORKSPACE_CHAT_TOOLS: toolsMode, AI_WORKSPACE_CHAT_SEARCH_TOOL: searchTool } = env;
+    if (toolsMode !== undefined && toolsMode !== 'on' && toolsMode !== 'off') throw invalid();
+    if (searchTool !== undefined && !SEARCH_TOOL_NAME.test(searchTool)) throw invalid();
+    return {
+      baseUrl: url.href.replace(/\/+$/, ''),
+      apiKey: values[1] ?? '',
+      models,
+      ...(toolsMode === 'off' ? { toolsEnabled: false } : {}),
+      ...(searchTool ? { searchTool } : {}),
+    };
   } catch {
     throw invalid();
   }
@@ -61,24 +84,41 @@ class ProviderError extends Error {
     super(code);
   }
 }
-function containsToolRequest(value: unknown): boolean {
+// The legacy single-call forms are never accepted; `tool_calls` only inside a choice delta.
+function containsLegacyToolRequest(value: unknown): boolean {
   if (value === null || typeof value !== 'object') return false;
   return Object.entries(value).some(
     ([key, child]) =>
-      key === 'tool_calls' ||
-      key === 'tool_call' ||
-      key === 'function_call' ||
-      containsToolRequest(child),
+      key === 'tool_call' || key === 'function_call' || containsLegacyToolRequest(child),
   );
 }
 
-export type ChatReplyPart = { kind: 'text' | 'thinking'; text: string };
+export type ProviderToolCall = { id: string; name: string; arguments: string };
+const TOOL_MS = 30_000;
+const OMITTED = 'Result omitted: the request size limit for this turn was reached.';
+export type ChatReplyPart =
+  | { kind: 'text' | 'thinking'; text: string }
+  /** Once, at the end of a reply that asked for tools. */
+  | { kind: 'tool_calls'; calls: ProviderToolCall[] };
+const toolName = /^[A-Za-z0-9_.-]{1,64}$/;
+const surrogate = /[\uD800-\uDFFF]/u;
 export async function* providerReply(
   provider: ChatProvider,
   modelId: string,
-  history: ChatHistoryMessage[],
+  history: ChatProviderMessage[],
   controller: AbortController,
+  tools: ChatTool[] = [],
+  options: {
+    /** `none` keeps the tools in the request but forbids calling them (the final round). */
+    toolChoice?: 'auto' | 'none';
+    round?: number;
+    /** Tool-call ids already used this turn; new ids are made unique against it. */
+    usedIds?: Set<string>;
+  } = {},
 ): AsyncGenerator<ChatReplyPart> {
+  const toolChoice = options.toolChoice ?? 'auto';
+  const callsAllowed = tools.length > 0 && toolChoice === 'auto';
+  const usedIds = options.usedIds ?? new Set<string>();
   let timeout = false;
   const expire = () => {
     timeout = true;
@@ -95,7 +135,24 @@ export async function* providerReply(
     const fetching = (provider.fetch ?? fetch)(`${provider.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${provider.apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: modelId, messages: history, stream: true }),
+      body: JSON.stringify({
+        model: modelId,
+        messages: history,
+        stream: true,
+        ...(tools.length
+          ? {
+              tools: tools.map((tool) => ({
+                type: 'function',
+                function: {
+                  name: tool.name,
+                  description: tool.description,
+                  parameters: tool.parameters,
+                },
+              })),
+              tool_choice: toolChoice,
+            }
+          : {}),
+      }),
       signal: controller.signal,
       redirect: 'error',
       credentials: 'omit',
@@ -121,6 +178,11 @@ export async function* providerReply(
       bytes = 0,
       thinkingBytes = 0,
       thinkingFull = false;
+    // Streamed tool calls arrive by index: id and name first, then argument fragments.
+    const calls: { id: string; name: string; arguments: string }[] = [];
+    const slots = new Map<number, { id: string; name: string; arguments: string }>();
+    let lastKey = -1;
+    let sawToolFinish = false;
     // Reset idle on bytes, including provider keepalive comments.
     const body = response.body.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>({
@@ -137,7 +199,6 @@ export async function* providerReply(
         done = true;
         continue;
       }
-      if (finished) throw new ProviderError('provider_protocol');
       let chunk: {
         choices?: {
           index?: number;
@@ -149,7 +210,9 @@ export async function* providerReply(
             [key: string]: unknown;
           };
           finish_reason?: unknown;
+          [key: string]: unknown;
         }[];
+        [key: string]: unknown;
         error?: unknown;
       };
       try {
@@ -160,15 +223,20 @@ export async function* providerReply(
       if (
         !chunk ||
         chunk.error ||
-        containsToolRequest(chunk) ||
-        !Array.isArray(chunk.choices) ||
-        chunk.choices.length !== 1
+        containsLegacyToolRequest(chunk) ||
+        'tool_calls' in chunk ||
+        !Array.isArray(chunk.choices)
       )
         throw new ProviderError('provider_protocol');
+      // A trailing usage report has no choices; it may follow the finish chunk.
+      if (chunk.choices.length === 0 && 'usage' in chunk) continue;
+      if (finished || chunk.choices.length !== 1) throw new ProviderError('provider_protocol');
       const choice = chunk.choices[0],
-        delta = choice?.delta;
+        // A finish chunk may omit its delta entirely.
+        delta = choice?.delta ?? (choice?.finish_reason != null ? {} : undefined);
       if (
         !choice ||
+        'tool_calls' in choice ||
         choice.index !== 0 ||
         !delta ||
         typeof delta !== 'object' ||
@@ -185,8 +253,64 @@ export async function* providerReply(
       // A refusal would otherwise be dropped silently; null and '' are common and harmless.
       if (delta.refusal !== undefined && delta.refusal !== null && delta.refusal !== '')
         throw new ProviderError('provider_protocol');
-      if (choice.finish_reason != null && choice.finish_reason !== 'stop')
+      if (
+        choice.finish_reason != null &&
+        choice.finish_reason !== 'stop' &&
+        !(choice.finish_reason === 'tool_calls' && callsAllowed)
+      )
         throw new ProviderError('provider_protocol');
+      if (delta.tool_calls !== undefined && delta.tool_calls !== null) {
+        if (!Array.isArray(delta.tool_calls) || (delta.tool_calls.length && !callsAllowed))
+          throw new ProviderError('provider_protocol');
+        for (const item of delta.tool_calls as unknown[]) {
+          const fragment = item as {
+            index?: unknown;
+            id?: unknown;
+            type?: unknown;
+            function?: { name?: unknown; arguments?: unknown };
+          } | null;
+          const fn = fragment?.function;
+          if (
+            !fragment ||
+            typeof fragment !== 'object' ||
+            !fn ||
+            typeof fn !== 'object' ||
+            (fragment.type !== undefined && fragment.type !== 'function') ||
+            (fragment.id !== undefined && typeof fragment.id !== 'string') ||
+            (fn.name !== undefined && typeof fn.name !== 'string') ||
+            (fn.arguments !== undefined &&
+              fn.arguments !== null &&
+              typeof fn.arguments !== 'string')
+          )
+            throw new ProviderError('provider_protocol');
+          // Some backends omit the index: a new id starts a call, otherwise extend the last one.
+          const key =
+            typeof fragment.index === 'number'
+              ? fragment.index
+              : fragment.id
+                ? lastKey + 1
+                : lastKey;
+          if (!Number.isInteger(key) || key < 0 || key > 1000)
+            throw new ProviderError('provider_protocol');
+          lastKey = key;
+          let call = slots.get(key);
+          // Some backends send parallel calls all at one index; a different id means a new call.
+          if (!call || (fragment.id && call.id && fragment.id !== call.id)) {
+            if (calls.length >= CHAT_LIMITS.toolCallsPerRound)
+              throw new ProviderError('provider_protocol');
+            call = { id: '', name: '', arguments: '' };
+            slots.set(key, call);
+            calls.push(call);
+          }
+          const fragmentText = `${fragment.id ?? ''}${fn.name ?? ''}${fn.arguments ?? ''}`;
+          if (surrogate.test(fragmentText)) throw new ProviderError('provider_protocol');
+          if (fragment.id && !call.id) call.id = fragment.id;
+          if (fn.name && !call.name) call.name = fn.name;
+          call.arguments += fn.arguments ?? '';
+          if (call.id.length > 200 || Buffer.byteLength(call.arguments) > CHAT_LIMITS.toolArgsBytes)
+            throw new ProviderError('response_limit');
+        }
+      }
       const text = typeof delta.content === 'string' ? delta.content : '';
       // Non-string or empty reasoning fields are ignored; one field per delta is counted.
       const thinking = [delta.reasoning_content, delta.reasoning].find(
@@ -206,9 +330,26 @@ export async function* providerReply(
         }
       }
       if (text) yield { kind: 'text', text };
-      if (choice.finish_reason === 'stop') finished = true;
+      if (choice.finish_reason === 'tool_calls') sawToolFinish = true;
+      if (choice.finish_reason != null) finished = true;
     }
     if (!done) throw new ProviderError('provider_protocol');
+    // A tool_calls finish with no calls is a broken stream.
+    if (sawToolFinish && !calls.length) throw new ProviderError('provider_protocol');
+    if (calls.length) {
+      yield {
+        kind: 'tool_calls',
+        calls: calls.map((call, index) => {
+          if (!toolName.test(call.name)) throw new ProviderError('provider_protocol');
+          // Unique across the whole turn: providers often repeat ids like call_0 every round.
+          const base = call.id || `call_${options.round ?? 1}_${index}`;
+          let id = base;
+          for (let n = 2; usedIds.has(id); n++) id = `${base}_${n}`;
+          usedIds.add(id);
+          return { id, name: call.name, arguments: call.arguments.trim() ? call.arguments : '{}' };
+        }),
+      };
+    }
   } catch (error) {
     if (timeout) throw new ProviderError('provider_timeout');
     if (controller.signal.aborted) throw error;
@@ -224,6 +365,15 @@ export async function* providerReply(
 export function createChatEngine(store: Store, provider?: ChatProvider) {
   const active = new Map<string, { responseId: string; controller: AbortController }>();
   const models = provider?.models ?? [];
+  const allTools =
+    provider && provider.toolsEnabled !== false
+      ? createChatTools({
+          baseUrl: provider.baseUrl,
+          apiKey: provider.apiKey,
+          searchTool: provider.searchTool,
+          deps: { fetch: provider.fetch, ...provider.toolDeps },
+        })
+      : [];
   return {
     config: { available: !!provider, models },
     create: (input: unknown) => store.chat.create(input, models),
@@ -279,10 +429,109 @@ export function createChatEngine(store: Store, provider?: ChatProvider) {
               clearTimeout(timer);
             }
           };
+          const projectId = started.conversation.projectId;
+          const tools = allTools.filter((tool) => !tool.needsProject || projectId);
+          const toolContext = {
+            projectId,
+            approvedMemories: () =>
+              projectId
+                ? store.orchestration
+                    .memories(projectId)
+                    .filter((note) => note.status === 'approved')
+                    .map((note) => note.body)
+                : [],
+          };
           let content = '',
             thinking = '',
             unsaved = 0,
-            storageFailed = false;
+            storageFailed = false,
+            thinkingBytes = 0;
+          let calls: ChatToolCall[] = [];
+          // Keep what is saved and sent to the browser inside the stored-tools budget.
+          const fit = (call: ChatToolCall): ChatToolCall => {
+            const fits = (candidate: ChatToolCall) =>
+              Buffer.byteLength(
+                JSON.stringify([...calls.filter((c) => c.id !== call.id), candidate]),
+              ) <= CHAT_LIMITS.toolsBytes;
+            if (fits(call)) return call;
+            const trimmed = {
+              ...call,
+              status: 'error' as const,
+              result: 'Result omitted: saved tool history limit reached.',
+            };
+            return fits(trimmed) ? trimmed : { ...trimmed, arguments: '' };
+          };
+          const settle = (call: ChatToolCall) => {
+            const next = fit(call);
+            calls = calls.some((c) => c.id === next.id)
+              ? calls.map((c) => (c.id === next.id ? next : c))
+              : [...calls, next];
+            return next;
+          };
+          const save = () => {
+            try {
+              store.chat.checkpoint(id, responseId, content, 'streaming', null, thinking, calls);
+              unsaved = 0;
+            } catch {
+              storageFailed = true;
+              controller.abort();
+              throw new Error('Storage');
+            }
+          };
+          const execute = async (call: ProviderToolCall): Promise<ChatToolCall> => {
+            const signal = AbortSignal.any([upstream.signal, AbortSignal.timeout(TOOL_MS)]);
+            let status: 'ok' | 'error' = 'ok',
+              result: string;
+            try {
+              const tool = tools.find((item) => item.name === call.name);
+              if (!tool) throw new ToolError(`Unknown tool: ${call.name}`);
+              let args: unknown;
+              try {
+                args = JSON.parse(call.arguments);
+              } catch {
+                throw new ToolError('Arguments are not valid JSON');
+              }
+              if (!args || typeof args !== 'object' || Array.isArray(args))
+                throw new ToolError('Arguments must be a JSON object');
+              result = await withAbort(
+                Promise.resolve().then(() =>
+                  tool.run(args as Record<string, unknown>, toolContext, signal),
+                ),
+                signal,
+              );
+            } catch (error) {
+              // Stop, the turn deadline or a closed browser end the whole turn, not just the tool.
+              if (upstream.signal.aborted) throw error;
+              status = 'error';
+              result =
+                error instanceof ToolError
+                  ? error.message
+                  : signal.aborted
+                    ? 'Tool timed out'
+                    : 'Tool failed';
+            }
+            return {
+              id: call.id,
+              name: call.name,
+              arguments: call.arguments,
+              status,
+              result: clipBytes(result, CHAT_LIMITS.toolResultBytes),
+            };
+          };
+          const messages: ChatProviderMessage[] = [...started.history];
+          const usedIds = new Set<string>();
+          // Keep the next request inside the per-turn budget: shrink the oldest tool results
+          // first, and report whether it fits so the caller can force a final answer.
+          const fitRequest = () => {
+            const size = () => Buffer.byteLength(JSON.stringify(messages));
+            for (let i = 0; i < messages.length && size() > CHAT_LIMITS.turnBytes; i++) {
+              const item = messages[i];
+              if (item?.role === 'tool' && item.content !== OMITTED)
+                messages[i] = { ...item, content: OMITTED };
+            }
+            return size() <= CHAT_LIMITS.turnBytes;
+          };
+          let forceFinal = false;
           let status: 'complete' | 'interrupted' | 'failed' = 'complete';
           let code: ChatErrorCode | null = null;
           try {
@@ -293,30 +542,85 @@ export function createChatEngine(store: Store, provider?: ChatProvider) {
               userMessage: started.userMessage,
               assistantMessage: started.assistantMessage,
             });
-            for await (const part of providerReply(
-              provider,
-              started.assistantMessage.modelId,
-              started.history,
-              upstream,
-            )) {
-              if (part.kind === 'text') content += part.text;
-              else thinking += part.text;
-              unsaved += Buffer.byteLength(part.text);
-              if (unsaved >= 1024) {
-                try {
-                  store.chat.checkpoint(id, responseId, content, 'streaming', null, thinking);
-                  unsaved = 0;
-                } catch {
-                  storageFailed = true;
-                  controller.abort();
-                  throw new Error('Storage');
+            for (let round = 1; ; round++) {
+              // The last round keeps the tools listed but forbids calling them, so the model has to answer.
+              if (round > 1 && !fitRequest()) forceFinal = true;
+              const final = forceFinal || round >= CHAT_LIMITS.toolRounds;
+              const roundController = new AbortController();
+              const relay = () => roundController.abort(upstream.signal.reason);
+              upstream.signal.addEventListener('abort', relay, { once: true });
+              if (upstream.signal.aborted) relay();
+              let roundText = '',
+                requested: ProviderToolCall[] = [];
+              try {
+                for await (const part of providerReply(
+                  provider,
+                  started.assistantMessage.modelId,
+                  messages,
+                  roundController,
+                  tools,
+                  { toolChoice: final ? 'none' : 'auto', round, usedIds },
+                )) {
+                  if (part.kind === 'tool_calls') {
+                    requested = part.calls;
+                    continue;
+                  }
+                  let text = part.text;
+                  if (part.kind === 'text') {
+                    // Text from a later round continues the same message after a paragraph break.
+                    if (round > 1 && !roundText && content && !content.endsWith('\n'))
+                      text = `\n\n${text}`;
+                    if (
+                      Buffer.byteLength(content) + Buffer.byteLength(text) >
+                      CHAT_LIMITS.assistantBytes
+                    )
+                      throw new ProviderError('response_limit');
+                    roundText += part.text;
+                    content += text;
+                  } else {
+                    // Thinking over its budget is dropped, as within a single round.
+                    const size = Buffer.byteLength(text);
+                    if (thinkingBytes + size > CHAT_LIMITS.thinkingBytes) continue;
+                    thinkingBytes += size;
+                    thinking += text;
+                  }
+                  unsaved += Buffer.byteLength(text);
+                  if (unsaved >= 1024) save();
+                  await write(
+                    part.kind === 'text'
+                      ? { event: 'response.delta', responseId, text }
+                      : { event: 'response.thinking', responseId, text },
+                  );
                 }
+              } finally {
+                upstream.signal.removeEventListener('abort', relay);
               }
-              await write(
-                part.kind === 'text'
-                  ? { event: 'response.delta', responseId, text: part.text }
-                  : { event: 'response.thinking', responseId, text: part.text },
-              );
+              if (!requested.length) break;
+              messages.push({
+                role: 'assistant',
+                content: roundText,
+                tool_calls: requested.map((call) => ({
+                  id: call.id,
+                  type: 'function',
+                  function: { name: call.name, arguments: call.arguments },
+                })),
+              });
+              for (const call of requested) {
+                const running = settle({
+                  id: call.id,
+                  name: call.name,
+                  arguments: call.arguments,
+                  status: 'running',
+                  result: '',
+                });
+                await write({ event: 'response.tool', responseId, call: running });
+                const finished = await execute(call);
+                const settled = settle(finished);
+                save();
+                await write({ event: 'response.tool', responseId, call: settled });
+                // The model sees the full result; only the saved and displayed copy may be trimmed.
+                messages.push({ role: 'tool', tool_call_id: call.id, content: finished.result });
+              }
             }
           } catch (error) {
             const failure = controller.signal.aborted ? controller.signal.reason : error;
@@ -333,7 +637,21 @@ export function createChatEngine(store: Store, provider?: ChatProvider) {
             try {
               let message: ChatMessage;
               try {
-                message = store.chat.checkpoint(id, responseId, content, status, code, thinking);
+                // A call cut short by Stop or a failure is not left looking as if it were running.
+                calls = calls.map((call) =>
+                  call.status === 'running'
+                    ? { ...call, status: 'error', result: 'Stopped before it finished.' }
+                    : call,
+                );
+                message = store.chat.checkpoint(
+                  id,
+                  responseId,
+                  content,
+                  status,
+                  code,
+                  thinking,
+                  calls,
+                );
               } catch {
                 // Keep the durable lock closed if storage cannot commit the terminal state.
                 status = 'failed';
@@ -341,6 +659,7 @@ export function createChatEngine(store: Store, provider?: ChatProvider) {
                   ...started.assistantMessage,
                   content,
                   thinking,
+                  tools: calls,
                   status,
                   errorCode: 'storage_unavailable' as const,
                 };

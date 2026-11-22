@@ -91,11 +91,12 @@ describe('multi-agent availability', () => {
 });
 
 describe('appearance', () => {
-  it('follows the system for System, honours explicit modes and keeps Space dark', () => {
+  it('follows the system for System, honours explicit modes and keeps Space and Dream girl dark', () => {
     expect(resolveMode({ theme: 'zen', mode: 'system' }, true)).toBe('light');
     expect(resolveMode({ theme: 'editorial', mode: 'system' }, false)).toBe('dark');
     expect(resolveMode({ theme: 'zen', mode: 'light' }, false)).toBe('light');
     expect(resolveMode({ theme: 'space', mode: 'light' }, true)).toBe('dark');
+    expect(resolveMode({ theme: 'dreamgirl', mode: 'light' }, true)).toBe('dark');
   });
 });
 

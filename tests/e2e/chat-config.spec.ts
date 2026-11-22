@@ -32,6 +32,7 @@ test('Chat configuration 404 explains missing endpoint and can retry while conne
             status: 'complete',
             content: 'Keep this saved message',
             thinking: '',
+            tools: [],
             modelId: 'fake-model',
             errorCode: null,
             createdAt: timestamp,

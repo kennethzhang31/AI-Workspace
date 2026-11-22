@@ -110,7 +110,7 @@ export function ChatStage() {
                 </span>
                 <span className="ch-caret" data-on={!!s.draft || undefined} />
               </div>
-              <div className="ch-tools aiw-mono">Tools disabled · No repository access</div>
+              <div className="ch-tools aiw-mono">Read-only tools · No repository access</div>
             </div>
           </div>
         </Window>

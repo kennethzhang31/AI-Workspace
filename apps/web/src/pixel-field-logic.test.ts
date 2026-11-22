@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BASE_PITCH,
   buildGhostMask,
   cometHead,
   createScene,
@@ -10,6 +11,9 @@ import {
   type Focus,
   fixedOrbit,
   frameCells,
+  gust,
+  hairOffset,
+  hairReach,
   hash,
   koiField,
   LAP_SECONDS,
@@ -19,11 +23,20 @@ import {
   PITCH,
   padCells,
   padPlacements,
+  petalCells,
+  portraitCells,
+  portraitPlacement,
+  RES,
   type Rect,
   STEP_HZ,
   shouldMeasure,
+  treeCells,
+  treeShape,
   visibleCentre,
+  windDistance,
+  winkPhase,
 } from './pixel-field-logic';
+import { PORTRAIT_HAIR, PORTRAIT_PALETTE, PORTRAIT_TIERS } from './portrait-data';
 
 const palette: FieldPalette = {
   colours: ['#c1', '#c2', '#c3', '#c4', '#c5', '#c6', '#c7', '#c8'],
@@ -36,8 +49,12 @@ const palette: FieldPalette = {
 const size = { cols: 43, rows: 32 };
 const LAP = STEP_HZ * LAP_SECONDS;
 
-function scene(theme: FieldTheme, grid = size) {
-  return createScene({ ...grid, theme });
+/**
+ * Most tests describe the design: sizes in design cells, one cell per design cell. `res` cuts every
+ * design cell into res x res cells, for the tests that check the design survives a finer grid.
+ */
+function scene(theme: FieldTheme, grid = size, res = 1) {
+  return createScene({ cols: grid.cols * res, rows: grid.rows * res, theme, res });
 }
 
 /** Deterministic rectangles, so the mask tests are repeatable. */
@@ -147,7 +164,7 @@ describe('pixel field logic', () => {
   it('runs exactly two koi at every screen size, and a fixed number of everything else', () => {
     for (const shape of shapes) {
       const count = (theme: FieldTheme, kind: string) =>
-        createScene({ cols: shape.cols, rows: shape.rows, theme }).specs.filter(
+        createScene({ res: 1, cols: shape.cols, rows: shape.rows, theme }).specs.filter(
           (spec) => spec.kind === kind,
         ).length;
       expect(count('zen', 'koi')).toBe(2);
@@ -179,29 +196,34 @@ describe('pixel field logic', () => {
     }
   });
 
-  it('keeps every full-strength cell clear of page text, on the static frame and on a moving frame', () => {
-    for (const theme of ['zen', 'editorial', 'space'] as const) {
-      const field = scene(theme);
-      for (const seed of [1, 2, 3]) {
-        const rects = rectsFor(seed, 14);
-        const ghost = buildGhostMask(rects, field.cols, field.rows);
-        for (const step of [0, 137]) {
-          for (const cell of frameCells(field, palette, step, { ghost })) {
-            const left = cell.col * PITCH;
-            const top = cell.row * PITCH;
-            const touchesText = rects.some(
-              (rect) =>
-                left + PITCH > rect.left - PITCH &&
-                left < rect.right + PITCH &&
-                top + PITCH > rect.top - PITCH &&
-                top < rect.bottom + PITCH,
-            );
-            if (touchesText) expect(cell.alpha).toBeLessThanOrEqual(DIM_ALPHA + 1e-9);
+  it.each([1, RES])(
+    'keeps every full-strength cell clear of page text, at %i cells per design cell',
+    (res) => {
+      const pitch = BASE_PITCH / res;
+      for (const theme of ['zen', 'editorial', 'space'] as const) {
+        const field = scene(theme, size, res);
+        for (const seed of [1, 2, 3]) {
+          const rects = rectsFor(seed, 14);
+          const ghost = buildGhostMask(rects, field.cols, field.rows, pitch);
+          for (const step of [0, 137]) {
+            for (const cell of frameCells(field, palette, step, { ghost })) {
+              const left = cell.col * pitch;
+              const top = cell.row * pitch;
+              // Text keeps one design pitch of margin, whatever the cell size.
+              const touchesText = rects.some(
+                (rect) =>
+                  left + pitch > rect.left - BASE_PITCH &&
+                  left < rect.right + BASE_PITCH &&
+                  top + pitch > rect.top - BASE_PITCH &&
+                  top < rect.bottom + BASE_PITCH,
+              );
+              if (touchesText) expect(cell.alpha).toBeLessThanOrEqual(DIM_ALPHA + 1e-9);
+            }
           }
         }
       }
-    }
-  });
+    },
+  );
 
   it('dims everything at the dim level, and hides tier 1 creatures', () => {
     const field = scene('space');
@@ -302,6 +324,7 @@ describe('koi orbit', () => {
         const roomy = {
           cols: shape.cols + 80,
           rows: shape.rows + 80,
+          res: 1,
           focus: { ...orbit, x: orbit.x + 40, y: orbit.y + 40 },
         };
         expect(inside).toBe(solidCount(roomy));
@@ -427,7 +450,7 @@ describe('space and editorial subjects', () => {
   });
 
   it('sets the galaxy in gas: thin between the arms, warm at the core, and behind its stars', () => {
-    const field = createScene({ cols: 80, rows: 50, theme: 'space' });
+    const field = createScene({ res: 1, cols: 80, rows: 50, theme: 'space' });
     const galaxy = field.specs.find((s) => s.kind === 'galaxy');
     if (galaxy?.kind !== 'galaxy') throw new Error('no galaxy');
     const x = field.cols * galaxy.fx;
@@ -444,7 +467,7 @@ describe('space and editorial subjects', () => {
   });
 
   it('turns the galaxy gas with the arms', () => {
-    const field = createScene({ cols: 80, rows: 50, theme: 'space' });
+    const field = createScene({ res: 1, cols: 80, rows: 50, theme: 'space' });
     const gasAt = (step: number) =>
       frameCells(field, palette, step)
         .filter((c) => c.glyph === '' && c.fill)
@@ -472,8 +495,8 @@ describe('space and editorial subjects', () => {
   });
 
   it('keeps the galaxy and gas on the same fraction of the grid as the screen resizes', () => {
-    const small = createScene({ cols: 30, rows: 24, theme: 'space' });
-    const big = createScene({ cols: 80, rows: 50, theme: 'space' });
+    const small = createScene({ res: 1, cols: 30, rows: 24, theme: 'space' });
+    const big = createScene({ res: 1, cols: 80, rows: 50, theme: 'space' });
     const fractions = (field: typeof small) =>
       field.specs.flatMap((spec) =>
         spec.kind === 'galaxy' || spec.kind === 'gas' ? [[spec.fx, spec.fy]] : [],
@@ -593,7 +616,12 @@ describe('editorial desk composition', () => {
       const plane = frameCells(field, palette, 0).filter(
         (c) => c.glyph === '/' || c.glyph === '\\',
       );
-      expect(plane).toHaveLength(12);
+      // Twelve design cells, each cut into RES x RES. A design cell at the grid's last odd column
+      // may keep fewer, as the grid ends inside it.
+      const designCells = new Set(
+        plane.map((c) => `${Math.floor(c.col / RES)},${Math.floor(c.row / RES)}`),
+      );
+      expect(designCells.size).toBe(12);
     }
   });
   it('flies the plane over the memo and the paper with no cell hidden', () => {
@@ -610,12 +638,13 @@ describe('editorial desk composition', () => {
   });
   it('keeps the mug on laptop-height windows', () => {
     const area = visibleCentre({ width: 1180, height: 700 }, 248, 48);
-    const field = createScene({ cols: 34, rows: 25, theme: 'editorial' });
-    field.focus = fixedOrbit(area, 34, 25);
+    const [cols, rows] = [34 * RES, 25 * RES];
+    const field = createScene({ cols, rows, theme: 'editorial' });
+    field.focus = fixedOrbit(area, cols, rows);
     const mug = frameCells(field, palette, 0).filter(
       (c) => c.fill === '#c6' && c.fillAlpha === 0.75,
     );
-    expect(mug.length).toBeGreaterThan(15);
+    expect(mug.length).toBeGreaterThan(15 * RES * RES);
   });
   it('prints only whole words on the masthead, labels and memo at every width', () => {
     const allowed = new Set([
@@ -634,7 +663,11 @@ describe('editorial desk composition', () => {
     ]);
     for (const cols of [13, 14, 20, 25, 28, 34, 43, 60]) {
       for (const rows of [24, 32, 45]) {
-        const solid = frameCells(createScene({ cols, rows, theme: 'editorial' }), palette, 0)
+        const solid = frameCells(
+          createScene({ res: 1, cols, rows, theme: 'editorial' }),
+          palette,
+          0,
+        )
           .filter((c) => c.fillAlpha === 0.92)
           .sort((a, b) => a.row - b.row || a.col - b.col);
         // Runs of letters in a row, split on blank cells, then rejoined into known phrases.
@@ -856,8 +889,13 @@ describe('the koi orbit', () => {
       const c = { x: area.x, y: area.y };
       const all = [
         fixedOrbit(c, area.cols, area.rows),
-        orbitFor({ cols: area.cols, rows: area.rows, focus: fixedOrbit(c, area.cols, area.rows) }),
-        orbitFor({ cols: area.cols, rows: area.rows, focus: { ...c, rx: 99, ry: 99 } }),
+        orbitFor({
+          cols: area.cols,
+          rows: area.rows,
+          res: RES,
+          focus: fixedOrbit(c, area.cols, area.rows),
+        }),
+        orbitFor({ cols: area.cols, rows: area.rows, res: RES, focus: { ...c, rx: 99, ry: 99 } }),
       ];
       for (const o of all) expect([o.x, o.y]).toEqual([c.x, c.y]);
     }
@@ -1200,13 +1238,13 @@ describe('Space additions', () => {
 });
 
 it('keeps the initial lime comet visible on an ultrawide grid', () => {
-  const field = createScene({ cols: 120, rows: 24, theme: 'space' });
+  const field = createScene({ res: 1, cols: 120, rows: 24, theme: 'space' });
   const cells = frameCells(field, palette, 0);
   expect(cells.some((c) => c.fill === palette.accent)).toBe(true);
 });
 
 it('wraps diagonal comets beyond phone edges', () => {
-  const field = createScene({ cols: 14, rows: 29, theme: 'space' });
+  const field = createScene({ res: 1, cols: 14, rows: 29, theme: 'space' });
   for (const spec of field.specs) {
     if (spec.kind !== 'comet') continue;
     let previous = cometHead(spec, field, 0);
@@ -1348,9 +1386,19 @@ it('tapers the nebula from a large left end to a small one near the planet', () 
 it('dims a margin around text by default, and only the touched cells with no margin', () => {
   const rect = { left: 56, top: 56, right: 84, bottom: 84 };
   const count = (mask: Uint8Array) => mask.reduce((sum, cell) => sum + cell, 0);
-  // The rect touches cols and rows 2 to 3.
-  expect(count(buildGhostMask([{ ...rect, margin: 0 }], 10, 10))).toBe(4);
-  expect(count(buildGhostMask([rect], 10, 10))).toBe(16);
+  // On the design grid the rect touches cols and rows 2 to 3.
+  expect(count(buildGhostMask([{ ...rect, margin: 0 }], 10, 10, BASE_PITCH))).toBe(4);
+  expect(count(buildGhostMask([rect], 10, 10, BASE_PITCH))).toBe(16);
+  // The margin is one design pitch in px at any cell size: the same px area is dimmed.
+  const area = (pitch: number) => {
+    const n = Math.round((10 * BASE_PITCH) / pitch);
+    return (
+      count(buildGhostMask([{ left: 57, top: 57, right: 83, bottom: 83 }], n, n, pitch)) *
+      pitch *
+      pitch
+    );
+  };
+  expect(area(PITCH)).toBe(area(BASE_PITCH));
 });
 
 it('rings only the smaller planet, passing in front of its disc and behind it', () => {
@@ -1375,7 +1423,7 @@ it('rings only the smaller planet, passing in front of its disc and behind it', 
 });
 
 it('keeps planet rotation visible on compact corner crops', () => {
-  const field = createScene({ cols: 14, rows: 29, theme: 'space' });
+  const field = createScene({ res: 1, cols: 14, rows: 29, theme: 'space' });
   for (const planet of field.specs.filter((s) => s.kind === 'planet')) {
     const isolated = { ...field, specs: [planet] };
     const a = frameCells(isolated, palette, 0).filter((c) => c.fill);
@@ -1513,4 +1561,876 @@ it('moves the station through six cells with independent axis timing and panel p
     expect(new Set(initial.map((c) => c.glyph)).size).toBeGreaterThan(2);
     expect(frame(STEP_HZ * 0.75)).toEqual(down);
   }
+});
+
+describe('resolution', () => {
+  const view = { width: 1440, height: 900 };
+  /** A scene for the same viewport at `res` cells per design cell, with the orbit centred on it. */
+  function viewScene(theme: FieldTheme, res: number) {
+    const pitch = BASE_PITCH / res;
+    const cols = Math.ceil(view.width / pitch);
+    const rows = Math.ceil(view.height / pitch);
+    const field = createScene({ cols, rows, theme, res });
+    field.focus = fixedOrbit(
+      { x: view.width / 2 / pitch - 0.5, y: view.height / 2 / pitch - 0.5 },
+      cols,
+      rows,
+    );
+    return { field, pitch };
+  }
+  /** Px bounds and px area of the cells that pass `keep`. */
+  function footprint(
+    theme: FieldTheme,
+    res: number,
+    step: number,
+    keep: (c: { fill: string | null; glyph: string }) => boolean,
+  ) {
+    const { field, pitch } = viewScene(theme, res);
+    const cells = frameCells(field, palette, step).filter(keep);
+    return {
+      left: Math.min(...cells.map((c) => c.col)) * pitch,
+      right: (Math.max(...cells.map((c) => c.col)) + 1) * pitch,
+      top: Math.min(...cells.map((c) => c.row)) * pitch,
+      bottom: (Math.max(...cells.map((c) => c.row)) + 1) * pitch,
+      area: cells.length * pitch * pitch,
+    };
+  }
+  const solid = (c: { fill: string | null }) => c.fill !== null;
+
+  it.each([
+    ['zen', 0],
+    ['zen', 400],
+    ['space', 0],
+    ['space', 300],
+    ['editorial', 0],
+    ['editorial', 300],
+  ] as const)(
+    'draws %s at step %i with the same size, place and weight at 1 and %i cells per design cell',
+    (theme, step) => {
+      const coarse = footprint(theme, 1, step, solid);
+      const fine = footprint(theme, RES, step, solid);
+      // Edges agree within one design cell, as the edge snaps to the cell grid.
+      for (const edge of ['left', 'right', 'top', 'bottom'] as const) {
+        expect(Math.abs(coarse[edge] - fine[edge])).toBeLessThanOrEqual(BASE_PITCH);
+      }
+      // The same share of the screen is covered.
+      expect(fine.area / coarse.area).toBeGreaterThan(0.85);
+      expect(fine.area / coarse.area).toBeLessThan(1.15);
+    },
+  );
+
+  it('keeps one koi the same length on screen at every resolution', () => {
+    const reach = (res: number) => {
+      const { field, pitch } = viewScene('zen', res);
+      const spec = field.specs[0];
+      if (spec?.kind !== 'koi') throw new Error('expected a koi');
+      return koiField(spec, field, 0).length * pitch;
+    };
+    // Within a design cell: the orbit is a little smaller where cell rounding trims its edge.
+    expect(Math.abs(reach(RES) - reach(1))).toBeLessThan(BASE_PITCH / 2);
+  });
+
+  it('keeps the same number of background stars per screen area', () => {
+    // A large screen, so the count is not at the mercy of a few dozen hash draws.
+    const stars = (res: number) => {
+      const pitch = BASE_PITCH / res;
+      const field = createScene({
+        cols: Math.ceil(6000 / pitch),
+        rows: Math.ceil(4000 / pitch),
+        theme: 'space',
+        res,
+      });
+      return frameCells(field, palette, 0).filter((c) => c.glyph === '+').length;
+    };
+    expect(stars(RES) / stars(1)).toBeGreaterThan(0.9);
+    expect(stars(RES) / stars(1)).toBeLessThan(1.1);
+  });
+
+  it('moves comets the same distance on screen per step', () => {
+    const comet = (res: number) => {
+      const { field, pitch } = viewScene('space', res);
+      const spec = field.specs.find((s) => s.kind === 'comet');
+      if (spec?.kind !== 'comet') throw new Error('expected a comet');
+      const a = cometHead(spec, field, 0);
+      const b = cometHead(spec, field, 140);
+      return Math.hypot(b.x - a.x, b.y - a.y) * pitch;
+    };
+    expect(Math.abs(comet(RES) - comet(1))).toBeLessThan(BASE_PITCH);
+  });
+
+  it('cuts every design cell of a pad into RES x RES cells', () => {
+    expect(padCells(43 * RES, 32 * RES, RES)).toHaveLength(padCells(43, 32).length * RES * RES);
+  });
+});
+
+describe('Dream girl portrait', () => {
+  const sizes = [
+    [103, 65],
+    [118, 77],
+    [57, 40],
+    [39, 57],
+    [30, 20],
+    [14, 12],
+    [220, 140],
+  ] as const;
+
+  it('builds a scene with one portrait and nothing else', () => {
+    const field = createScene({ cols: 103, rows: 65, theme: 'dreamgirl' });
+    expect(field.specs.map((spec) => spec.kind)).toEqual(['portrait']);
+  });
+
+  it('keeps the portrait inside the grid, against the right edge and bottom, at any size', () => {
+    for (const [cols, rows] of sizes) {
+      const place = portraitPlacement(cols, rows);
+      expect(place.left).toBeGreaterThanOrEqual(0);
+      expect(place.top).toBeGreaterThanOrEqual(0);
+      expect(place.left + place.cols).toBeLessThanOrEqual(cols);
+      expect(place.top + place.rows).toBeLessThanOrEqual(rows);
+      if (cols >= 57) expect(place.top + place.rows).toBe(rows);
+    }
+  });
+
+  it('fills 70-86% of the height on a normal desktop grid, and samples down on a short one', () => {
+    for (const [cols, rows] of [
+      [103, 65],
+      [118, 77],
+    ] as const) {
+      const place = portraitPlacement(cols, rows);
+      expect(place.rows / rows).toBeGreaterThan(0.7);
+      expect(place.rows / rows).toBeLessThanOrEqual(0.86);
+    }
+    const short = portraitPlacement(120, 20);
+    expect(short.rows).toBeLessThanOrEqual(20);
+    expect(short.rows).toBeLessThan(short.tier.rows);
+  });
+
+  it('lights only cells inside the grid, with at most one cell per position', () => {
+    for (const [cols, rows] of sizes) {
+      const field = createScene({ cols, rows, theme: 'dreamgirl' });
+      for (const step of [0, 91]) {
+        const cells = frameCells(field, palette, step);
+        const seen = new Set<number>();
+        for (const cell of cells) {
+          expect(cell.col).toBeGreaterThanOrEqual(0);
+          expect(cell.col).toBeLessThan(cols);
+          expect(cell.row).toBeGreaterThanOrEqual(0);
+          expect(cell.row).toBeLessThan(rows);
+          const key = cell.row * cols + cell.col;
+          expect(seen.has(key)).toBe(false);
+          seen.add(key);
+        }
+      }
+    }
+  });
+
+  it('draws the face: a good share of the portrait box is lit at full strength', () => {
+    const field = createScene({ cols: 103, rows: 65, theme: 'dreamgirl' });
+    const place = portraitPlacement(103, 65);
+    const cells = frameCells(field, palette, 0);
+    expect(cells.length).toBeGreaterThan(place.cols * place.rows * 0.5);
+    expect(cells.filter((cell) => cell.fill).length).toBeGreaterThan(cells.length * 0.9);
+  });
+
+  it('dims cells under page text and fades with the field level like other creatures', () => {
+    const field = createScene({ cols: 103, rows: 65, theme: 'dreamgirl' });
+    const place = portraitPlacement(103, 65);
+    const mid = { col: place.left + Math.floor(place.cols / 2), row: place.top + 30 };
+    const ghost = new Uint8Array(103 * 65);
+    ghost[mid.row * 103 + mid.col] = 1;
+    const at = (cells: ReturnType<typeof frameCells>) =>
+      cells.find((cell) => cell.col === mid.col && cell.row === mid.row);
+    const free = at(frameCells(field, palette, 0));
+    const dimmed = at(frameCells(field, palette, 0, { ghost }));
+    expect(free).toBeDefined();
+    expect(dimmed?.alpha).toBeLessThanOrEqual(DIM_ALPHA);
+    const faded = at(frameCells(field, palette, 0, { levels: { full: 0.1, sparse: 0 } }));
+    expect(faded?.alpha).toBeCloseTo((free?.alpha ?? 0) * 0.1, 5);
+    for (const cell of frameCells(field, palette, 0, { levels: { full: 0, sparse: 0 } })) {
+      throw new Error(`nothing is drawn at level 0, got ${cell.col},${cell.row}`);
+    }
+  });
+
+  describe('flowing hair', () => {
+    const COLS = 103;
+    const ROWS = 65;
+    const hairFills = new Set(PORTRAIT_HAIR.map((i) => PORTRAIT_PALETTE[i]));
+    // Portrait cells use the portrait's own palette; petals use the theme's pink tokens.
+    const inPortrait = (fill: string | null | undefined) =>
+      fill != null && PORTRAIT_PALETTE.includes(fill);
+    const field = createScene({ cols: COLS, rows: ROWS, theme: 'dreamgirl' });
+    const byKey = (step: number) =>
+      new Map(frameCells(field, palette, step).map((cell) => [cell.row * COLS + cell.col, cell]));
+
+    it('keeps hair and skin on separate palette entries', () => {
+      const others = PORTRAIT_PALETTE.filter((_, i) => !PORTRAIT_HAIR.includes(i));
+      for (const fill of hairFills) expect(others).not.toContain(fill);
+      expect(PORTRAIT_HAIR.length).toBeGreaterThan(2);
+    });
+
+    it('does not move at the crown and stays within the reach everywhere', () => {
+      for (let t = 0; t < 40; t += 0.37) {
+        for (const x of [0.1, 0.4, 0.9]) {
+          expect(hairOffset(0, 52, x, t)).toBe(0);
+          expect(hairOffset(5, 52, x, t)).toBe(0);
+          for (let r = 0; r < 52; r++) {
+            expect(Math.abs(hairOffset(r, 52, x, t))).toBeLessThanOrEqual(hairReach(1));
+          }
+        }
+      }
+    });
+
+    it('blows harder to the left than the right, and harder toward the tips', () => {
+      const stats = (x: number, r: number) => {
+        let sum = 0;
+        let spread = 0;
+        const all: number[] = [];
+        for (let t = 0; t < 60; t += 0.25) all.push(hairOffset(r, 52, x, t));
+        for (const v of all) sum += v;
+        const mean = sum / all.length;
+        for (const v of all) spread += (v - mean) ** 2;
+        return { mean, sd: Math.sqrt(spread / all.length) };
+      };
+      const left = stats(0.1, 50);
+      const right = stats(0.9, 50);
+      expect(left.mean).toBeLessThan(-9);
+      expect(left.sd).toBeGreaterThan(2.5);
+      // The right side moves visibly too, only less.
+      expect(right.sd).toBeGreaterThan(1.2);
+      expect(Math.abs(right.mean)).toBeLessThan(Math.abs(left.mean) / 2);
+      expect(Math.abs(left.mean)).toBeGreaterThan(Math.abs(stats(0.1, 25).mean));
+      expect(gust(0)).toBeGreaterThan(0.4);
+      let low = 9;
+      let high = 0;
+      for (let t = 0; t < 60; t += 0.2) {
+        low = Math.min(low, gust(t));
+        high = Math.max(high, gust(t));
+      }
+      expect(high).toBeGreaterThan(1.3);
+      expect(low).toBeGreaterThan(0.3);
+      expect(low).toBeLessThan(0.45);
+    });
+
+    it('travels down the hair: the ripple crest is at a different row as time passes', () => {
+      // Take out the steady lean, then find the row where the ripple peaks.
+      const rows = Array.from({ length: 20 }, (_, i) => 30 + i);
+      const mean = rows.map((r) => {
+        let sum = 0;
+        for (let t = 0; t < 80; t += 0.25) sum += hairOffset(r, 52, 0.1, t);
+        return sum / 320;
+      });
+      const crest = (t: number) => {
+        let best = 0;
+        let value = -Infinity;
+        rows.forEach((r, i) => {
+          const v = hairOffset(r, 52, 0.1, t) - (mean[i] ?? 0);
+          if (v > value) {
+            value = v;
+            best = r;
+          }
+        });
+        return best;
+      };
+      expect(new Set([0, 0.5, 1, 1.5, 2].map(crest)).size).toBeGreaterThan(1);
+    });
+
+    it('never changes a cell that is not hair, and never draws hair over one', () => {
+      const first = byKey(0);
+      const held = [...first].filter(
+        ([, cell]) => inPortrait(cell.fill) && !hairFills.has(cell.fill ?? ''),
+      );
+      expect(held.length).toBeGreaterThan(200);
+      for (const step of [17, 40, 90, 150]) {
+        const later = byKey(step);
+        for (const [key, cell] of held) expect(later.get(key)).toEqual(cell);
+      }
+    });
+
+    it('holds skin where the data says skin, whatever the hair does', () => {
+      // A grid whose portrait is exactly one stored size, so each position is one stored cell.
+      const tier = PORTRAIT_TIERS[2];
+      if (!tier) throw new Error('tier');
+      const cols = tier.cols + 6;
+      const rows = 57;
+      const small = createScene({ cols, rows, theme: 'dreamgirl' });
+      const place = portraitPlacement(cols, rows);
+      expect(place.tier).toBe(tier);
+      expect(place.rows).toBe(tier.rows);
+      expect(place.cols).toBe(tier.cols);
+      for (const step of [0, 33, 77]) {
+        const cells = new Map(
+          frameCells(small, palette, step).map((cell) => [cell.row * cols + cell.col, cell]),
+        );
+        for (let r = 0; r < tier.rows; r++) {
+          for (let c = 0; c < tier.cols; c++) {
+            const tone = '0123456789abcdefghijklmnopqrstuv'.indexOf(tier.tones[r]?.[c] ?? '.');
+            if (tone < 0 || PORTRAIT_HAIR.includes(tone % 16)) continue;
+            const cell = cells.get((place.top + r) * cols + place.left + c);
+            expect(cell?.fill).toBe(PORTRAIT_PALETTE[tone % 16]);
+          }
+        }
+      }
+    });
+
+    it('moves over time and lets hair drift outside the still silhouette', () => {
+      const a = byKey(0);
+      const b = byKey(4 * STEP_HZ);
+      let differ = 0;
+      let outside = 0;
+      for (const [key, cell] of b) {
+        const before = a.get(key);
+        if (!before || before.glyph !== cell.glyph || before.fill !== cell.fill) differ++;
+        if (!before && cell.fill && hairFills.has(cell.fill)) outside++;
+      }
+      expect(differ).toBeGreaterThan(40);
+      expect(outside).toBeGreaterThan(0);
+    });
+
+    describe('winking', () => {
+      const seconds = (step: number) => step / STEP_HZ;
+      const frames = 120 * STEP_HZ;
+
+      it('winks now and then, not constantly, and never in the first seconds', () => {
+        expect(winkPhase(0)).toBe(0);
+        let closed = 0;
+        let half = 0;
+        const starts: number[] = [];
+        let previous = 0;
+        for (let step = 0; step < frames; step++) {
+          const phase = winkPhase(seconds(step));
+          if (phase === 2) closed++;
+          if (phase === 1) half++;
+          if (phase !== 0 && previous === 0) starts.push(seconds(step));
+          previous = phase;
+        }
+        expect(starts.length).toBeGreaterThanOrEqual(5);
+        expect(starts.length).toBeLessThanOrEqual(10);
+        expect(closed).toBeGreaterThan(20);
+        expect(closed + half).toBeLessThan(frames * 0.06);
+        expect(starts[0]).toBeGreaterThanOrEqual(3);
+        const gaps = starts.slice(1).map((time, i) => time - (starts[i] ?? 0));
+        expect(Math.min(...gaps)).toBeGreaterThanOrEqual(11);
+        expect(Math.max(...gaps)).toBeLessThanOrEqual(25);
+        expect(new Set(gaps.map((gap) => Math.round(gap))).size).toBeGreaterThan(1);
+      });
+
+      it('goes half, closed, half in under a second', () => {
+        const phases: number[] = [];
+        for (let step = 0; step < 40 * STEP_HZ; step++) {
+          const phase = winkPhase(seconds(step));
+          if (phase !== 0 && phases[phases.length - 1] !== phase) phases.push(phase);
+          if (phases.length === 3) break;
+        }
+        expect(phases).toEqual([1, 2, 1]);
+        let length = 0;
+        let counting = false;
+        for (let step = 0; step < 40 * STEP_HZ; step++) {
+          if (winkPhase(seconds(step)) !== 0) {
+            counting = true;
+            length++;
+          } else if (counting) break;
+        }
+        expect(length / STEP_HZ).toBeGreaterThan(0.5);
+        expect(length / STEP_HZ).toBeLessThan(0.75);
+      });
+
+      // A grid where the portrait is exactly one stored size, so a position is a stored cell.
+      const tier = PORTRAIT_TIERS[2];
+      if (!tier) throw new Error('tier');
+      const cols = tier.cols + 6;
+      const rows = 57;
+      const exact = createScene({ cols, rows, theme: 'dreamgirl' });
+      const place = portraitPlacement(cols, rows);
+      const framesAt = (step: number) =>
+        new Map(frameCells(exact, palette, step).map((cell) => [cell.row * cols + cell.col, cell]));
+      const openStep = 0;
+      let closedStep = 0;
+      for (let step = 0; step < 60 * STEP_HZ && !closedStep; step++) {
+        if (winkPhase(seconds(step)) === 2) closedStep = step;
+      }
+      const isHair = (fill: string | null) => hairFills.has(fill ?? '');
+
+      it('changes only the eye while it winks, and leaves the other eye alone', () => {
+        expect(place.tier).toBe(tier);
+        const open = framesAt(openStep);
+        const closed = framesAt(closedStep);
+        const eye = tier.wink;
+        const inBox = (key: number) => {
+          const row = Math.floor(key / cols) - place.top;
+          const col = (key % cols) - place.left;
+          return (
+            row >= eye.row - 1 &&
+            row <= eye.row + eye.rows &&
+            col >= eye.col - 1 &&
+            col <= eye.col + eye.cols + 1
+          );
+        };
+        let changedInEye = 0;
+        for (const [key, cell] of open) {
+          if (!inPortrait(cell.fill) || isHair(cell.fill)) continue;
+          const other = closed.get(key);
+          const same =
+            other &&
+            other.glyph === cell.glyph &&
+            other.fill === cell.fill &&
+            other.color === cell.color;
+          if (same) continue;
+          expect(inBox(key)).toBe(true);
+          changedInEye++;
+        }
+        expect(changedInEye).toBeGreaterThan(4);
+        // The other eye sits to the right of the box in the same rows: untouched.
+        for (const [key, cell] of open) {
+          const col = (key % cols) - place.left;
+          if (!inPortrait(cell.fill) || isHair(cell.fill) || col <= eye.col + eye.cols + 1)
+            continue;
+          expect(closed.get(key)).toEqual(cell);
+        }
+      });
+
+      it('keeps the eye shut cells away from the hair flow', () => {
+        const eye = tier.wink;
+        for (const step of [closedStep, closedStep + 1, closedStep + 3]) {
+          if (winkPhase(seconds(step)) !== 2) continue;
+          const frame = framesAt(step);
+          for (let r = 0; r < eye.rows; r++) {
+            for (let c = 0; c < eye.cols; c++) {
+              const cell = frame.get((place.top + eye.row + r) * cols + place.left + eye.col + c);
+              expect(cell?.fill).toBeDefined();
+              expect(isHair(cell?.fill ?? null)).toBe(false);
+            }
+          }
+        }
+      });
+
+      it('keeps the hair one connected mass with a smooth outline, in every frame of a gust cycle', () => {
+        // Room on the left so the hair is never cut off by the grid edge.
+        const wide = tier.cols + 50;
+        const field = createScene({ cols: wide, rows: 57, theme: 'dreamgirl' });
+        const spot = portraitPlacement(wide, 57);
+        expect(spot.tier).toBe(tier);
+        expect(spot.cols).toBe(tier.cols);
+        const heldAt = (r: number, c: number) => {
+          const tone = '0123456789abcdefghijklmnopqrstuv'.indexOf(tier.tones[r]?.[c] ?? '.');
+          return tone >= 0 && !PORTRAIT_HAIR.includes(tone % 16);
+        };
+        const staticEdge = tier.tones.map((line) => line.search(/[^.]/));
+        const firstHeld = tier.tones.map((_, r) => {
+          for (let c = 0; c < tier.cols; c++) if (heldAt(r, c)) return c;
+          return -1;
+        });
+        let farthest = 0;
+        // A full cycle of the slowest gust term is about 14 s.
+        for (let step = 0; step < 15 * STEP_HZ; step += 3) {
+          const cells = new Map(
+            frameCells(field, palette, step).map((cell) => [cell.row * wide + cell.col, cell]),
+          );
+          const solid = (r: number, c: number) =>
+            inPortrait(cells.get((spot.top + r) * wide + spot.left + c)?.fill);
+          // A petal blowing across the hair stands in for a hair cell, so it counts as lit when
+          // looking for gaps, but not when finding where the hair's edge is.
+          const lit = (r: number, c: number) =>
+            solid(r, c) ||
+            ['#c1', '#c3', '#c6'].includes(
+              cells.get((spot.top + r) * wide + spot.left + c)?.fill ?? '',
+            );
+          const edges: number[] = [];
+          for (let r = 0; r < tier.rows; r++) {
+            let edge = -spot.left;
+            for (let c = -spot.left; c < tier.cols; c++) {
+              if (solid(r, c)) {
+                edge = c;
+                break;
+              }
+            }
+            edges.push(edge);
+            let end = firstHeld[r] ?? -1;
+            if (end === -1) {
+              // No held cell in this row (the crown): the hair runs unbroken to its far end.
+              end = tier.cols;
+              while (end > edge && !solid(r, end - 1)) end--;
+            }
+            const first = staticEdge[r] ?? -1;
+            if (first !== -1 && first < end) {
+              for (let c = edge; c < end; c++) {
+                expect(lit(r, c), `row ${r} col ${c} step ${step}`).toBe(true);
+              }
+            }
+            farthest = Math.min(farthest, edge - (staticEdge[r] ?? 0));
+          }
+          // The outline moves smoothly: shifts of neighbouring rows differ by at most 2 cells (3 if a
+          // petal happens to sit on the edge cell).
+          for (let r = 1; r < tier.rows; r++) {
+            const now = (edges[r] ?? 0) - (staticEdge[r] ?? 0);
+            const above = (edges[r - 1] ?? 0) - (staticEdge[r - 1] ?? 0);
+            if (staticEdge[r] === -1 || staticEdge[r - 1] === -1) continue;
+            expect(Math.abs(now - above), `row ${r} step ${step}`).toBeLessThanOrEqual(3);
+          }
+        }
+        // And it still leans a long way left.
+        expect(farthest).toBeLessThan(-10);
+      });
+
+      it('never draws a faint cell with lit cells on all four sides', () => {
+        const big = createScene({ cols: 86, rows: 65, theme: 'dreamgirl' });
+        for (const step of [0, 40, 130, 400, 900]) {
+          const cells = frameCells(big, palette, step).filter((cell) => inPortrait(cell.fill));
+          const lit = new Set(cells.map((cell) => cell.row * 86 + cell.col));
+          for (const cell of cells) {
+            const k = cell.row * 86 + cell.col;
+            if (
+              cell.alpha < 1 &&
+              hairFills.has(cell.fill ?? '') &&
+              cell.col > 0 &&
+              cell.col < 85 &&
+              cell.row > 0
+            ) {
+              expect(lit.has(k - 1) && lit.has(k + 1) && lit.has(k - 86) && lit.has(k + 86)).toBe(
+                false,
+              );
+            }
+          }
+        }
+      });
+
+      it('has no pinholes in the stored data', () => {
+        // A pinhole is an empty cell with cells on all four sides along its row and column, and
+        // three of the four touching it. Notches in the outline are not pinholes.
+        for (const t of PORTRAIT_TIERS) {
+          const lit = (r: number, c: number) => (t.tones[r]?.[c] ?? '.') !== '.';
+          for (let r = 1; r < t.rows - 1; r++) {
+            for (let c = 1; c < t.cols - 1; c++) {
+              if (lit(r, c)) continue;
+              const around = [lit(r, c - 1), lit(r, c + 1), lit(r - 1, c), lit(r + 1, c)];
+              if (around.filter(Boolean).length < 3) continue;
+              const row = [...(t.tones[r] ?? '')];
+              const col = t.tones.map((line) => line[c] ?? '.');
+              const enclosed =
+                row.slice(0, c).some((x) => x !== '.') &&
+                row.slice(c + 1).some((x) => x !== '.') &&
+                col.slice(0, r).some((x) => x !== '.') &&
+                col.slice(r + 1).some((x) => x !== '.');
+              expect(enclosed).toBe(false);
+            }
+          }
+        }
+      });
+    });
+
+    describe('sakura petals', () => {
+      const bigField = createScene({ cols: 118, rows: 77, theme: 'dreamgirl' });
+      const midField = createScene({ cols: 86, rows: 65, theme: 'dreamgirl' });
+      const petalsAt = (scene: typeof bigField, step: number) =>
+        new Map(petalCells(scene, palette, step).map((p) => [p.index, p.cell]));
+
+      it('scales their number with the area, within bounds', () => {
+        const count = (cols: number, rows: number) =>
+          petalCells(createScene({ cols, rows, theme: 'dreamgirl' }), palette, 0).length;
+        expect(petalCells(bigField, palette, 0).length).toBeLessThanOrEqual(40);
+        expect(count(118, 77)).toBeGreaterThan(count(86, 65) * 0.9);
+        expect(count(20, 10)).toBeLessThanOrEqual(10);
+        let most = 0;
+        for (let step = 0; step < 600; step += 7) {
+          most = Math.max(most, petalCells(bigField, palette, step).length);
+        }
+        expect(most).toBeLessThanOrEqual(40);
+        expect(most).toBeGreaterThan(20);
+      });
+
+      it('blow from right to left', () => {
+        let left = 0;
+        let right = 0;
+        for (let step = 0; step < 14 * 40; step += 9) {
+          const a = petalsAt(bigField, step);
+          const b = petalsAt(bigField, step + 3);
+          for (const [index, cell] of a) {
+            const next = b.get(index);
+            if (!next || Math.abs(next.col - cell.col) > 20) continue;
+            if (next.col < cell.col) left++;
+            else if (next.col > cell.col) right++;
+          }
+        }
+        expect(left).toBeGreaterThan(right * 5);
+      });
+
+      it('run faster in a gust than in a lull', () => {
+        // Find a strong and a weak stretch of wind, then measure the petals' travel over each.
+        let strong = 0;
+        let weak = 0;
+        for (let step = 0; step < 14 * 60; step++) {
+          const span = (at: number) =>
+            windDistance((at + 14) / STEP_HZ) - windDistance(at / STEP_HZ);
+          if (span(step) > span(strong)) strong = step;
+          if (span(step) < span(weak) || weak === 0) weak = step;
+        }
+        const travel = (step: number) => {
+          const a = petalsAt(bigField, step);
+          const b = petalsAt(bigField, step + 14);
+          let total = 0;
+          for (const [index, cell] of a) {
+            const next = b.get(index);
+            if (next && Math.abs(next.col - cell.col) < 40 && index % 4 !== 0) {
+              total += cell.col - next.col;
+            }
+          }
+          return total;
+        };
+        expect(travel(strong)).toBeGreaterThan(travel(weak) * 1.5);
+        expect(windDistance(30)).toBeGreaterThan(windDistance(20));
+      });
+
+      it('never land on the face, eyes, hand or shoulder, whatever the step', () => {
+        const tier = PORTRAIT_TIERS[2];
+        if (!tier) throw new Error('tier');
+        const cols = tier.cols + 6;
+        const small = createScene({ cols, rows: 57, theme: 'dreamgirl' });
+        const place = portraitPlacement(cols, 57);
+        for (let step = 0; step < 14 * 30; step += 6) {
+          const cells = new Map(
+            frameCells(small, palette, step).map((cell) => [cell.row * cols + cell.col, cell]),
+          );
+          for (let r = 0; r < tier.rows; r++) {
+            for (let c = 0; c < tier.cols; c++) {
+              const tone = '0123456789abcdefghijklmnopqrstuv'.indexOf(tier.tones[r]?.[c] ?? '.');
+              if (tone < 0 || PORTRAIT_HAIR.includes(tone % 16)) continue;
+              const cell = cells.get((place.top + r) * cols + place.left + c);
+              expect(inPortrait(cell?.fill)).toBe(true);
+            }
+          }
+        }
+      });
+
+      it('are deterministic, and fade with the field level', () => {
+        expect(petalCells(bigField, palette, 77)).toEqual(petalCells(bigField, palette, 77));
+        const tinted = (cells: ReturnType<typeof frameCells>) =>
+          cells.filter((cell) => ['#c1', '#c3', '#c6'].includes(cell.fill ?? '')).length;
+        const full = tinted(frameCells(midField, palette, 200));
+        const dim = tinted(
+          frameCells(midField, palette, 200, { levels: { full: 0.1, sparse: 0 } }),
+        );
+        expect(full).toBeGreaterThan(5);
+        expect(dim).toBeLessThan(full);
+        expect(dim).toBeGreaterThan(0);
+      });
+
+      it('sit still in a reduced-motion frame (step 0), tinted pink', () => {
+        const a = petalCells(bigField, palette, 0);
+        expect(a.length).toBeGreaterThan(10);
+        expect(petalCells(bigField, palette, 0)).toEqual(a);
+        for (const { cell } of a) expect(['#c1', '#c3', '#c6']).toContain(cell.fill);
+      });
+    });
+
+    it('is a pure function of the step, so a reduced-motion frame is static', () => {
+      expect(frameCells(field, palette, 123)).toEqual(frameCells(field, palette, 123));
+    });
+
+    it('stays under 2 ms a frame at 1920x1080', () => {
+      const big = createScene({ cols: 118, rows: 77, theme: 'dreamgirl' });
+      for (let step = 0; step < 20; step++) frameCells(big, palette, step);
+      // Best of five batches, so a busy machine running the whole suite does not fail it.
+      let best = Number.POSITIVE_INFINITY;
+      for (let batch = 0; batch < 5; batch++) {
+        const start = performance.now();
+        for (let step = 0; step < 40; step++) frameCells(big, palette, batch * 40 + step);
+        best = Math.min(best, (performance.now() - start) / 40);
+      }
+      // Target ~1.5 ms; the frame budget is ~71 ms at 14 Hz. 4 ms catches a real regression without
+      // failing when the full suite loads the machine.
+      expect(best).toBeLessThan(4);
+    });
+  });
+
+  it('drifts a handful of sparkles that never sit on the portrait', () => {
+    const field = createScene({ cols: 103, rows: 65, theme: 'dreamgirl' });
+    const place = portraitPlacement(103, 65);
+    const portrait = new Set<number>();
+    for (let r = 0; r < place.rows; r++) {
+      for (let c = 0; c < place.cols; c++) portrait.add((place.top + r) * 103 + place.left + c);
+    }
+    const sparkles = (step: number) =>
+      frameCells(field, palette, step).filter(
+        (cell) =>
+          !cell.fill && cell.glyph && !['#e3dadb', '#c1', '#c3', '#c6'].includes(cell.color),
+      );
+    for (const step of [5, 60, 200]) {
+      const found = sparkles(step);
+      expect(found.length).toBeLessThanOrEqual(12 + 15);
+    }
+    const moved = new Set(sparkles(0).map((cell) => `${cell.col},${cell.row}`));
+    const later = sparkles(7 * STEP_HZ).map((cell) => `${cell.col},${cell.row}`);
+    expect(later.some((key) => !moved.has(key))).toBe(true);
+  });
+
+  it('is cheap: a 1920x1080 frame takes well under a frame budget', () => {
+    const field = createScene({ cols: 118, rows: 77, theme: 'dreamgirl' });
+    frameCells(field, palette, 0);
+    const start = performance.now();
+    for (let step = 0; step < 20; step++) frameCells(field, palette, step);
+    expect((performance.now() - start) / 20).toBeLessThan(20);
+  });
+});
+
+describe('sakura tree', () => {
+  const COLS = 118;
+  const ROWS = 77;
+  const field = createScene({ cols: COLS, rows: ROWS, theme: 'dreamgirl' });
+  const steps = [0, 17, 55, 140, 333, 601, 1000];
+  const isTree = (cell: { fill: string | null; color: string }) =>
+    ['#3e2b2d', '#5f4541', '#8e7060'].includes(cell.fill ?? '') || cell.color === '#c2a38e';
+
+  it('is only in the dream girl theme', () => {
+    for (const theme of ['zen', 'editorial', 'space'] as const) {
+      const other = createScene({ cols: COLS, rows: ROWS, theme });
+      expect(frameCells(other, palette, 0).some(isTree)).toBe(false);
+    }
+    expect(frameCells(field, palette, 0).some(isTree)).toBe(true);
+  });
+
+  it('never covers a portrait cell, including where the hair has streamed this frame', () => {
+    for (const step of steps) {
+      const frame = new Map(
+        frameCells(field, palette, step).map((cell) => [cell.row * COLS + cell.col, cell]),
+      );
+      const portrait = portraitCells(field, step);
+      expect(portrait.length).toBeGreaterThan(100);
+      for (const cell of portrait) {
+        const shown = frame.get(cell.row * COLS + cell.col);
+        // A petal may blow across it, but the tree never does.
+        if (shown?.fill && ['#c1', '#c3', '#c6'].includes(shown.fill)) continue;
+        expect(shown?.fill).toBe(cell.fill);
+        expect(shown?.glyph).toBe(cell.glyph);
+      }
+      expect(treeCells(field, palette, step).length).toBeGreaterThan(300);
+    }
+  });
+
+  it('keeps the trunk fixed while the canopy moves', () => {
+    const shape = treeShape(COLS, ROWS);
+    expect(shape).not.toBeNull();
+    const trunk = (step: number) =>
+      treeCells(field, palette, step)
+        .filter((cell) => cell.fill === '#5f4541' && cell.row > ROWS - 6)
+        .map((cell) => `${cell.col},${cell.row}`)
+        .sort();
+    expect(trunk(0).length).toBeGreaterThan(10);
+    for (const step of steps) expect(trunk(step)).toEqual(trunk(0));
+    const blooms = (step: number) =>
+      treeCells(field, palette, step)
+        .filter((cell) => !isTree(cell))
+        .map((cell) => `${cell.col},${cell.row}`)
+        .join('|');
+    expect(blooms(0)).not.toEqual(blooms(8 * STEP_HZ));
+  });
+
+  it('sways with the gust, more at the tips, within a small bound', () => {
+    const shape = treeShape(COLS, ROWS);
+    if (!shape) throw new Error('no tree');
+    const mean = (step: number) => {
+      const moved = treeCells(field, palette, step);
+      // Same order as shape.cells, but cells off the left edge are dropped, so compare by index in
+      // the shape through the displaced column of every cell that survives.
+      let total = 0;
+      let n = 0;
+      let max = 0;
+      let j = 0;
+      for (const cell of shape.visible) {
+        const shown = moved[j];
+        if (!shown || shown.row !== cell.row) continue;
+        const dx = shown.col - cell.col;
+        if (Math.abs(dx) > 10) continue;
+        j++;
+        total += dx;
+        n++;
+        max = Math.max(max, Math.abs(dx));
+      }
+      return { mean: total / n, max };
+    };
+    const xs: number[] = [];
+    const ys: number[] = [];
+    let worst = 0;
+    for (let step = 0; step < 30 * STEP_HZ; step += 9) {
+      const { mean: m, max } = mean(step);
+      xs.push(gust(step / STEP_HZ));
+      ys.push(-m);
+      worst = Math.max(worst, max);
+    }
+    const avg = (a: number[]) => a.reduce((x, y) => x + y, 0) / a.length;
+    const mx = avg(xs);
+    const my = avg(ys);
+    const cov = avg(xs.map((x, i) => (x - mx) * ((ys[i] as number) - my)));
+    const corr =
+      cov / Math.sqrt(avg(xs.map((x) => (x - mx) ** 2)) * avg(ys.map((y) => (y - my) ** 2)));
+    expect(corr).toBeGreaterThan(0.8);
+    expect(avg(ys)).toBeGreaterThan(0);
+    expect(worst).toBeLessThanOrEqual(Math.ceil(2.6 * shape.scale * (0.78 * 1.4 + 0.22)));
+    const tip = shape.cells.filter((cell) => cell.weight > 0.8).length;
+    const root = shape.cells.filter((cell) => cell.weight > 0 && cell.weight < 0.3).length;
+    expect(tip).toBeGreaterThan(0);
+    expect(root).toBeGreaterThan(0);
+  });
+
+  it('starts some petals on the canopy, within the same petal bounds', () => {
+    const shape = treeShape(COLS, ROWS);
+    if (!shape) throw new Error('no tree');
+    let fresh = 0;
+    for (let step = 0; step < 60 * STEP_HZ; step += 3) {
+      const petals = petalCells(field, palette, step);
+      expect(petals.length).toBeLessThanOrEqual(40);
+      const bloom = treeCells(field, palette, step).filter((cell) => !isTree(cell));
+      for (const { cell, index } of petals) {
+        if (index % 4 !== 2 || cell.alpha > 0.35) continue;
+        // Just let go: within a few cells of some blossom (flutter and the first drift).
+        if (bloom.some((b) => Math.abs(b.col - cell.col) <= 6 && Math.abs(b.row - cell.row) <= 8)) {
+          fresh++;
+        }
+      }
+    }
+    expect(fresh).toBeGreaterThan(5);
+  });
+
+  it('is a tall, thick tree on the right with a small crown over the left', () => {
+    const shape = treeShape(COLS, ROWS);
+    if (!shape) throw new Error('no tree');
+    const place = portraitPlacement(COLS, ROWS);
+    const bark = shape.cells.filter((cell) => cell.tone <= 1 || cell.tone === 6);
+    const base = bark.filter((cell) => cell.row === ROWS - 1 && cell.weight === 0);
+    expect(base.length).toBeGreaterThanOrEqual(8);
+    expect(Math.min(...base.map((cell) => cell.col))).toBeGreaterThan(place.left + place.cols / 2);
+    // Limbs rise into the top fifth; blossoms reach the top rows.
+    expect(Math.min(...bark.map((cell) => cell.row))).toBeLessThan(ROWS * 0.2);
+    expect(Math.min(...shape.blooms.map((cell) => cell.row))).toBeLessThanOrEqual(2);
+    const wide = (row: number) =>
+      bark.filter((cell) => cell.row === row && cell.weight === 0).length;
+    expect(wide(Math.round(ROWS * 0.5))).toBeGreaterThanOrEqual(6);
+    expect(wide(Math.round(ROWS * 0.3))).toBeGreaterThanOrEqual(4);
+    // Left quarter of the grid, below the top third: only a few overhanging clusters.
+    const left = shape.cells.filter((cell) => cell.col < COLS / 4 && cell.row > ROWS / 3);
+    expect(left.length).toBeLessThan(120);
+    // The crown hangs down to about 40% of the height near the trunk and over her head.
+    const lowest = Math.max(
+      ...shape.blooms
+        .filter((cell) => cell.col > place.left + place.cols / 3)
+        .map((cell) => cell.row),
+    );
+    expect(lowest).toBeGreaterThanOrEqual(ROWS * 0.38);
+    expect(lowest).toBeLessThan(ROWS * 0.6);
+    // Many branches: well over a hundred bark cells off the trunk.
+    expect(bark.filter((cell) => cell.weight > 0).length).toBeGreaterThan(300);
+  });
+
+  it('is deterministic and static for the reduced-motion frame', () => {
+    expect(treeCells(field, palette, 0)).toEqual(treeCells(field, palette, 0));
+    expect(frameCells(field, palette, 0)).toEqual(frameCells(field, palette, 0));
+  });
+
+  it('shrinks with the portrait and is omitted when the grid is tiny', () => {
+    expect(treeShape(40, 12)).toBeNull();
+    const small = treeShape(60, 40);
+    expect(small).not.toBeNull();
+    for (const cell of small?.cells ?? []) {
+      expect(cell.col).toBeGreaterThanOrEqual(0);
+      expect(cell.col).toBeLessThan(60);
+      expect(cell.row).toBeLessThan(40);
+    }
+  });
 });

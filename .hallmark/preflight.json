@@ -1,0 +1,14 @@
+{
+  "scanned": "2026-10-28",
+  "findings": {
+    "fonts": "Inter/system sans and Source Serif; apps/web/src/styles.css:5–7",
+    "palette": "Warm neutral surfaces, slate-blue accent, light/dark themes; apps/web/src/styles.css:17–176",
+    "framework": "React 19, Vite, Tailwind CSS 4, TanStack Router; apps/web/package.json:6–29",
+    "product": "Local-first workspace for research and software work; README.md:1–16",
+    "routing": "Root currently opens Projects; apps/web/src/main.tsx:40–100. Existing Projects destination /project will be preserved.",
+    "instructions": "No AGENTS.md or locked design.md found by preflight exploration.",
+    "existing_work": "Modified and untracked application and Hallmark files exist and must be preserved."
+  },
+  "preserve": ["Existing workspace and project workflows", "Existing application styling and user changes", "Real product capabilities and claims"],
+  "introduce": ["A dedicated landing page at /", "Scoped landing styles", "An explicit action opening /project"]
+}

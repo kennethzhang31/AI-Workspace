@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { contrast, over, parseColour, type Rgb, readTokens } from './contrast';
 import { DIM_ALPHA } from './pixel-field-logic';
+import { PORTRAIT_PALETTE } from './portrait-data';
 
 const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
 
@@ -16,6 +17,7 @@ const themes = [
     inherits: 'zen dark',
   },
   { name: 'space', selector: ':root[data-theme="space"] {', inherits: 'zen dark' },
+  { name: 'dream girl', selector: ':root[data-theme="dreamgirl"] {', inherits: 'zen dark' },
 ] as const;
 
 function tokensFor(name: string): Record<string, string> {
@@ -94,6 +96,18 @@ describe('pixel field colours, read from styles.css', () => {
       }
     });
   }
+
+  it('dream girl: text stays at 4.5:1 over every portrait colour at the dim level', () => {
+    const tokens = tokensFor('dream girl');
+    const page = rgbOf(tokens['--background']);
+    for (const colour of PORTRAIT_PALETTE) {
+      // Portrait cells are drawn with a 0.9 fill, so the dim level is 0.9 of DIM_ALPHA.
+      const cell = over(rgbOf(colour), page, DIM_ALPHA * 0.9);
+      for (const text of ['--foreground', '--muted', '--subtle']) {
+        expect(contrast(rgbOf(tokens[text]), cell)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
 
   it('the fallback glass is more opaque than the live glass in every theme', () => {
     for (const { name } of themes) {

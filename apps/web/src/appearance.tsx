@@ -9,6 +9,7 @@ const THEMES: { id: Appearance['theme']; label: string }[] = [
   { id: 'zen', label: 'Zen' },
   { id: 'editorial', label: 'Editorial' },
   { id: 'space', label: 'Space (dark)' },
+  { id: 'dreamgirl', label: 'Dream girl (dark)' },
 ];
 const MODES: { id: Appearance['mode']; label: string }[] = [
   { id: 'system', label: 'System' },
@@ -21,9 +22,10 @@ function prefersLight() {
     ? window.matchMedia('(prefers-color-scheme: light)').matches
     : false;
 }
-/** Space is dark only; System follows the OS. */
+/** Space and Dream girl are dark only; System follows the OS. */
+const DARK_ONLY: readonly Appearance['theme'][] = ['space', 'dreamgirl'];
 export function resolveMode(value: Appearance, light = prefersLight()): 'light' | 'dark' {
-  if (value.theme === 'space') return 'dark';
+  if (DARK_ONLY.includes(value.theme)) return 'dark';
   return value.mode === 'system' ? (light ? 'light' : 'dark') : value.mode;
 }
 export function applyAppearance(value: Appearance) {
@@ -104,8 +106,8 @@ export function AppearancePicker() {
       <label>
         <span>Mode</span>
         <select
-          value={value.theme === 'space' ? 'dark' : value.mode}
-          disabled={value.theme === 'space'}
+          value={DARK_ONLY.includes(value.theme) ? 'dark' : value.mode}
+          disabled={DARK_ONLY.includes(value.theme)}
           onChange={(event) =>
             choose({ ...value, mode: event.currentTarget.value as Appearance['mode'] })
           }
@@ -117,7 +119,9 @@ export function AppearancePicker() {
           ))}
         </select>
       </label>
-      {value.theme === 'space' && <p className="fine">Space is dark only</p>}
+      {DARK_ONLY.includes(value.theme) && (
+        <p className="fine">{value.theme === 'space' ? 'Space' : 'Dream girl'} is dark only</p>
+      )}
       {error && (
         <p role="alert" className="error">
           {error}

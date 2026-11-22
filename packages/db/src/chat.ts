@@ -5,6 +5,7 @@ import {
   type ChatErrorCode,
   type ChatHistoryMessage,
   type ChatMessage,
+  type ChatToolCall,
   chatCreateInput,
   chatMoveInput,
   chatSendInput,
@@ -15,7 +16,9 @@ import type Database from 'better-sqlite3';
 const conversationColumns =
   'id, project_id AS projectId, title, model_id AS modelId, active_response_id AS activeResponseId, created_at AS createdAt, updated_at AS updatedAt';
 const messageColumns =
-  'id, conversation_id AS conversationId, sequence, role, status, content, thinking, model_id AS modelId, error_code AS errorCode, created_at AS createdAt, updated_at AS updatedAt';
+  'id, conversation_id AS conversationId, sequence, role, status, content, thinking, tools, model_id AS modelId, error_code AS errorCode, created_at AS createdAt, updated_at AS updatedAt';
+type MessageRow = Omit<ChatMessage, 'tools'> & { tools: string };
+const fromRow = (row: MessageRow): ChatMessage => ({ ...row, tools: JSON.parse(row.tools) });
 export class ChatStore {
   constructor(
     private readonly sql: Database.Database,
@@ -49,11 +52,13 @@ export class ChatStore {
   get(id: string) {
     return {
       conversation: this.conversation(id),
-      messages: this.sql
-        .prepare(
-          `SELECT ${messageColumns} FROM chat_messages WHERE conversation_id=? ORDER BY sequence`,
-        )
-        .all(id) as ChatMessage[],
+      messages: (
+        this.sql
+          .prepare(
+            `SELECT ${messageColumns} FROM chat_messages WHERE conversation_id=? ORDER BY sequence`,
+          )
+          .all(id) as MessageRow[]
+      ).map(fromRow),
     };
   }
   create(input: unknown, models: readonly string[]) {
@@ -136,6 +141,7 @@ export class ChatStore {
         status: 'complete',
         content,
         thinking: '',
+        tools: [],
         modelId,
         errorCode: null,
         createdAt: time,
@@ -150,10 +156,10 @@ export class ChatStore {
         content: '',
       };
       const insert = this.sql.prepare(
-        'INSERT INTO chat_messages (id,conversation_id,sequence,role,status,content,thinking,model_id,error_code,created_at,updated_at) VALUES (@id,@conversationId,@sequence,@role,@status,@content,@thinking,@modelId,@errorCode,@createdAt,@updatedAt)',
+        'INSERT INTO chat_messages (id,conversation_id,sequence,role,status,content,thinking,tools,model_id,error_code,created_at,updated_at) VALUES (@id,@conversationId,@sequence,@role,@status,@content,@thinking,@tools,@modelId,@errorCode,@createdAt,@updatedAt)',
       );
-      insert.run(userMessage);
-      insert.run(assistantMessage);
+      insert.run({ ...userMessage, tools: '[]' });
+      insert.run({ ...assistantMessage, tools: '[]' });
       const title = messages.length
         ? conversation.title
         : Array.from(content.trim().replace(/\s+/g, ' ')).slice(0, 80).join('');
@@ -172,11 +178,16 @@ export class ChatStore {
     status: ChatMessage['status'] = 'streaming',
     errorCode: ChatErrorCode | null = null,
     thinking?: string,
+    tools?: ChatToolCall[],
   ): ChatMessage {
     if (Buffer.byteLength(content) > CHAT_LIMITS.assistantBytes)
       throw new WorkspaceError(413, 'Response limit');
     // Omitted thinking leaves the saved column untouched.
     if (Buffer.byteLength(thinking ?? '') > CHAT_LIMITS.thinkingBytes)
+      throw new WorkspaceError(413, 'Response limit');
+    // Omitted tools leave the saved column untouched.
+    const savedTools = tools && JSON.stringify(tools);
+    if (savedTools && Buffer.byteLength(savedTools) > CHAT_LIMITS.toolsBytes)
       throw new WorkspaceError(413, 'Response limit');
     return this.transaction(() => {
       if (this.conversation(id).activeResponseId !== responseId)
@@ -184,18 +195,29 @@ export class ChatStore {
       const time = this.timestamp();
       const result = this.sql
         .prepare(
-          "UPDATE chat_messages SET content=?,thinking=COALESCE(?,thinking),status=?,error_code=?,updated_at=? WHERE id=? AND conversation_id=? AND status='streaming'",
+          "UPDATE chat_messages SET content=?,thinking=COALESCE(?,thinking),tools=COALESCE(?,tools),status=?,error_code=?,updated_at=? WHERE id=? AND conversation_id=? AND status='streaming'",
         )
-        .run(content, thinking ?? null, status, errorCode, time, responseId, id);
+        .run(
+          content,
+          thinking ?? null,
+          savedTools ?? null,
+          status,
+          errorCode,
+          time,
+          responseId,
+          id,
+        );
       if (result.changes !== 1) throw new WorkspaceError(409, 'Stale response');
       this.sql
         .prepare(
           'UPDATE chat_conversations SET active_response_id=?,updated_at=? WHERE id=? AND active_response_id=?',
         )
         .run(status === 'streaming' ? responseId : null, time, id, responseId);
-      return this.sql
-        .prepare(`SELECT ${messageColumns} FROM chat_messages WHERE id=?`)
-        .get(responseId) as ChatMessage;
+      return fromRow(
+        this.sql
+          .prepare(`SELECT ${messageColumns} FROM chat_messages WHERE id=?`)
+          .get(responseId) as MessageRow,
+      );
     });
   }
   recover() {

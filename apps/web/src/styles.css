@@ -290,6 +290,66 @@
   --composer-blur: 26px;
   --shadow-composer: none;
 }
+/* Dream girl is dark only (main.tsx never resolves it to light): deep plum, soft rose, warm cream. */
+:root[data-theme="dreamgirl"] {
+  color-scheme: dark;
+  --background: #140b1a;
+  --surface: #1b1022;
+  --surface-raised: #26162f;
+  --surface-selected: #321e3e;
+  --sidebar: #0f0814;
+  --foreground: #f7ecdc;
+  --muted: #cdb9c4;
+  --subtle: #ad98ad;
+  --border: rgb(247 236 220 / 0.09);
+  --control-border: rgb(247 236 220 / 0.17);
+  --primary: #f7ecdc;
+  --primary-ink: #140b1a;
+  --accent: #f3a9c2;
+  --accent-ink: #2a0f1c;
+  --accent-surface: #3a1a2c;
+  --success: #8fd6b0;
+  --success-surface: #15291f;
+  --danger: #f28c8c;
+  --danger-surface: #34191f;
+  --warning: #f0c27a;
+  --warning-surface: #2f2316;
+  --focus-ring: #f3a9c2;
+  --fill: rgb(247 236 220 / 0.06);
+  --fill-strong: rgb(247 236 220 / 0.12);
+  --thumb: #46304f;
+  --switch-thumb: #f7ecdc;
+  --material-bar: #140b1a;
+  --material-sidebar: #0f0814;
+  --material-sheet: #21132b;
+  --scrim: rgb(0 0 0 / 0.6);
+  --shadow-surface: none;
+  --shadow-thumb: none;
+  --shadow-floating: 0 12px 32px rgb(0 0 0 / 0.56);
+  --pixel-1: #f3a9c2;
+  --pixel-2: #f7ecdc;
+  --pixel-3: #d98ab0;
+  --pixel-4: #c9a0d8;
+  --pixel-5: #f0c27a;
+  --pixel-6: #e8788f;
+  --pixel-7: #9a86c8;
+  --pixel-8: #7c5a8c;
+  --pixel-gas-1: #8a5ab0;
+  --pixel-gas-2: #d0649a;
+  --pixel-gas-3: #6a7ac8;
+  --pixel-gas-4: #c0507a;
+  --pixel-gas-5: #e8a0a8;
+  --pixel-accent: #f3a9c2;
+  --pixel-ink: #1f0f27;
+  --pixel-grid: rgb(247 236 220 / 0.045);
+  --composer-glass: rgb(27 16 34 / 0.46);
+  --composer-ink: #f7ecdc;
+  --composer-soft: #dccbd2;
+  /* Used instead of --composer-glass where the browser cannot blur what is behind it. */
+  --composer-glass-fallback: rgb(27 16 34 / 0.94);
+  --composer-blur: 26px;
+  --shadow-composer: none;
+}
 html,
 body {
   overflow-x: clip;
@@ -378,8 +438,8 @@ dd {
 .skip-link:focus {
   top: 12px;
 }
-/* Pixel field: one fixed layer behind the app. Grid hairlines are CSS at the same 28px pitch as
-   pixel-field-logic.ts; the creatures are a single canvas. Pointer events and the a11y tree skip it. */
+/* Pixel field: one fixed layer behind the app. Grid hairlines are CSS at the design pitch (BASE_PITCH in
+   pixel-field-logic.ts, four field cells per square); the creatures are a single canvas. Pointer events and the a11y tree skip it. */
 .pixel-field {
   position: fixed;
   inset: 0;

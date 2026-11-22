@@ -878,7 +878,7 @@ function Dashboard({
                     )}
                     {chats.some((chat) => chat.projectId === item.id) && (
                       <>
-                        <p className="fine">Chats · Tools disabled</p>
+                        <p className="fine">Chats · Read-only tools</p>
                         <ChatLinks
                           chats={chats.filter((chat) => chat.projectId === item.id)}
                           open={openChat}

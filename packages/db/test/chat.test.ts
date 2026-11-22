@@ -2,6 +2,7 @@ import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { CHAT_LIMITS } from '@ai-workspace/shared';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
@@ -307,6 +308,40 @@ it('leaves saved thinking untouched when a checkpoint omits it', () => {
     thinking: 'Kept',
   });
 });
+it('saves tool calls, leaves them untouched when omitted, bounds their size and keeps them out of history', () => {
+  const chat = create(),
+    attempt = begin(chat.id);
+  expect(attempt.userMessage.tools).toEqual([]);
+  const call = {
+    id: 'call_1',
+    name: 'get_current_time',
+    arguments: '{}',
+    status: 'ok' as const,
+    result: '2026-01-01T00:00:00.000Z',
+  };
+  store.chat.checkpoint(
+    chat.id,
+    attempt.assistantMessage.id,
+    'Partial',
+    'streaming',
+    null,
+    undefined,
+    [call],
+  );
+  expect(store.chat.get(chat.id).messages[1]?.tools).toEqual([call]);
+  expect(() =>
+    store.chat.checkpoint(chat.id, attempt.assistantMessage.id, 'x', 'streaming', null, undefined, [
+      { ...call, result: 'x'.repeat(CHAT_LIMITS.toolsBytes) },
+    ]),
+  ).toThrow('Response limit');
+  store.chat.checkpoint(chat.id, attempt.assistantMessage.id, 'Done', 'complete');
+  expect(store.chat.get(chat.id).messages[1]).toMatchObject({ content: 'Done', tools: [call] });
+  expect(begin(chat.id, 'Next').history).toEqual([
+    { role: 'user', content: 'Hello' },
+    { role: 'assistant', content: 'Done' },
+    { role: 'user', content: 'Next' },
+  ]);
+});
 it('keeps streamed thinking through recovery as interrupted', () => {
   const chat = create(),
     attempt = begin(chat.id);
@@ -337,10 +372,10 @@ it('migrates existing chat messages with empty thinking and keeps their content'
     const journal = JSON.parse(await readFile(new URL('meta/_journal.json', source), 'utf8')) as {
       entries: { tag: string }[];
     };
-    expect(journal.entries.at(-1)?.tag).toBe('0033_evals');
+    expect(journal.entries.at(-1)?.tag).toBe('0034_chat_tools');
     await writeFile(
       join(migrations, 'meta/_journal.json'),
-      JSON.stringify({ ...journal, entries: journal.entries.slice(0, -5) }),
+      JSON.stringify({ ...journal, entries: journal.entries.slice(0, -6) }),
     );
     const filename = join(directory, 'legacy.sqlite');
     const legacy = new Database(filename);
@@ -356,8 +391,8 @@ it('migrates existing chat messages with empty thinking and keeps their content'
     store.close();
     store = new Store(filename);
     expect(store.chat.get('c1').messages).toEqual([
-      expect.objectContaining({ id: 'm1', content: 'Question', thinking: '' }),
-      expect.objectContaining({ id: 'm2', content: 'Old answer', thinking: '' }),
+      expect.objectContaining({ id: 'm1', content: 'Question', thinking: '', tools: [] }),
+      expect.objectContaining({ id: 'm2', content: 'Old answer', thinking: '', tools: [] }),
     ]);
   } finally {
     await rm(directory, { recursive: true, force: true });

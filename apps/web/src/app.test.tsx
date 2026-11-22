@@ -515,6 +515,7 @@ describe('sidebar deletion', () => {
       status: 'streaming' as const,
       content: '',
       thinking: 'Weigh the options\n\nThen answer',
+      tools: [],
       modelId: 'fake-model',
       errorCode: null,
       createdAt: '',
@@ -545,6 +546,47 @@ describe('sidebar deletion', () => {
       renderToStaticMarkup(<ChatReply message={{ ...reply, status: 'complete', thinking: '' }} />),
     ).not.toContain('chat-thinking');
   });
+  it('shows tool calls as collapsed rows with escaped arguments and results', () => {
+    const reply = {
+      id: 'reply-2',
+      conversationId: 'chat-1',
+      sequence: 2,
+      role: 'assistant' as const,
+      status: 'streaming' as const,
+      content: 'Done',
+      thinking: '',
+      tools: [
+        {
+          id: 'call_1',
+          name: 'web_fetch',
+          arguments: '{"url":"https://example.com"}',
+          status: 'ok' as const,
+          result: '<script>alert(1)</script>',
+        },
+        {
+          id: 'call_2',
+          name: 'get_current_time',
+          arguments: '{}',
+          status: 'running' as const,
+          result: '',
+        },
+      ],
+      modelId: 'fake-model',
+      errorCode: null,
+      createdAt: '',
+      updatedAt: '',
+    };
+    const html = renderToStaticMarkup(<ChatReply message={reply} />);
+    expect(html).toContain('<details class="chat-tool">');
+    expect(html).not.toContain('<details class="chat-tool" open');
+    expect(html).toContain('web_fetch');
+    expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(html).not.toContain('<script>');
+    expect(html).toContain('Running…');
+    expect(renderToStaticMarkup(<ChatReply message={{ ...reply, tools: [] }} />)).not.toContain(
+      'chat-tool',
+    );
+  });
   it('renders assistant replies as Markdown and keeps user messages literal', () => {
     const base = {
       id: 'message',
@@ -552,6 +594,7 @@ describe('sidebar deletion', () => {
       sequence: 1,
       status: 'complete' as const,
       thinking: '',
+      tools: [],
       modelId: 'fake-model',
       errorCode: null,
       createdAt: '',

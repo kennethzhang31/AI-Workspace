@@ -793,7 +793,7 @@ export function ProjectOverview({
                     <span className="session-row-main">
                       <span className="session-row-title">{chat.title}</span>
                       <span className="session-row-meta">
-                        Chat · {chat.modelId} · Tools disabled
+                        Chat · {chat.modelId} · Read-only tools
                       </span>
                     </span>
                     <time dateTime={chat.updatedAt}>{relativeTime(chat.updatedAt, now)}</time>

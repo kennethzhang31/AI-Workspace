@@ -66,7 +66,7 @@ export const projectUpdateInput = z
   })
   .strict();
 /**
- * Per-workstation look: a token theme plus a colour mode. Space is dark only.
+ * Per-workstation look: a token theme plus a colour mode. Space and Dream girl are dark only.
  * `warm` was the theme's id before it was renamed `zen`. Stored settings and an older open tab can
  * still send it, so it is read and written as `zen` and the mode is kept.
  */
@@ -74,7 +74,7 @@ export const appearanceInput = z
   .object({
     theme: z.preprocess(
       (value) => (value === 'warm' ? 'zen' : value),
-      z.enum(['zen', 'editorial', 'space']),
+      z.enum(['zen', 'editorial', 'space', 'dreamgirl']),
     ),
     mode: z.enum(['system', 'light', 'dark']),
   })
