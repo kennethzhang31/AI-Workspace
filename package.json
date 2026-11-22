@@ -17,7 +17,8 @@
     "test:e2e": "playwright test",
     "build": "pnpm typecheck && pnpm --filter @ai-workspace/web build",
     "check": "biome check .",
-    "format": "biome check --write ."
+    "format": "biome check --write .",
+    "dev:desktop": "pnpm --filter @ai-workspace/desktop start"
   },
   "devDependencies": {
     "@hono/node-server": "^1.13.8",

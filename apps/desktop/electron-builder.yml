@@ -1,0 +1,17 @@
+appId: dev.ai-workspace.desktop
+productName: AI Workspace
+directories:
+  output: dist/release
+files:
+  - dist/**/*
+  - '!dist/release/**'
+  - assets/**/*
+linux:
+  target: [AppImage, deb]
+  category: Development
+  icon: assets/icon.png
+  executableName: ai-workspace
+  maintainer: AI Workspace <noreply@localhost>
+deb:
+  packageName: ai-workspace
+  artifactName: ai-workspace_${version}_${arch}.${ext}

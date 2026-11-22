@@ -42,6 +42,7 @@ import {
   readSkillDetail,
   type SkillEnvironment,
 } from './skills.js';
+import { serveWebDist } from './static.js';
 import { createWorktrees, type Worktrees } from './worktrees.js';
 
 /** How many sessions one outcomes view checks for a merge, and how soon one is checked again. */
@@ -73,6 +74,8 @@ export interface EngineOptions {
   mail?: MailEngine;
   /** Where skills are read from; the real home directory and environment when omitted. */
   skills?: SkillEnvironment;
+  /** Built web UI folder (apps/web/dist). When it holds a build, the engine serves it. */
+  webDist?: string;
 }
 export function createApp(options: EngineOptions) {
   if (options.supervisorToken !== undefined && !/^[a-f0-9]{64}$/.test(options.supervisorToken))
@@ -141,7 +144,13 @@ export function createApp(options: EngineOptions) {
       return c.json({ error: 'Storage unavailable' }, 503);
     return c.json({ error: 'Internal server error' }, 500);
   });
-  app.notFound((c) => c.json({ error: 'Not found' }, 404));
+  app.notFound(async (c) => {
+    const { webDist } = options;
+    const page = webDist
+      ? await serveWebDist(webDist, c.req.method, new URL(c.req.url).pathname)
+      : null;
+    return page ?? c.json({ error: 'Not found' }, 404);
+  });
   app.get('/health', (c) => c.json({ status: 'ok' as const }));
   app.use('/api/*', async (c, next) => {
     // Check the actual authority, never proxy-supplied Forwarded headers (DNS rebinding).

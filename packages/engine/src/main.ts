@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Store } from '@ai-workspace/db';
 import { serve } from '@hono/node-server';
 import { createAgentHost } from './agent.js';
@@ -63,6 +64,9 @@ const app = createApp({
   orchestrator,
   coordinatorGuidance,
   mail,
+  webDist:
+    process.env.AI_WORKSPACE_WEB_DIST ??
+    fileURLToPath(new URL('../../../apps/web/dist', import.meta.url)),
   origin: process.env.AI_WORKSPACE_ORIGIN ?? `http://127.0.0.1:${port}`,
   allowViteOrigins: process.env.NODE_ENV !== 'production',
 });
