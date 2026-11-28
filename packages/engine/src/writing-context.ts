@@ -5,7 +5,7 @@ import {
   type WritingRunAction,
   type WritingSummary,
 } from '@ai-workspace/shared';
-import type { LibraryEngine } from './library.js';
+import { type LibraryEngine, maskComments, stripComments } from './library.js';
 
 /**
  * Pure helpers for AI drafting: split a chapter into scenes, merge a fic note over its canon note,
@@ -147,7 +147,6 @@ interface Section {
   heading: string;
   text: string;
 }
-const stripComments = (text: string) => text.replace(/<!--[\s\S]*?-->/g, '');
 const sameHeading = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 export function sectionsOf(body: string): Section[] {
@@ -167,12 +166,24 @@ export function sectionsOf(body: string): Section[] {
     .map((section) => ({ heading: section.heading, text: section.text.trim() }))
     .filter((section) => section.heading !== '' || section.text !== '');
 }
+/** Template placeholders (a bare `- Label:`) say nothing, so they are not sent to a model. */
+const EMPTY_FIELD = /^\s*[-*]\s+[^:\n]+:\s*$/;
+const continues = (line: string | undefined) => line !== undefined && /^\s+\S/.test(line);
+/** The lines of a section without empty template fields: a bare label with no value under it. */
+const withoutEmptyFields = (text: string): string =>
+  text
+    .split('\n')
+    .filter(
+      (line, i, lines) =>
+        !(EMPTY_FIELD.test(line) && !line.includes('[[') && !continues(lines[i + 1])),
+    )
+    .join('\n')
+    .trim();
 export const renderSections = (sections: Section[]) =>
   sections
-    .map((section) =>
-      (section.heading ? `## ${section.heading}\n${section.text}` : section.text).trim(),
-    )
-    .filter(Boolean)
+    .map((section) => ({ heading: section.heading, text: withoutEmptyFields(section.text) }))
+    .filter((section) => section.text !== '')
+    .map((section) => (section.heading ? `## ${section.heading}\n${section.text}` : section.text))
     .join('\n\n');
 
 /**
@@ -347,22 +358,12 @@ export function hiddenStateLine(
 export function filterStateLines(content: string, hide: (line: string) => boolean): string {
   let fence: string | null = null;
   let inState = false;
-  let inComment = false;
+  // Comments are not text: a commented-out heading or State line changes nothing.
+  const masked = maskComments(content).split('\n');
   return content
     .split('\n')
-    .filter((line) => {
-      // Comments are not text: a commented-out heading or State line changes nothing.
-      let visible = '';
-      for (let rest = line; rest !== ''; ) {
-        const at = rest.indexOf(inComment ? '-->' : '<!--');
-        if (at < 0) {
-          if (!inComment) visible += rest;
-          break;
-        }
-        if (!inComment) visible += rest.slice(0, at);
-        rest = rest.slice(at + (inComment ? 3 : 4));
-        inComment = !inComment;
-      }
+    .filter((line, n) => {
+      const visible = masked[n] ?? line;
       if (visible.trim() === '') return true;
       const marker = /^\s*(```|~~~)/.exec(visible)?.[1];
       if (marker) fence = fence === null ? marker : fence === marker ? null : fence;

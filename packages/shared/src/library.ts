@@ -33,6 +33,7 @@ export const libraryCreateInput = z
     title: title.optional(),
     ficTitle: title.optional(),
     type: z.enum(['Characters', 'Places', 'Factions', 'Items', 'Lore', 'Timeline']).optional(),
+    template: z.enum(['major', 'minor']).optional(),
   })
   .strict();
 export const libraryDivergeInput = z

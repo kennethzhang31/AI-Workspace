@@ -122,7 +122,7 @@ afterEach(() => {
 describe('export', () => {
   it('turns a chapter into an AO3 fragment without cards, comments or link brackets', async () => {
     const result = await exported({ path: `${FIC}/Chapters/01 Arrival.md`, target: 'ao3' });
-    expect(result.body).not.toMatch(/gist|beats|private|\[\[|status: draft|Valley|Hall/);
+    expect(result.body).not.toMatch(/<!--|-->|gist|beats|private|\[\[|status: draft|Valley|Hall/);
     expect(result.body).toContain(
       '<p>He was <em>very</em> Sasuke Uchiha and <strong>angry</strong>, said Naruto.</p>',
     );
@@ -479,6 +479,9 @@ describe('wiki import helpers', () => {
 
   it('cuts long text with a note and without splitting a surrogate pair', () => {
     const input = { url: 'https://wiki.example/x', fandom: 'N', type: 'Characters' as const };
+    const character = importPrompt({ action: 'import', ...input, type: 'Characters' }, 'x');
+    for (const heading of ['## Summary', '## Voice', '## Wound & Lie', '## Notes'])
+      expect(character).toContain(heading);
     const prompt = importPrompt({ action: 'import', ...input }, `${'a'.repeat(59_999)}😀tail`);
     expect(prompt).toContain('The page text was cut here');
     expect(prompt).not.toMatch(/[\ud800-\udbff]\n/);

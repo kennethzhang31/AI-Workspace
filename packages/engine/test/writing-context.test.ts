@@ -7,11 +7,14 @@ import { createLibraryEngine, type LibraryEngine } from '../src/library.js';
 import {
   assemble,
   beatsBlock,
+  filterStateLines,
   insertParts,
   mergeNote,
   noteForScene,
   parseScenes,
+  renderSections,
   sceneAt,
+  sectionsOf,
 } from '../src/writing-context.js';
 
 let dir: string;
@@ -318,5 +321,29 @@ describe('inserting text', () => {
     const scene = parseScenes(`## S\n${beatsBlock('1. One\ngist: sneaky')}\nBody\n`)[0];
     expect(scene?.card.gist).toBeUndefined();
     expect(scene?.card.beats).toContain('gist: sneaky');
+  });
+});
+
+describe('comments and empty template fields', () => {
+  it('drops bare "- Label:" lines and the sections they leave empty', () => {
+    const body =
+      '## Summary\n<!-- hint -->\n## Voice\n- Never says:\n- Sample lines: "Hm."\n## Arc\n- Want:\n';
+    expect(renderSections(sectionsOf(body))).toBe('## Voice\n- Sample lines: "Hm."');
+  });
+  it('keeps a bare label that has content under it or a link in it', () => {
+    const body =
+      '## Voice\n- Sample lines:\n  - "Hm."\n- Never says:\n  sorry\n- Fear:\n## Relationships\n- [[Sasuke]]:\n';
+    expect(renderSections(sectionsOf(body))).toBe(
+      '## Voice\n- Sample lines:\n  - "Hm."\n- Never says:\n  sorry\n\n## Relationships\n- [[Sasuke]]:',
+    );
+  });
+  it('hides State lines only outside closed comments', () => {
+    const hide = (line: string) => line.includes('lost');
+    const text = '## State\n<!-- ## Other\n- lost x -->\n- lost arm\n- ok\n';
+    expect(filterStateLines(text, hide)).toBe('## State\n<!-- ## Other\n- lost x -->\n- ok\n');
+    // An unclosed comment is plain text, so the line after it is still filtered.
+    expect(filterStateLines('## State\n<!-- open\n- lost arm\n', hide)).toBe(
+      '## State\n<!-- open\n',
+    );
   });
 });

@@ -1,12 +1,11 @@
 import type { WritingImportInput } from '@ai-workspace/shared';
-import { CANON_TYPES, segmentName } from './library.js';
+import { CANON_TYPES, MAJOR_HEADINGS, segmentName } from './library.js';
 
 /** Wiki import: the prompt for a page's text, and the note made from the model's answer. */
 
 const PAGE_CHARS = 60_000;
 const TEMPLATE: Record<keyof typeof CANON_TYPES, string> = {
-  Characters:
-    '## Personality\n(traits, history and relationships stated on the page)\n\n## Voice\n(how they speak, only if the page says)\n\n## State\n(leave empty unless the page clearly states a current fact; then one "- attribute: value" line each)',
+  Characters: `${MAJOR_HEADINGS.map((heading) => `## ${heading}`).join('\n\n')}\n\nFill each section only with what the page states, as short "- label: value" lines or a sentence or two. Leave a section empty when the page does not say. Keep these headings exactly, in this order. Under ## State write one "- attribute: value" line per current fact the page clearly states, otherwise leave it empty.`,
   Places: '## Description',
   Factions: '## Description',
   Items: '## Description',

@@ -67,18 +67,70 @@ export const CANON_TYPES = {
   Lore: 'lore',
   Timeline: 'event',
 } as const;
+/** The Major character template: frontmatter keys, then sections; guidance is in HTML comments. */
+const MAJOR_SECTIONS: [string, string][] = [
+  ['Summary', '<!-- Who they are in this story, in 1–2 lines. -->\n'],
+  [
+    'Appearance',
+    '- Build & features:\n- Clothing style:\n- Distinguishing marks:\n- Mannerisms & body language:\n',
+  ],
+  [
+    'Personality',
+    '- Traits:\n- Strengths:\n- Flaws:\n- Contradictions:\n- Emotional expression (stoic ↔ expressive):\n',
+  ],
+  [
+    'Voice',
+    '- Formality & diction:\n- Speech patterns:\n- Jargon / idioms:\n- Dialect / accent:\n- Never says:\n- Sample lines:\n',
+  ],
+  ['Motivation', '- Want:\n- Need:\n- Fear:\n- Short-term goals:\n- Long-term goals:\n'],
+  ['Wound & Lie', '- Ghost (the past event):\n- Lie (the false belief it created):\n'],
+  ['Conflicts', '- Internal / moral dilemma:\n- External (society, rivals, team):\n'],
+  ['Arc', '<!-- Start state → turning points → end state. -->\n'],
+  [
+    'Relationships',
+    '<!-- One line each, e.g. - [[Name]]: what they are to each other, current status -->\n',
+  ],
+  ['Backstory', ''],
+  ['Worldview', ''],
+  ['Abilities', '<!-- Skills, training, powers — and their limits or costs. Hidden talents. -->\n'],
+  ['Interests', ''],
+  ['Secrets', ''],
+  ['State', ''],
+  ['Notes', ''],
+];
+/** The Major template's section headings, in order. */
+export const MAJOR_HEADINGS = MAJOR_SECTIONS.map(([heading]) => heading);
+const MINOR_SECTIONS: [string, string][] = [
+  ['Summary', '<!-- Who they are in this story, in 1–2 lines. -->\n'],
+  ['Appearance', ''],
+  ['Voice', ''],
+  ['Relationships', '<!-- One line each, e.g. - [[Name]]: what they are to each other -->\n'],
+  ['State', ''],
+];
+const CHARACTER_FRONTMATTER = {
+  major:
+    'type: character\naliases: []\nrole: supporting  # protagonist | antagonist | deuteragonist | supporting | minor\nage: ""\npronouns: ""\noccupation: ""\naffiliation: ""\norigin: ""\n',
+  minor: 'type: character\naliases: []\nrole: minor\n',
+};
 /** The text of a new note of one canon folder's kind; `summary` goes under its first section. */
 export function noteTemplate(
   folder: keyof typeof CANON_TYPES,
-  extra: { canon?: string; summary?: string } = {},
+  extra: { canon?: string; summary?: string; template?: 'major' | 'minor' } = {},
 ): string {
-  const lead = extra.summary?.trim() ? `${extra.summary.trim()}\n` : '';
-  const sections =
-    folder === 'Characters'
-      ? `## Personality\n${lead}\n## Voice\n\n## State\n\n`
-      : `## Description\n${lead}\n`;
+  const summary = extra.summary?.trim();
+  if (folder === 'Characters') {
+    const template = extra.template ?? 'major';
+    const sections = (template === 'minor' ? MINOR_SECTIONS : MAJOR_SECTIONS)
+      .map(
+        ([heading, text]) =>
+          `## ${heading}\n${heading === 'Summary' && summary ? `${summary}\n` : text}`,
+      )
+      .join('\n');
+    return `---\n${CHARACTER_FRONTMATTER[template]}---\n${sections}`;
+  }
+  const lead = summary ? `${summary}\n` : '';
   const order = folder === 'Timeline' ? 'order:\n' : '';
-  return `---\ntype: ${CANON_TYPES[folder]}\n${order}aliases: []\n---\n${sections}`;
+  return `---\ntype: ${CANON_TYPES[folder]}\n${order}aliases: []\n---\n## Description\n${lead}\n`;
 }
 const LINK = /\[\[([^[\]|#\n]+?)(#[^[\]|\n]*)?(\|[^[\]\n]*)?\]\]/g;
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
@@ -103,33 +155,114 @@ function name(value: string, label: string): string {
 
 export const segmentName = name;
 
-/** Applies `fn` to every `[[link]]` outside fenced code blocks and inline code. */
+const FENCE = /^\s*(```|~~~)/;
+/**
+ * The `[start, end)` ranges of closed `<!-- -->` comments (which may span lines). A `<!--` in a
+ * fenced code block or inline code opens nothing, and an unclosed one is plain text.
+ */
+export function commentRanges(text: string): [number, number][] {
+  const ranges: [number, number][] = [];
+  let fence: string | null = null;
+  let skipTo = 0;
+  let pos = 0;
+  for (const line of text.split('\n')) {
+    const start = pos;
+    const end = start + line.length;
+    pos = end + 1;
+    if (skipTo > end) continue;
+    if (start >= skipTo) {
+      const marker = FENCE.exec(line)?.[1];
+      if (marker) fence = fence === null ? marker : fence === marker ? null : fence;
+      if (marker || fence !== null) continue;
+    }
+    const from = Math.max(start, skipTo);
+    const code = [...line.matchAll(/``[^`]*``|`[^`]*`/g)].map(
+      (m) => [start + m.index, start + m.index + m[0].length] as const,
+    );
+    let i = from;
+    while (i < end) {
+      const at = text.indexOf('<!--', i);
+      if (at < 0 || at >= end) break;
+      if (code.some(([a, b]) => at >= a && at < b)) {
+        i = at + 1;
+        continue;
+      }
+      const close = text.indexOf('-->', at + 4);
+      if (close < 0) return ranges;
+      ranges.push([at, close + 3]);
+      skipTo = close + 3;
+      i = skipTo;
+    }
+  }
+  return ranges;
+}
+/** The text with its closed comments removed. */
+export function stripComments(text: string): string {
+  let out = '';
+  let last = 0;
+  for (const [a, b] of commentRanges(text)) {
+    out += text.slice(last, a);
+    last = b;
+  }
+  return out + text.slice(last);
+}
+/** The text with its closed comments blanked to spaces: offsets and line breaks are kept. */
+export function maskComments(text: string): string {
+  let out = '';
+  let last = 0;
+  for (const [a, b] of commentRanges(text)) {
+    out += text.slice(last, a) + text.slice(a, b).replace(/[^\n]/g, ' ');
+    last = b;
+  }
+  return out + text.slice(last);
+}
+
+/** Applies `fn` to every `[[link]]` outside fenced code blocks, inline code and comments. */
 function mapLinks(
   content: string,
   fn: (target: string, heading: string, label: string) => string | null,
 ): string {
+  // Odd pieces are inline code spans, which are left alone.
+  const convert = (text: string) =>
+    text
+      .split(/(``[^`]*``|`[^`]*`)/)
+      .map((piece, index) =>
+        index % 2
+          ? piece
+          : piece.replace(LINK, (whole, target: string, heading = '', label = '') => {
+              const next = fn(target.trim(), heading, label);
+              return next === null ? whole : `[[${next}${heading}${label}]]`;
+            }),
+      )
+      .join('');
+  const ranges = commentRanges(content);
+  const masked = maskComments(content).split('\n');
   let fence: string | null = null;
+  let pos = 0;
+  let first = 0; // ranges before this index end before the current line
   return content
     .split('\n')
-    .map((line) => {
-      const marker = /^\s*(```|~~~)/.exec(line)?.[1];
+    .map((line, n) => {
+      const start = pos;
+      pos += line.length + 1;
+      const marker = FENCE.exec(masked[n] ?? '')?.[1];
       if (marker) {
         fence = fence === null ? marker : fence === marker ? null : fence;
         return line;
       }
       if (fence !== null) return line;
-      // Odd pieces are inline code spans, which are left alone.
-      return line
-        .split(/(``[^`]*``|`[^`]*`)/)
-        .map((piece, index) =>
-          index % 2
-            ? piece
-            : piece.replace(LINK, (whole, target: string, heading = '', label = '') => {
-                const next = fn(target.trim(), heading, label);
-                return next === null ? whole : `[[${next}${heading}${label}]]`;
-              }),
-        )
-        .join('');
+      let out = '';
+      let at = 0;
+      while (first < ranges.length && (ranges[first] as [number, number])[1] <= start) first++;
+      for (let r = first; r < ranges.length; r++) {
+        const [a, b] = ranges[r] as [number, number];
+        if (a >= start + line.length) break;
+        const from = Math.max(a - start, 0);
+        const to = Math.min(b - start, line.length);
+        out += convert(line.slice(at, from)) + line.slice(from, to);
+        at = to;
+      }
+      return out + convert(line.slice(at));
     })
     .join('\n');
 }
@@ -553,7 +686,12 @@ export function createLibraryEngine(options: LibraryOptions) {
     if (data.kind === 'canon-note') {
       const title = name(data.title ?? '', 'title');
       const folder = data.type ?? 'Characters';
-      const path = make(`${fandom}/Canon/${folder}/${title}.md`, noteTemplate(folder));
+      if (data.template && folder !== 'Characters')
+        throw new WorkspaceError(400, 'A template applies only to characters', 'invalid_path');
+      const path = make(
+        `${fandom}/Canon/${folder}/${title}.md`,
+        noteTemplate(folder, { template: data.template }),
+      );
       return { path, created: [path] };
     }
     const fic = ficFolder(fandom, name(data.ficTitle ?? '', 'fic title'));

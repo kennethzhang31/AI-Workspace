@@ -1301,6 +1301,7 @@ function CreateDialog({
   const [fandom, setFandom] = useState('');
   const [title, setTitle] = useState('');
   const [type, setType] = useState<(typeof CANON_FOLDERS)[number]>('Characters');
+  const [template, setTemplate] = useState<'major' | 'minor'>('major');
   const [fic, setFic] = useState('');
   const fandoms = tree.filter((node) => node.kind === 'dir').map((node) => node.name);
   const fics = ficFolders(tree, fandom.trim()).map((folder) => folder.split('/').pop() ?? '');
@@ -1312,7 +1313,7 @@ function CreateDialog({
         ...(kind === 'chapter'
           ? { ficTitle: fic, ...(title.trim() ? { title: title.trim() } : {}) }
           : { title: title.trim() }),
-        ...(kind === 'canon-note' ? { type } : {}),
+        ...(kind === 'canon-note' ? { type, ...(type === 'Characters' ? { template } : {}) } : {}),
       }),
     onSuccess: (result) => onCreated(result.path),
   });
@@ -1362,6 +1363,19 @@ function CreateDialog({
                   <option key={folder}>{folder}</option>
                 ))}
               </select>
+              {type === 'Characters' && (
+                <>
+                  <label htmlFor="create-template">Template</label>
+                  <select
+                    id="create-template"
+                    value={template}
+                    onChange={(event) => setTemplate(event.target.value as typeof template)}
+                  >
+                    <option value="major">Major (full profile)</option>
+                    <option value="minor">Minor (short)</option>
+                  </select>
+                </>
+              )}
             </>
           )}
           {kind === 'chapter' && (
