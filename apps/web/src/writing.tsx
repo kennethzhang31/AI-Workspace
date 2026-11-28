@@ -1,4 +1,9 @@
-import type { LibraryNote, LibraryTreeNode } from '@ai-workspace/shared';
+import type {
+  LibraryNote,
+  LibraryTreeNode,
+  WritingChoice,
+  WritingConfig,
+} from '@ai-workspace/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ChevronRight,
@@ -10,18 +15,37 @@ import {
   Plus,
   Search,
 } from 'lucide-react';
-import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type FormEvent,
+  type MutableRefObject,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { createPortal } from 'react-dom';
 import { ApiError, type createApi } from './api';
 import { Button } from './button';
 import { DirectoryField } from './directory-field';
 import { Modal } from './modal';
-import { WritingEditor } from './writing-editor';
+import {
+  AiBar,
+  AiPanel,
+  type AiRun,
+  AiSettingsDialog,
+  RunBackendPicker,
+  useAiConfig,
+  useWritingAi,
+} from './writing-ai';
+import { WritingEditor, type WritingEditorHandle } from './writing-editor';
 import { ficFolders, matchNotes, type NoteRef, noteRefs } from './writing-links';
 import { createSaveQueue, type SaveState, saveAsCopy } from './writing-save';
 import './writing.css';
 
 type Api = ReturnType<typeof createApi>;
 
+const CHAPTER = /(^|\/)Chapters\/[^/]+\.md$/;
 const errorText = (error: unknown) => (error instanceof Error ? error.message : 'Request failed');
 const SAVE_LABEL: Record<SaveState, string> = {
   saved: 'Saved',
@@ -111,6 +135,11 @@ function Workspace({ api, root }: { api: Api; root: string }) {
   const [save, setSave] = useState<SaveState>('saved');
   const [notice, setNotice] = useState('');
   const [reload, setReload] = useState(0);
+  const [aiHost, setAiHost] = useState<HTMLElement | null>(null);
+  const [aiSettings, setAiSettings] = useState(false);
+  const aiCommands = useRef<((run: AiRun) => void) | null>(null);
+  const aiConfig = useAiConfig(api);
+  const chapter = path !== null && CHAPTER.test(path);
   const tree = useQuery({ queryKey: ['library', 'tree'], queryFn: () => api.library.tree() });
   const notes = useMemo(() => noteRefs(tree.data ?? []), [tree.data]);
   const refresh = () => void client.invalidateQueries({ queryKey: ['library'] });
@@ -224,6 +253,10 @@ function Workspace({ api, root }: { api: Api; root: string }) {
             onOpen={open}
             onNotice={setNotice}
             onSave={setSave}
+            aiHost={aiHost}
+            aiCommands={aiCommands}
+            onAiStart={() => setRight(true)}
+            onAiSettings={() => setAiSettings(true)}
           />
         ) : (
           <p className="muted writing-empty">
@@ -233,6 +266,12 @@ function Workspace({ api, root }: { api: Api; root: string }) {
       </main>
       {showRight && path && (
         <aside className="writing-right" aria-label="Note details">
+          {chapter && (
+            <section>
+              <h2>AI</h2>
+              <div ref={setAiHost} />
+            </section>
+          )}
           <Details
             api={api}
             path={path}
@@ -245,9 +284,11 @@ function Workspace({ api, root }: { api: Api; root: string }) {
           />
         </aside>
       )}
+      <AiSettingsDialog api={api} open={aiSettings} onClose={() => setAiSettings(false)} />
       <Palette
         open={palette}
         notes={notes}
+        ai={chapter ? { run: aiCommands, config: aiConfig.data } : null}
         onClose={() => setPalette(false)}
         onOpen={(next) => {
           setPalette(false);
@@ -410,6 +451,14 @@ const isConflict = (error: unknown) =>
   error instanceof ApiError && (error.code === 'conflict' || error.status === 404);
 const isTaken = (error: unknown) => error instanceof ApiError && error.code === 'exists';
 
+/** What the editor needs from the page to show the AI panel and take its commands. */
+type AiHooks = {
+  aiHost: HTMLElement | null;
+  aiCommands: MutableRefObject<((run: AiRun) => void) | null>;
+  onAiStart: () => void;
+  onAiSettings: () => void;
+};
+
 function NoteEditor({
   api,
   path,
@@ -417,6 +466,7 @@ function NoteEditor({
   onOpen,
   onNotice,
   onSave,
+  ...ai
 }: {
   api: Api;
   path: string;
@@ -424,7 +474,7 @@ function NoteEditor({
   onOpen: (path: string) => void;
   onNotice: (text: string) => void;
   onSave: (state: SaveState) => void;
-}) {
+} & AiHooks) {
   const note = useQuery(noteQuery(api, path));
   const [nonce, setNonce] = useState(0);
   if (note.isPending) return <p className="muted">Loading…</p>;
@@ -444,6 +494,7 @@ function NoteEditor({
       onOpen={onOpen}
       onNotice={onNotice}
       onSave={onSave}
+      {...ai}
       onReload={async () => {
         await note.refetch();
         setNonce((value) => value + 1);
@@ -461,6 +512,10 @@ function EditorHost({
   onNotice,
   onSave,
   onReload,
+  aiHost,
+  aiCommands,
+  onAiStart,
+  onAiSettings,
 }: {
   api: Api;
   path: string;
@@ -470,8 +525,11 @@ function EditorHost({
   onNotice: (text: string) => void;
   onSave: (state: SaveState) => void;
   onReload: () => Promise<void>;
-}) {
+} & AiHooks) {
   const client = useQueryClient();
+  const editor = useRef<WritingEditorHandle | null>(null);
+  const isChapter = CHAPTER.test(path);
+  const aiConfig = useAiConfig(api);
   const [initial] = useState(note.content);
   const [state, setState] = useState<SaveState>('saved');
   const [message, setMessage] = useState('');
@@ -570,6 +628,26 @@ function EditorHost({
     };
   }, [client, copyOf, path]);
 
+  const ai = useWritingAi({
+    api,
+    path,
+    queue,
+    editor,
+    onStarted: onAiStart,
+    onApplied: async () => {
+      await onReload();
+      onNotice('Applied the draft. Undo it from History if you change your mind.');
+    },
+  });
+  useEffect(() => {
+    if (!isChapter) return;
+    aiCommands.current = ai.run;
+    return () => {
+      aiCommands.current = null;
+    };
+  }, [ai.run, aiCommands, isChapter]);
+  const panel = <AiPanel ai={ai} config={aiConfig.data} />;
+
   const preview = useCallback(
     async (target: string) => {
       const found = await client.fetchQuery({
@@ -630,7 +708,13 @@ function EditorHost({
           {message}
         </p>
       )}
+      {isChapter && <AiBar ai={ai} config={aiConfig.data} onSettings={onAiSettings} />}
+      {isChapter && (aiHost ? createPortal(panel, aiHost) : panel)}
       <WritingEditor
+        handle={editor}
+        onGhostAccept={() => void ai.accept(ai.proposal?.output.trim() ?? '')}
+        onGhostDiscard={ai.discard}
+        onContinue={() => void ai.run({ action: 'continue' })}
         initial={initial}
         notes={notes}
         onChange={(text) => queue.current?.edit(text)}
@@ -797,18 +881,33 @@ function Details({
 function Palette({
   open,
   notes,
+  ai,
   onClose,
   onOpen,
 }: {
   open: boolean;
   notes: NoteRef[];
+  /** The open chapter's AI commands, when a chapter is open. */
+  ai: {
+    run: MutableRefObject<((run: AiRun) => void) | null>;
+    config: WritingConfig | undefined;
+  } | null;
   onClose: () => void;
   onOpen: (path: string) => void;
 }) {
   const [query, setQuery] = useState('');
+  const [instruction, setInstruction] = useState('');
+  const [override, setOverride] = useState<WritingChoice | null>(null);
   useEffect(() => {
-    if (open) setQuery('');
+    if (open) {
+      setQuery('');
+      setInstruction('');
+    }
   }, [open]);
+  const start = (run: AiRun) => {
+    onClose();
+    ai?.run.current?.({ ...run, ...(override ? { backend: override } : {}) });
+  };
   const matches = matchNotes(notes, query, 12);
   return (
     <Modal title="Open note" id="writing-palette" open={open} pending={false} onClose={onClose}>
@@ -837,6 +936,40 @@ function Palette({
           ))}
         </ul>
       </form>
+      {ai && (
+        <fieldset className="writing-ai-palette">
+          <legend>AI on this scene</legend>
+          <div className="writing-actions">
+            <Button variant="secondary" onClick={() => start({ action: 'draft', mode: 'beats' })}>
+              Draft beats
+            </Button>
+            <Button variant="secondary" onClick={() => start({ action: 'draft', mode: 'prose' })}>
+              Draft prose
+            </Button>
+            <Button variant="secondary" onClick={() => start({ action: 'continue' })}>
+              Continue
+            </Button>
+            <Button variant="secondary" onClick={() => start({ action: 'improve' })}>
+              Improve
+            </Button>
+          </div>
+          <label htmlFor="palette-rewrite">Rewrite the selection as…</label>
+          <input
+            id="palette-rewrite"
+            value={instruction}
+            onChange={(event) => setInstruction(event.target.value)}
+            maxLength={2000}
+          />
+          <Button
+            variant="secondary"
+            disabled={!instruction.trim()}
+            onClick={() => start({ action: 'rewrite', instruction: instruction.trim() })}
+          >
+            Rewrite
+          </Button>
+          <RunBackendPicker config={ai.config} value={override} onChange={setOverride} />
+        </fieldset>
+      )}
     </Modal>
   );
 }

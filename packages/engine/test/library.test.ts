@@ -60,6 +60,22 @@ describe('path confinement', () => {
   });
 });
 
+describe('proposal storage', () => {
+  const id = '00000000-0000-4000-8000-000000000001';
+  it('keeps the newest files and refuses an unsafe .studio folder', () => {
+    for (let n = 1; n <= 4; n++)
+      lib.proposals.write(`00000000-0000-4000-8000-00000000000${n}`, `{"n":${n}}`, 3);
+    expect(lib.proposals.ids()).toHaveLength(3);
+    expect(lib.proposals.read(id)).toBeNull();
+    expect(code(() => lib.proposals.read('../x'))).toBe(400);
+    rmSync(join(dir, '.studio'), { recursive: true, force: true });
+    const outside = mkdtempSync(join(tmpdir(), 'outside-'));
+    symlinkSync(outside, join(dir, '.studio'));
+    expect(code(() => lib.proposals.write(id, '{}', 3))).toBe(403);
+    rmSync(outside, { recursive: true, force: true });
+  });
+});
+
 describe('writing and history', () => {
   it('creates, conflicts, snapshots and restores', () => {
     const first = lib.write({ path: 'A/Note.md', content: 'one', baseVersion: null });

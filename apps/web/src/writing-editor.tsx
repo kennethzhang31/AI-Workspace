@@ -2,7 +2,7 @@ import { autocompletion, type CompletionContext } from '@codemirror/autocomplete
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 import { markdown } from '@codemirror/lang-markdown';
 import { syntaxHighlighting } from '@codemirror/language';
-import { EditorState } from '@codemirror/state';
+import { EditorState, Prec, StateEffect, StateField } from '@codemirror/state';
 import {
   Decoration,
   type DecorationSet,
@@ -11,9 +11,10 @@ import {
   keymap,
   ViewPlugin,
   type ViewUpdate,
+  WidgetType,
 } from '@codemirror/view';
 import { classHighlighter } from '@lezer/highlight';
-import { useEffect, useRef } from 'react';
+import { type RefObject, useEffect, useRef } from 'react';
 import {
   findLinks,
   linkAt,
@@ -47,7 +48,56 @@ const wikilinks = ViewPlugin.fromClass(
   { decorations: (plugin) => plugin.decorations },
 );
 
+/** Text an AI draft would add at the cursor, shown dimmed until it is accepted or dropped. */
+type Ghost = { pos: number; text: string } | null;
+const setGhost = StateEffect.define<Ghost>();
+class GhostWidget extends WidgetType {
+  constructor(readonly text: string) {
+    super();
+  }
+  eq(other: GhostWidget) {
+    return other.text === this.text;
+  }
+  toDOM() {
+    const span = document.createElement('span');
+    span.className = 'cm-ghost';
+    span.textContent = this.text;
+    return span;
+  }
+}
+const ghostField = StateField.define<Ghost>({
+  create: () => null,
+  // Any edit drops the ghost: it was written for the text as it stood.
+  update(value, transaction) {
+    for (const effect of transaction.effects) if (effect.is(setGhost)) return effect.value;
+    return transaction.docChanged ? null : value;
+  },
+  provide: (field) => [
+    // Nothing can be typed while a draft is waiting at the cursor; it was written for this text.
+    EditorState.readOnly.from(field, (ghost) => ghost !== null),
+    EditorView.decorations.from(field, (ghost) =>
+      ghost
+        ? Decoration.set([
+            Decoration.widget({ widget: new GhostWidget(ghost.text), side: 1 }).range(ghost.pos),
+          ])
+        : Decoration.none,
+    ),
+  ],
+});
+
+/** What the page can ask of the editor. */
+export type WritingEditorHandle = {
+  /** The main selection; `head` is the cursor. */
+  selection: () => { from: number; to: number; head: number };
+  setGhost: (text: string | null, pos?: number) => void;
+};
+
 export type WritingEditorProps = {
+  /** Filled while the editor is mounted. */
+  handle?: RefObject<WritingEditorHandle | null>;
+  onGhostAccept?: () => void;
+  onGhostDiscard?: () => void;
+  onContinue?: () => void;
   /** The text loaded into the editor; remount (change `key`) to load other text. */
   initial: string;
   notes: NoteRef[];
@@ -99,6 +149,34 @@ export function WritingEditor(props: WritingEditorProps) {
         doc: latest.current.initial,
         extensions: [
           history(),
+          ghostField,
+          Prec.highest(
+            keymap.of([
+              {
+                key: 'Tab',
+                run: (editor) => {
+                  if (!editor.state.field(ghostField)) return false;
+                  latest.current.onGhostAccept?.();
+                  return true;
+                },
+              },
+              {
+                key: 'Escape',
+                run: (editor) => {
+                  if (!editor.state.field(ghostField)) return false;
+                  latest.current.onGhostDiscard?.();
+                  return true;
+                },
+              },
+              {
+                key: 'Mod-Enter',
+                run: () => {
+                  latest.current.onContinue?.();
+                  return true;
+                },
+              },
+            ]),
+          ),
           keymap.of([...defaultKeymap, ...historyKeymap]),
           markdown(),
           syntaxHighlighting(classHighlighter),
@@ -139,7 +217,29 @@ export function WritingEditor(props: WritingEditorProps) {
         ],
       }),
     });
-    return () => view.destroy();
+    const handle = latest.current.handle;
+    if (handle)
+      handle.current = {
+        selection: () => {
+          const { from, to, head } = view.state.selection.main;
+          return { from, to, head };
+        },
+        setGhost: (text, pos) =>
+          view.dispatch({
+            effects: setGhost.of(
+              text
+                ? {
+                    pos: Math.min(pos ?? view.state.selection.main.head, view.state.doc.length),
+                    text,
+                  }
+                : null,
+            ),
+          }),
+      };
+    return () => {
+      if (handle) handle.current = null;
+      view.destroy();
+    };
   }, []);
   return <div className="writing-editor" ref={host} />;
 }

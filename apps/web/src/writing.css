@@ -273,6 +273,126 @@
   font-style: normal;
 }
 
+/* AI drafting: the buttons above the editor, the proposal card, the paragraph review. */
+.writing-ai-bar {
+  margin-bottom: 12px;
+}
+.writing-ai-bar .writing-actions {
+  flex-wrap: wrap;
+}
+.writing-ai-rewrite {
+  display: grid;
+  gap: 6px;
+  max-width: 28rem;
+  margin-top: 8px;
+}
+.writing-ai-panel {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+}
+.writing-ai-panel p {
+  margin: 0;
+}
+.writing-ai-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: baseline;
+}
+.writing-ai-output {
+  margin: 0;
+  max-height: 24rem;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  font:
+    14px / 1.6 "Source Serif 4 Variable",
+    Georgia,
+    serif;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.writing-ai-retry {
+  display: grid;
+  gap: 6px;
+}
+.writing-ai-sees summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.writing-ai-sees ul {
+  margin: 6px 0 0;
+  padding-left: 16px;
+}
+.writing-ai-sees h3 {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.writing-ai-sources {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.writing-diff {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+  max-height: 28rem;
+  overflow: auto;
+}
+.writing-diff-text {
+  font:
+    14px / 1.6 "Source Serif 4 Variable",
+    Georgia,
+    serif;
+  overflow-wrap: anywhere;
+}
+.writing-diff-choice {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 6px;
+  border-radius: var(--radius-small);
+  background: var(--fill);
+}
+.writing-diff-choice input {
+  margin-top: 6px;
+}
+.writing-diff ins {
+  background: var(--success-surface);
+  color: var(--success);
+  text-decoration: none;
+}
+.writing-diff del {
+  background: var(--danger-surface);
+  color: var(--danger);
+}
+.writing-ai-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 4px 8px;
+  margin-bottom: 8px;
+}
+.writing-ai-group label:first-child {
+  grid-column: 1 / -1;
+}
+.writing-ai-palette {
+  display: grid;
+  gap: 6px;
+  margin-top: 12px;
+}
+.writing-editor .cm-ghost {
+  color: var(--muted);
+  white-space: pre-wrap;
+  font-style: italic;
+}
+
 @media (max-width: 900px) {
   .writing-view.with-left,
   .writing-view.with-right,

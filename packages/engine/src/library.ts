@@ -436,19 +436,22 @@ export function createLibraryEngine(options: LibraryOptions) {
    * The history folder of a note, checked folder by folder so that no symlink is followed.
    * Returns null when it does not exist and `create` is false.
    */
-  function historyDir(path: string, create: boolean): string | null {
-    locate(path);
+  function studioDir(parts: string[], create: boolean): string | null {
     let dir = root();
-    for (const part of ['.studio', 'history', ...path.split('/')]) {
+    for (const part of ['.studio', ...parts]) {
       dir = join(dir, part);
       const stat = lstatOrNull(dir);
       if (!stat) {
         if (!create) return null;
         mkdirSync(dir, { mode: 0o700 });
       } else if (stat.isSymbolicLink() || !stat.isDirectory())
-        throw new WorkspaceError(403, 'History folder is not safe to use', 'invalid_path');
+        throw new WorkspaceError(403, 'The .studio folder is not safe to use', 'invalid_path');
     }
     return dir;
+  }
+  function historyDir(path: string, create: boolean): string | null {
+    locate(path);
+    return studioDir(['history', ...path.split('/')], create);
   }
   const regularFile = (abs: string) => lstatOrNull(abs)?.isFile() === true;
   function snapshotIds(dir: string): string[] {
@@ -642,6 +645,26 @@ export function createLibraryEngine(options: LibraryOptions) {
     return { path: to, updated: updated.sort(collator.compare) };
   }
 
+  // --- helpers for AI drafting -----------------------------------------------------------------
+  const PROPOSAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  function proposalFile(id: string, create: boolean): string | null {
+    if (!PROPOSAL_ID.test(id)) throw bad('Invalid proposal id');
+    const dir = studioDir(['proposals'], create);
+    return dir ? join(dir, `${id}.json`) : null;
+  }
+  /** The fandoms a fic draws canon from: its Fic.md list, plus its own folder's fandom. */
+  function ficFandoms(fic: string): string[] {
+    const listed = entries.get(`${fic}/Fic.md`)?.frontmatter.fandoms;
+    const names = new Set(
+      Array.isArray(listed)
+        ? listed.filter((item): item is string => typeof item === 'string')
+        : [],
+    );
+    const first = fic.split('/')[0];
+    if (first && first !== 'Crossovers') names.add(first);
+    return [...names];
+  }
+
   return {
     config(): LibraryConfig {
       return { root: store.libraryRoot(), available: rootReal !== null };
@@ -721,12 +744,13 @@ export function createLibraryEngine(options: LibraryOptions) {
     },
     write,
     rename,
-    search(query: string): LibrarySearchHit[] {
+    search(query: string, scope?: (path: string) => boolean): LibrarySearchHit[] {
       root();
       const needle = query.trim().toLowerCase();
       if (!needle) return [];
       const hits: { rank: number; hit: LibrarySearchHit }[] = [];
       for (const entry of entries.values()) {
+        if (scope && !scope(entry.path)) continue;
         const named =
           entry.title.toLowerCase().includes(needle) ||
           entry.aliases.some((alias) => alias.toLowerCase().includes(needle));
@@ -775,6 +799,89 @@ export function createLibraryEngine(options: LibraryOptions) {
     },
     create,
     diverge,
+    /** The indexed note at `path`, without reading the file; null when there is none. */
+    indexed(path: string) {
+      root();
+      const entry = entries.get(path);
+      return entry
+        ? {
+            path: entry.path,
+            title: entry.title,
+            frontmatter: entry.frontmatter,
+            body: entry.body,
+            links: entry.links,
+          }
+        : null;
+    },
+    /** Paths of the notes under a folder, sorted by name. */
+    list(folder: string): string[] {
+      root();
+      const prefix = `${folder.replace(/\/+$/, '')}/`;
+      return [...entries.keys()].filter((path) => path.startsWith(prefix)).sort(collator.compare);
+    },
+    backlinks(path: string) {
+      root();
+      return backlinksOf(path);
+    },
+    /** The fic folder a note belongs to (`Fandom/Fics/Title` or `Crossovers/Title`), if any. */
+    ficOf(path: string): string | null {
+      return context(path).fic;
+    },
+    ficFandoms(fic: string): string[] {
+      root();
+      return ficFandoms(fic);
+    },
+    /** Saved AI proposals live in `.studio/proposals`, one JSON file each, newest 200 kept. */
+    proposals: {
+      write(id: string, json: string, keep: number) {
+        const file = proposalFile(id, true) as string;
+        const existing = lstatOrNull(file);
+        if (existing && (!existing.isFile() || existing.isSymbolicLink()))
+          throw new WorkspaceError(403, 'The .studio folder is not safe to use', 'invalid_path');
+        const temp = join(dirname(file), `.${randomBytes(6).toString('hex')}.tmp`);
+        try {
+          writeFileSync(temp, json, { flag: 'wx', mode: 0o600 });
+          renameSync(temp, file);
+        } catch (error) {
+          try {
+            unlinkSync(temp);
+          } catch {
+            // Nothing to clean up.
+          }
+          throw error;
+        }
+        const dir = dirname(file);
+        const all = readdirSync(dir)
+          .filter((name) => name.endsWith('.json') && PROPOSAL_ID.test(name.slice(0, -5)))
+          .map((name) => ({ name, at: lstatOrNull(join(dir, name))?.mtimeMs ?? 0 }))
+          .sort((a, b) => b.at - a.at || (a.name < b.name ? 1 : -1));
+        for (const old of all.slice(keep)) {
+          try {
+            unlinkSync(join(dir, old.name));
+          } catch {
+            // Already gone.
+          }
+        }
+      },
+      read(id: string): string | null {
+        const file = proposalFile(id, false);
+        if (!file || !regularFile(file)) return null;
+        return readFileSync(file, 'utf8');
+      },
+      ids(): string[] {
+        const dir = studioDir(['proposals'], false);
+        if (!dir) return [];
+        return readdirSync(dir)
+          .filter((name) => name.endsWith('.json') && PROPOSAL_ID.test(name.slice(0, -5)))
+          .filter((name) => regularFile(join(dir, name)))
+          .map((name) => ({
+            id: name.slice(0, -5),
+            at: lstatOrNull(join(dir, name))?.mtimeMs ?? 0,
+          }))
+          .sort((a, b) => b.at - a.at)
+          .map((item) => item.id);
+      },
+    },
     /** Stops watching; call on shutdown. */
     close: stopWatching,
   };

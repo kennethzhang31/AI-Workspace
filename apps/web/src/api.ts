@@ -48,6 +48,11 @@ import type {
   SkillSelectionInput,
   TaskOverlap,
   WorkspaceState,
+  WritingConfig,
+  WritingEvent,
+  WritingProposal,
+  WritingRunInput,
+  WritingSettings,
 } from '@ai-workspace/shared';
 import {
   CHAT_LIMITS,
@@ -447,6 +452,67 @@ export function createApi() {
       }) => request<{ path: string; created: string[] }>('library/create', value),
       diverge: (canonPath: string, ficPath: string) =>
         request<{ path: string }>('library/diverge', { canonPath, ficPath }),
+      ai: {
+        config: () => request<WritingConfig>('library/ai/config'),
+        saveSettings: (settings: WritingSettings) =>
+          request<WritingSettings>('library/ai/settings', settings),
+        proposals: (path: string) =>
+          request<{ proposals: WritingProposal[] }>(
+            `library/ai/proposals?${new URLSearchParams({ path })}`,
+          ).then((r) => r.proposals),
+        stop: (proposalId: string) => request('library/ai/stop', { proposalId }),
+        discard: (proposalId: string) => request('library/ai/discard', { proposalId }),
+        accept: (proposalId: string, text: string, baseVersion: string) =>
+          request<{ version: string; content: string }>('library/ai/accept', {
+            proposalId,
+            text,
+            baseVersion,
+          }),
+        /** Streams one run. Resolves when the stream ends; `receive` sees every event. */
+        async run(
+          input: WritingRunInput,
+          signal: AbortSignal,
+          receive: (event: WritingEvent) => void,
+        ) {
+          const response = await fetch('/api/v1/library/ai/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(input),
+            signal,
+            credentials: 'omit',
+            cache: 'no-store',
+            redirect: 'error',
+            referrerPolicy: 'no-referrer',
+          });
+          if (!response.ok || !response.body) {
+            let message = 'The draft request was rejected';
+            let code: string | undefined;
+            try {
+              const body = (await response.json()) as {
+                error?: string;
+                message?: string;
+                code?: string;
+              };
+              message = body.error ?? body.message ?? message;
+              code = body.code;
+            } catch {
+              // Keep the generic message.
+            }
+            throw new ApiError(response.status, message, code);
+          }
+          if (!response.headers.get('content-type')?.startsWith('text/event-stream'))
+            throw new Error('Invalid draft stream');
+          let terminal = false;
+          for await (const frame of readSSE(response.body, CHAT_LIMITS.streamFrameBytes, signal)) {
+            const event = JSON.parse(frame.data) as WritingEvent;
+            if (frame.event !== event.event || terminal) throw new Error('Invalid draft stream');
+            if (event.event === 'proposal.completed' || event.event === 'proposal.failed')
+              terminal = true;
+            receive(event);
+          }
+          if (!terminal) throw new Error('The draft stream ended early');
+        },
+      },
     },
     mail: {
       config: (signal?: AbortSignal) => request<MailConfig>('mail/config', undefined, signal),
