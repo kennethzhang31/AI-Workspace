@@ -37,7 +37,15 @@ import {
   readSummary,
 } from './writing-context.js';
 import { applyExtractOps, parseCheck, parseExtract } from './writing-continuity.js';
-import { IMPORT_SYSTEM, importPrompt, parseImport } from './writing-import.js';
+import {
+  fetchProblem,
+  IMPORT_SYSTEM,
+  importPrompt,
+  parseImport,
+  wikiApiUrl,
+  wikitextFromApi,
+  wikitextToText,
+} from './writing-import.js';
 import { vaultTools } from './writing-tools.js';
 
 export interface WritingAiOptions {
@@ -234,13 +242,28 @@ export function createWritingAi(options: WritingAiOptions) {
         ]);
         try {
           await emit({ event: 'proposal.started', proposal: { ...proposal } });
-          let page: string;
-          try {
-            page = await webFetch(request.url, options.fetchDeps ?? {}, signal);
-          } catch (error) {
-            if (signal.aborted) throw error;
-            throw new Error(error instanceof ToolError ? error.message : 'Fetch failed');
-          }
+          let page = '';
+          const deps = options.fetchDeps ?? {};
+          // A MediaWiki page is read through its API: the HTML is often blocked for bots.
+          const api = wikiApiUrl(request.url);
+          if (api)
+            try {
+              const wikitext = wikitextFromApi(await webFetch(api, deps, signal));
+              if (wikitext) page = wikitextToText(wikitext);
+            } catch (error) {
+              if (signal.aborted) throw error;
+            }
+          if (!page.trim())
+            try {
+              page = await webFetch(request.url, deps, signal);
+            } catch (error) {
+              if (signal.aborted) throw error;
+              throw new Error(
+                error instanceof ToolError
+                  ? fetchProblem(error.message, api !== null)
+                  : 'Fetch failed',
+              );
+            }
           if (!page.trim()) throw new Error('The page has no readable text');
           const section = proposal.context[0];
           if (section) section.chars = page.length;
