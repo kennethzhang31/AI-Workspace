@@ -21,6 +21,7 @@ export const libraryWriteInput = z
   })
   .strict();
 export const libraryRenameInput = z.object({ from: libraryPath, to: libraryPath }).strict();
+export const libraryDeleteInput = z.object({ path: libraryPath }).strict();
 export const libraryRestoreInput = z
   .object({ path: libraryPath, id: z.string().min(1).max(100), baseVersion: z.string().max(128) })
   .strict();

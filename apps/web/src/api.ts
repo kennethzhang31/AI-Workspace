@@ -438,6 +438,7 @@ export function createApi() {
         request<{ version: string }>('library/note', { path, content, baseVersion }),
       rename: (from: string, to: string) =>
         request<{ path: string; updated: string[] }>('library/rename', { from, to }),
+      remove: (path: string) => request<{ path: string }>('library/delete', { path }),
       search: (q: string) =>
         request<{ hits: LibrarySearchHit[] }>(`library/search?${new URLSearchParams({ q })}`).then(
           (r) => r.hits,

@@ -479,6 +479,7 @@ export function createApp(options: EngineOptions) {
   app.get('/api/v1/library/note', (c) => c.json(writing.read(c.req.query('path') ?? '')));
   app.post('/api/v1/library/note', (c) => c.json(writing.write(input(c))));
   app.post('/api/v1/library/rename', (c) => c.json(writing.rename(input(c))));
+  app.post('/api/v1/library/delete', (c) => c.json(writing.remove(input(c))));
   app.get('/api/v1/library/search', (c) =>
     c.json({ hits: writing.search(c.req.query('q') ?? '') }),
   );

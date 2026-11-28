@@ -29,6 +29,7 @@ import {
   type LibrarySearchHit,
   type LibraryTreeNode,
   libraryCreateInput,
+  libraryDeleteInput,
   libraryDivergeInput,
   libraryRenameInput,
   libraryRestoreInput,
@@ -668,6 +669,26 @@ export function createLibraryEngine(options: LibraryOptions) {
     return { path: to, updated: updated.sort(collator.compare) };
   }
 
+  // --- delete --------------------------------------------------------------------------------
+  /** Deletes a note. Its content is kept as a last history snapshot, so it can be recovered. */
+  function remove(input: unknown): { path: string } {
+    const { path } = libraryDeleteInput.parse(input);
+    const file = locate(path);
+    const stat = lstatOrNull(file);
+    if (!stat) throw new WorkspaceError(404, 'Note not found');
+    if (!stat.isFile() || stat.isSymbolicLink()) throw bad('Not a regular note');
+    snapshot(path, readNoteFile(path));
+    unlinkSync(file);
+    try {
+      const summary = summaryFile(path, false);
+      if (summary && regularFile(summary)) unlinkSync(summary);
+    } catch {
+      // A leftover summary is ignored once its chapter is gone.
+    }
+    entries.delete(path);
+    return { path };
+  }
+
   // --- helpers for AI drafting -----------------------------------------------------------------
   const PROPOSAL_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   function proposalFile(id: string, create: boolean): string | null {
@@ -773,6 +794,7 @@ export function createLibraryEngine(options: LibraryOptions) {
     },
     write,
     rename,
+    remove,
     search(
       query: string,
       scope?: (path: string) => boolean,

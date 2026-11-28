@@ -193,6 +193,24 @@ describe('rename', () => {
   });
 });
 
+describe('delete', () => {
+  it('removes the note, keeps a history snapshot, and refuses missing notes', () => {
+    put('W/Canon/Characters/Gone.md', 'last words');
+    put('W/Fics/F/Chapters/01.md', 'see [[Gone]]');
+    lib.setRoot({ root: dir });
+    expect(lib.remove({ path: 'W/Canon/Characters/Gone.md' })).toEqual({
+      path: 'W/Canon/Characters/Gone.md',
+    });
+    expect(code(() => lib.read('W/Canon/Characters/Gone.md'))).toBe(404);
+    expect(lib.read('W/Fics/F/Chapters/01.md').outgoing).not.toContain(
+      'W/Canon/Characters/Gone.md',
+    );
+    expect(lib.history('W/Canon/Characters/Gone.md')).toHaveLength(1);
+    expect(code(() => lib.remove({ path: 'W/Canon/Characters/Gone.md' }))).toBe(404);
+    expect(code(() => lib.remove({ path: '../x.md' }))).toBe(400);
+  });
+});
+
 describe('review fixes', () => {
   const reload = () => lib.setRoot({ root: dir });
   it('rename leaves links to a same-named note in another fandom alone', () => {

@@ -137,6 +137,7 @@ function Workspace({ api, root }: { api: Api; root: string }) {
   const [palette, setPalette] = useState(false);
   const [creating, setCreating] = useState(false);
   const [renaming, setRenaming] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [save, setSave] = useState<SaveState>('saved');
   const [notice, setNotice] = useState('');
   const [reload, setReload] = useState(0);
@@ -351,6 +352,7 @@ function Workspace({ api, root }: { api: Api; root: string }) {
             save={save}
             onOpen={open}
             onRename={() => setRenaming(true)}
+            onDelete={() => setDeleting(true)}
             onRestored={() => setReload((value) => value + 1)}
             onNotice={setNotice}
             onSummarize={() => aiCommands.current?.({ action: 'summarize', scope: 'chapter' })}
@@ -432,6 +434,20 @@ function Workspace({ api, root }: { api: Api; root: string }) {
                 ? `Renamed. Updated links in ${updated.length} ${updated.length === 1 ? 'note' : 'notes'}.`
                 : 'Renamed.',
             );
+          }}
+        />
+      )}
+      {path && (
+        <DeleteDialog
+          api={api}
+          open={deleting}
+          path={path}
+          onClose={() => setDeleting(false)}
+          onDeleted={() => {
+            setDeleting(false);
+            setPath(null);
+            refresh();
+            setNotice('Deleted. Its last version is kept in the note history folder.');
           }}
         />
       )}
@@ -867,6 +883,7 @@ function Details({
   save,
   onOpen,
   onRename,
+  onDelete,
   onRestored,
   onNotice,
   onSummarize,
@@ -878,6 +895,7 @@ function Details({
   save: SaveState;
   onOpen: (path: string) => void;
   onRename: () => void;
+  onDelete: () => void;
   onRestored: () => void;
   onNotice: (text: string) => void;
   onSummarize: () => void;
@@ -915,6 +933,9 @@ function Details({
         <div className="writing-actions">
           <Button variant="secondary" disabled={!idle} onClick={onRename}>
             Rename
+          </Button>
+          <Button variant="danger" disabled={!idle} onClick={onDelete}>
+            Delete
           </Button>
         </div>
         {note.data && Object.keys(note.data.frontmatter).length > 0 && (
@@ -1441,6 +1462,64 @@ function RenameDialog({
           </p>
         )}
       </form>
+    </Modal>
+  );
+}
+
+function DeleteDialog({
+  api,
+  open,
+  path,
+  onClose,
+  onDeleted,
+}: {
+  api: Api;
+  open: boolean;
+  path: string;
+  onClose: () => void;
+  onDeleted: () => void;
+}) {
+  const client = useQueryClient();
+  const remove = useMutation({
+    mutationFn: () => api.library.remove(path),
+    onSuccess: () => {
+      client.removeQueries({ queryKey: ['library', 'note', path] });
+      onDeleted();
+    },
+  });
+  return (
+    <Modal
+      title="Delete note"
+      id="writing-delete"
+      open={open}
+      pending={remove.isPending}
+      onClose={() => {
+        remove.reset();
+        onClose();
+      }}
+    >
+      <p>
+        Delete <strong>{path}</strong>? Links to it in other notes stop resolving.
+      </p>
+      <Button variant="danger" disabled={remove.isPending} onClick={() => remove.mutate()}>
+        {remove.isPending ? 'Deleting…' : 'Delete'}
+      </Button>
+      <Button
+        type="button"
+        variant="secondary"
+        disabled={remove.isPending}
+        onClick={() => {
+          remove.reset();
+          onClose();
+        }}
+      >
+        Cancel
+      </Button>
+      {remove.isError && (
+        <p role="alert" className="error">
+          {errorText(remove.error)}
+        </p>
+      )}
     </Modal>
   );
 }
