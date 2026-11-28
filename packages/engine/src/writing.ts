@@ -5,13 +5,16 @@ import {
   CHAT_LIMITS,
   WorkspaceError,
   WRITING_LIMITS,
+  type WritingAcceptOpsResult,
   type WritingAction,
   type WritingBackend,
+  type WritingChapterSummary,
   type WritingConfig,
   type WritingEvent,
   type WritingGroup,
   type WritingProposal,
   type WritingSettings,
+  type WritingSummary,
   writingAcceptInput,
   writingDiscardInput,
   writingRunInput,
@@ -21,7 +24,16 @@ import {
 import type { ChatProvider } from './chat.js';
 import type { LibraryEngine } from './library.js';
 import { createGenerator } from './writing-ai.js';
-import { assemble, beatsBlock, insertParts, lineFeeds } from './writing-context.js';
+import {
+  assemble,
+  beatsBlock,
+  chapterTitle,
+  ficScope,
+  insertParts,
+  lineFeeds,
+  readSummary,
+} from './writing-context.js';
+import { applyExtractOps, parseCheck, parseExtract } from './writing-continuity.js';
 import { vaultTools } from './writing-tools.js';
 
 export interface WritingAiOptions {
@@ -38,7 +50,12 @@ const GROUP: Record<WritingAction, WritingGroup> = {
   continue: 'draft',
   improve: 'improve',
   rewrite: 'improve',
+  check: 'check',
+  extract: 'extract',
+  summarize: 'extract',
 };
+/** Actions whose result is text applied to the note; the others have their own way of ending. */
+const TEXT_ACTIONS: WritingAction[] = ['draft', 'continue', 'improve', 'rewrite'];
 /** A runtime model ID or alias: never starts with a dash, so it cannot pass as a command-line flag. */
 const RUNTIME_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$/;
 const busy = () => new WorkspaceError(409, 'A draft is already running for this note', 'busy');
@@ -162,7 +179,10 @@ export function createWritingAi(options: WritingAiOptions) {
         instruction: request.instruction,
         gist: request.gist,
         mode,
+        scope: request.scope,
       });
+      const fic = library.ficOf(request.path) as string;
+      const scope = ficScope(library, fic);
       const proposal: WritingProposal = {
         id: randomUUID(),
         action: request.action,
@@ -173,6 +193,7 @@ export function createWritingAi(options: WritingAiOptions) {
         original: prepared.original,
         lead: prepared.lead,
         trail: prepared.trail,
+        report: null,
         output: '',
         backend: choice.backend,
         model,
@@ -191,6 +212,7 @@ export function createWritingAi(options: WritingAiOptions) {
         async run(emit: (event: WritingEvent) => Promise<void>) {
           let bytes = 0;
           let overLimit = false;
+          let stored = false;
           const signal = AbortSignal.any([
             controller.signal,
             AbortSignal.timeout(WRITING_LIMITS.totalMs),
@@ -212,7 +234,7 @@ export function createWritingAi(options: WritingAiOptions) {
               model,
               system: prepared.system,
               prompt: prepared.prompt,
-              tools: vaultTools(library, request.path),
+              tools: proposal.action === 'summarize' ? [] : vaultTools(library, request.path),
               signal,
               onText: (text) => {
                 if (overLimit) return;
@@ -262,6 +284,41 @@ export function createWritingAi(options: WritingAiOptions) {
               ? 'The draft is longer than the limit'
               : (result.error ?? null);
             if (proposal.status === 'ready' && !proposal.output.trim()) proposal.status = 'refused';
+            if (proposal.status === 'ready' && proposal.action === 'check') {
+              const issues = parseCheck(proposal.output, proposal.original, (name) => {
+                const found = library.resolve(name, proposal.path);
+                return found && scope.has(found) ? found : null;
+              });
+              if (issues) proposal.report = { issues };
+              else {
+                proposal.status = 'failed';
+                proposal.error = 'bad_output';
+              }
+            } else if (proposal.status === 'ready' && proposal.action === 'extract') {
+              const report = parseExtract(proposal.output, {
+                library,
+                fic,
+                chapter: proposal.path,
+                inScope: scope.has,
+              });
+              if (report) proposal.report = report;
+              else {
+                proposal.status = 'failed';
+                proposal.error = 'bad_output';
+              }
+            } else if (proposal.status === 'ready' && proposal.action === 'summarize') {
+              // Derived data: stored at once, with the chapter version it describes.
+              const summary: WritingSummary = {
+                title: chapterTitle(note.content),
+                version: proposal.baseVersion,
+                summary: proposal.output.trim(),
+                model: proposal.model ?? proposal.backend,
+                createdAt: new Date().toISOString(),
+              };
+              library.summaries.write(proposal.path, JSON.stringify(summary));
+              stored = true;
+              proposal.status = 'accepted';
+            }
           } catch (error) {
             proposal.status = 'failed';
             proposal.error = error instanceof Error ? error.message : 'Generation failed';
@@ -274,7 +331,7 @@ export function createWritingAi(options: WritingAiOptions) {
             }
           }
           await emit({
-            event: proposal.status === 'ready' ? 'proposal.completed' : 'proposal.failed',
+            event: proposal.status === 'ready' || stored ? 'proposal.completed' : 'proposal.failed',
             proposal: { ...proposal },
           }).catch(() => {});
         },
@@ -303,9 +360,29 @@ export function createWritingAi(options: WritingAiOptions) {
       }
       return found;
     },
-    accept(input: unknown): { version: string; content: string } {
-      const { proposalId, text, baseVersion } = writingAcceptInput.parse(input);
-      const proposal = load(proposalId);
+    /** Text results replace a range of the note; Extract takes the indices of changes to apply. */
+    accept(input: unknown): { version: string; content: string } | WritingAcceptOpsResult {
+      const parsed = writingAcceptInput.parse(input);
+      const proposal = load(parsed.proposalId);
+      if ('ops' in parsed) {
+        const report = proposal.report;
+        if (proposal.action !== 'extract' || !report || !('ops' in report))
+          throw new WorkspaceError(400, 'This result has no changes to apply', 'invalid_request');
+        if (proposal.status !== 'ready')
+          throw new WorkspaceError(409, 'These changes cannot be applied', 'not_ready');
+        const result = applyExtractOps(
+          library,
+          { fic: library.ficOf(proposal.path) as string, chapter: proposal.path },
+          report.ops,
+          parsed.ops,
+        );
+        if (report.ops.every((op) => op.applied)) proposal.status = 'accepted';
+        save(proposal);
+        return result;
+      }
+      if (!TEXT_ACTIONS.includes(proposal.action))
+        throw new WorkspaceError(400, 'This result is not applied as text', 'invalid_request');
+      const { text, baseVersion } = parsed;
       if (!['ready', 'interrupted'].includes(proposal.status) || !proposal.output.trim())
         throw new WorkspaceError(409, 'This draft cannot be accepted', 'not_ready');
       if (active.has(proposal.path)) throw busy();
@@ -345,6 +422,22 @@ export function createWritingAi(options: WritingAiOptions) {
       proposal.status = 'accepted';
       save(proposal);
       return { version, content: next };
+    },
+    /** Each chapter of the fic that holds `path`, with whether its summary is current. */
+    summaries(path: string): WritingChapterSummary[] {
+      const fic = library.ficOf(path);
+      if (!fic) throw new WorkspaceError(400, 'This is not inside a fic folder', 'invalid_request');
+      return library.list(`${fic}/Chapters`).map((chapter) => {
+        const stored = readSummary(library, chapter);
+        let status: WritingChapterSummary['status'] = 'none';
+        if (stored) status = stored.version === library.read(chapter).version ? 'current' : 'stale';
+        return {
+          path: chapter,
+          status,
+          summary: stored?.summary ?? null,
+          createdAt: stored?.createdAt ?? null,
+        };
+      });
     },
     discard(input: unknown): { discarded: true } {
       const { proposalId } = writingDiscardInput.parse(input);

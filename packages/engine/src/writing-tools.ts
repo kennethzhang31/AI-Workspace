@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { ToolError } from './chat-tools.js';
 import type { LibraryEngine } from './library.js';
 import type { WritingTool } from './writing-ai.js';
-import { ficScope } from './writing-context.js';
+import { ficScope, filterStateLines, hiddenStateLine } from './writing-context.js';
 
 /** The most vault calls one generation may make. */
 const MAX_CALLS = 8;
@@ -14,12 +14,15 @@ const MAX_CALLS = 8;
 export function vaultTools(library: LibraryEngine, chapterPath: string): WritingTool[] {
   const fic = library.ficOf(chapterPath);
   if (!fic) return [];
-  const { roots, has: inScope } = ficScope(library, fic);
+  const { roots, has: inScope, hidden } = ficScope(library, fic);
   const scoped = (path: string) => {
+    if (hidden(path)) throw new ToolError("Hidden: after this fic's canon point");
     if (!inScope(path))
       throw new ToolError(`Outside the allowed folders. Allowed: ${roots.join(', ')}`);
     return path;
   };
+  // State lines from later chapters or past the canon point are cut from everything returned.
+  const hide = hiddenStateLine(library, chapterPath);
   let calls = 0;
   const define = <S extends z.ZodRawShape>(
     name: string,
@@ -52,7 +55,9 @@ export function vaultTools(library: LibraryEngine, chapterPath: string): Writing
       "Search note titles and text in this fic and its fandoms' canon notes.",
       { query: z.string().min(1).max(200) },
       ({ query }) => {
-        const hits = library.search(query, inScope).slice(0, 10);
+        const hits = library
+          .search(query, inScope, (_path, body) => filterStateLines(body, hide))
+          .slice(0, 10);
         return hits.length
           ? hits.map((hit) => `${hit.path}: ${hit.snippet}`).join('\n')
           : 'No matching notes.';
@@ -62,7 +67,7 @@ export function vaultTools(library: LibraryEngine, chapterPath: string): Writing
       'read_note',
       'Read one note by its path in the Library.',
       { path: z.string().min(1).max(1024) },
-      ({ path }) => library.read(scoped(path)).content,
+      ({ path }) => filterStateLines(library.read(scoped(path)).content, hide),
     ),
     define(
       'backlinks',
@@ -79,7 +84,7 @@ export function vaultTools(library: LibraryEngine, chapterPath: string): Writing
       { folder: z.string().min(1).max(1024) },
       ({ folder }) => {
         const clean = folder.replace(/\/+$/, '');
-        const paths = library.list(scoped(clean)).slice(0, 200);
+        const paths = library.list(scoped(clean)).filter(inScope).slice(0, 200);
         return paths.length ? paths.join('\n') : 'No notes there.';
       },
     ),

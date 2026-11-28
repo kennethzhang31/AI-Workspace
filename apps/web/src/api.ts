@@ -48,6 +48,8 @@ import type {
   SkillSelectionInput,
   TaskOverlap,
   WorkspaceState,
+  WritingAcceptOpsResult,
+  WritingChapterSummary,
   WritingConfig,
   WritingEvent,
   WritingProposal,
@@ -460,6 +462,13 @@ export function createApi() {
           request<{ proposals: WritingProposal[] }>(
             `library/ai/proposals?${new URLSearchParams({ path })}`,
           ).then((r) => r.proposals),
+        summaries: (path: string) =>
+          request<{ chapters: WritingChapterSummary[] }>(
+            `library/ai/summaries?${new URLSearchParams({ path })}`,
+          ).then((r) => r.chapters),
+        /** Extract: applies the chosen changes (by index) to the fic's notes. */
+        acceptOps: (proposalId: string, ops: number[]) =>
+          request<WritingAcceptOpsResult>('library/ai/accept', { proposalId, ops }),
         stop: (proposalId: string) => request('library/ai/stop', { proposalId }),
         discard: (proposalId: string) => request('library/ai/discard', { proposalId }),
         accept: (proposalId: string, text: string, baseVersion: string) =>

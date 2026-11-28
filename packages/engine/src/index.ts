@@ -493,6 +493,9 @@ export function createApp(options: EngineOptions) {
   app.get('/api/v1/library/ai/proposals', (c) =>
     c.json({ proposals: writingAi.list(c.req.query('path') ?? '') }),
   );
+  app.get('/api/v1/library/ai/summaries', (c) =>
+    c.json({ chapters: writingAi.summaries(c.req.query('path') ?? '') }),
+  );
   app.post('/api/v1/library/ai/run', async (c) => {
     const attempt = await writingAi.begin(input(c));
     return streamSSE(c, async (stream) => {

@@ -29,6 +29,15 @@ describe('AI panel', () => {
     discard: () => {},
     accept: async () => {},
     last: { current: null },
+    checked: null,
+    bible: null,
+    bibleResult: null,
+    info: '',
+    applyOps: async () => {},
+    dismissChecked: () => {},
+    dismissBible: () => {},
+    reveal: () => true,
+    rewriteIssue: () => {},
     ...overrides,
   });
   const proposal: WritingProposal = {
@@ -51,7 +60,9 @@ describe('AI panel', () => {
     createdAt: '2026-01-01T00:00:00.000Z',
   };
   it('shows each changed paragraph with a choice, and what the AI saw', () => {
-    const html = renderToStaticMarkup(<AiPanel ai={ai({ proposal })} config={undefined} />);
+    const html = renderToStaticMarkup(
+      <AiPanel ai={ai({ proposal })} config={undefined} onOpen={() => {}} />,
+    );
     expect(html).toContain('Accept selected');
     expect(html).toContain('<del>old.</del>');
     expect(html).toContain('<ins>new.</ins>');
@@ -63,10 +74,88 @@ describe('AI panel', () => {
       <AiPanel
         ai={ai({ proposal: { ...proposal, status: 'refused', output: '' } })}
         config={undefined}
+        onOpen={() => {}}
       />,
     );
     expect(html).toContain('Try another backend');
     expect(html).toContain('Run again');
     expect(html).not.toContain('Accept');
+  });
+  it('lists continuity issues with their notes, and says when there are none', () => {
+    const checked: WritingProposal = {
+      ...proposal,
+      action: 'check',
+      report: {
+        issues: [
+          {
+            quote: 'left arm',
+            problem: 'Canon says it was lost.',
+            notes: ['N/Canon/Characters/Sasuke.md'],
+            severity: 'error',
+            suggestion: 'Use the right arm.',
+          },
+          { quote: 'gone', problem: 'Odd.', notes: [], severity: 'warning', unlocated: true },
+        ],
+      },
+    };
+    const html = renderToStaticMarkup(
+      <AiPanel ai={ai({ checked })} config={undefined} onOpen={() => {}} />,
+    );
+    expect(html).toContain('Continuity');
+    expect(html).toContain('Canon says it was lost.');
+    expect(html).toContain('Sasuke');
+    expect(html).toContain('Rewrite with this fix');
+    expect(html).toContain('not found in the passage');
+    expect(html.match(/Rewrite with this fix/g)).toHaveLength(1);
+    const none = renderToStaticMarkup(
+      <AiPanel
+        ai={ai({ checked: { ...checked, report: { issues: [] } } })}
+        config={undefined}
+        onOpen={() => {}}
+      />,
+    );
+    expect(none).toContain('No issues found.');
+  });
+  it('shows each proposed bible change with a checkbox', () => {
+    const bible: WritingProposal = {
+      ...proposal,
+      action: 'extract',
+      report: {
+        rejected: ['Change 2: no note named X'],
+        ops: [
+          {
+            kind: 'alias',
+            note: 'Sasuke',
+            alias: 'Avenger',
+            target: 'N/Fics/T/Characters/Sasuke.md',
+            creates: true,
+            baseVersion: null,
+            preview: 'Sasuke › alias: Avenger (a fic note is created)',
+          },
+        ],
+      },
+    };
+    const html = renderToStaticMarkup(
+      <AiPanel ai={ai({ bible })} config={undefined} onOpen={() => {}} />,
+    );
+    expect(html).toContain('Update bible');
+    expect(html).toContain('type="checkbox"');
+    expect(html).toContain('Apply selected');
+    expect(html).toContain('alias: Avenger');
+    expect(html).toContain('1 suggested change skipped');
+    expect(html).toContain('canon is not edited');
+  });
+  it('shows a plain progress line while a check runs', () => {
+    const html = renderToStaticMarkup(
+      <AiPanel
+        ai={ai({
+          proposal: { ...proposal, action: 'check', status: 'streaming', output: '{"issues":' },
+        })}
+        config={undefined}
+        onOpen={() => {}}
+      />,
+    );
+    expect(html).toContain('Checking…');
+    expect(html).not.toContain('{&quot;issues');
   });
 });

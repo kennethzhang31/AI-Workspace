@@ -64,7 +64,15 @@ export type WritingBackend = (typeof WRITING_BACKENDS)[number];
 /** Which setting an action uses: Draft and Continue share one, Improve and Rewrite another. */
 export const WRITING_GROUPS = ['draft', 'improve', 'check', 'extract'] as const;
 export type WritingGroup = (typeof WRITING_GROUPS)[number];
-export const WRITING_ACTIONS = ['draft', 'continue', 'improve', 'rewrite'] as const;
+export const WRITING_ACTIONS = [
+  'draft',
+  'continue',
+  'improve',
+  'rewrite',
+  'check',
+  'extract',
+  'summarize',
+] as const;
 export type WritingAction = (typeof WRITING_ACTIONS)[number];
 export const WRITING_LIMITS = {
   /** Characters of assembled context sent to a model. */
@@ -75,6 +83,9 @@ export const WRITING_LIMITS = {
   instructionChars: 2000,
   /** Stored copy of a tool result. */
   toolResultStored: 2048,
+  /** Most changes one Extract run may propose. */
+  extractOps: 50,
+  summaryWords: 250,
 } as const;
 
 const writingChoice = z
@@ -112,6 +123,8 @@ export const writingRunInput = z
       .optional(),
     instruction: z.string().max(WRITING_LIMITS.instructionChars).optional(),
     mode: z.enum(['beats', 'prose']).optional(),
+    /** Check and Extract: the scene at the cursor (default) or the whole chapter. */
+    scope: z.enum(['scene', 'chapter']).optional(),
     gist: z.string().max(WRITING_LIMITS.instructionChars).optional(),
     /** Overrides the saved backend for this one run. */
     backend: writingChoice.optional(),
@@ -119,13 +132,21 @@ export const writingRunInput = z
   .strict();
 export const writingStopInput = z.object({ proposalId: z.string().uuid() }).strict();
 export const writingDiscardInput = writingStopInput;
-export const writingAcceptInput = z
+const writingAcceptText = z
   .object({
     proposalId: z.string().uuid(),
     text: z.string().max(LIBRARY_LIMITS.noteBytes),
     baseVersion: z.string().min(1).max(128),
   })
   .strict();
+/** Extract: the indices of the proposed changes to apply. */
+const writingAcceptOps = z
+  .object({
+    proposalId: z.string().uuid(),
+    ops: z.array(z.number().int().min(0).max(WRITING_LIMITS.extractOps)).min(1).max(60),
+  })
+  .strict();
+export const writingAcceptInput = z.union([writingAcceptText, writingAcceptOps]);
 
 export type WritingSettings = z.infer<typeof writingSettingsSchema>;
 export type WritingChoice = z.infer<typeof writingChoice>;
@@ -138,7 +159,67 @@ export type WritingBackendStatus = {
   models: string[];
 };
 export type WritingConfig = { settings: WritingSettings; backends: WritingBackendStatus[] };
-export type WritingContextSection = { label: string; chars: number; sources: string[] };
+export type WritingContextSection = {
+  label: string;
+  chars: number;
+  sources: string[];
+  /** Sources whose cached summary no longer matches the chapter. */
+  stale?: string[];
+};
+export type CheckIssue = {
+  /** Exact text from the checked passage. */
+  quote: string;
+  problem: string;
+  /** Note paths the problem cites. */
+  notes: string[];
+  severity: 'error' | 'warning';
+  suggestion?: string;
+  /** The quote was not found in the passage. */
+  unlocated?: boolean;
+};
+export type ExtractOp =
+  | { kind: 'state'; note: string; attribute: string; value: string }
+  | { kind: 'section'; note: string; heading: string; text: string }
+  | {
+      kind: 'new_note';
+      title: string;
+      type: 'character' | 'place' | 'faction' | 'item' | 'lore';
+      summary: string;
+    }
+  | { kind: 'alias'; note: string; alias: string };
+export type ExtractReportOp = ExtractOp & {
+  /** The note the change is written to (canon notes are redirected to the fic's own note). */
+  target: string;
+  /** The target does not exist yet and is created by this change. */
+  creates: boolean;
+  preview: string;
+  /** The target's version when the report was made; null when it did not exist. */
+  baseVersion: string | null;
+  applied?: boolean;
+};
+export type WritingReport =
+  | { issues: CheckIssue[] }
+  | { ops: ExtractReportOp[]; rejected: string[] };
+export type WritingAcceptOpsResult = {
+  applied: { index: number; path: string }[];
+  failed: { index: number; error: string }[];
+};
+export type WritingSummaryStatus = 'none' | 'current' | 'stale';
+export type WritingSummary = {
+  /** The heading of the chapter's first scene, to tell it from another chapter at the same path. */
+  title: string;
+  /** The chapter version that was summarized. */
+  version: string;
+  summary: string;
+  model: string;
+  createdAt: string;
+};
+export type WritingChapterSummary = {
+  path: string;
+  status: WritingSummaryStatus;
+  summary: string | null;
+  createdAt: string | null;
+};
 export type WritingProposalStatus =
   | 'streaming'
   | 'ready'
@@ -172,6 +253,8 @@ export type WritingProposal = {
   error: string | null;
   context: WritingContextSection[];
   tools: WritingToolRecord[];
+  /** Check and Extract: the parsed result. */
+  report?: WritingReport | null;
   createdAt: string;
 };
 export type WritingEvent =

@@ -90,6 +90,10 @@ export type WritingEditorHandle = {
   /** The main selection; `head` is the cursor. */
   selection: () => { from: number; to: number; head: number };
   setGhost: (text: string | null, pos?: number) => void;
+  /** The text in the editor now. */
+  text: () => string;
+  /** Selects a range and scrolls it into view. */
+  select: (from: number, to: number) => void;
 };
 
 export type WritingEditorProps = {
@@ -223,6 +227,15 @@ export function WritingEditor(props: WritingEditorProps) {
         selection: () => {
           const { from, to, head } = view.state.selection.main;
           return { from, to, head };
+        },
+        text: () => view.state.doc.toString(),
+        select: (from, to) => {
+          const end = view.state.doc.length;
+          view.dispatch({
+            selection: { anchor: Math.min(from, end), head: Math.min(to, end) },
+            effects: EditorView.scrollIntoView(Math.min(from, end), { y: 'center' }),
+          });
+          view.focus();
         },
         setGhost: (text, pos) =>
           view.dispatch({

@@ -36,6 +36,7 @@ import {
   AiSettingsDialog,
   RunBackendPicker,
   useAiConfig,
+  useSummarizeStale,
   useWritingAi,
 } from './writing-ai';
 import { WritingEditor, type WritingEditorHandle } from './writing-editor';
@@ -139,6 +140,9 @@ function Workspace({ api, root }: { api: Api; root: string }) {
   const [aiSettings, setAiSettings] = useState(false);
   const aiCommands = useRef<((run: AiRun) => void) | null>(null);
   const aiConfig = useAiConfig(api);
+  /** The chapter whose draft was just applied: offer to update the bible from it. */
+  const [offer, setOffer] = useState<string | null>(null);
+  const summarize = useSummarizeStale(api, setNotice);
   const chapter = path !== null && CHAPTER.test(path);
   const tree = useQuery({ queryKey: ['library', 'tree'], queryFn: () => api.library.tree() });
   const notes = useMemo(() => noteRefs(tree.data ?? []), [tree.data]);
@@ -244,6 +248,31 @@ function Workspace({ api, root }: { api: Api; root: string }) {
       )}
       <main className="writing-center">
         {notice && <output className="writing-notice">{notice}</output>}
+        {summarize.running && (
+          <div className="writing-notice writing-offer">
+            <span>Summarizing chapters…</span>
+            <Button variant="secondary" onClick={summarize.stop}>
+              Stop
+            </Button>
+          </div>
+        )}
+        {offer !== null && offer === path && chapter && (
+          <div className="writing-notice writing-offer">
+            <span>Draft applied. Record what it established in your notes?</span>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setOffer(null);
+                aiCommands.current?.({ action: 'extract', scope: 'chapter' });
+              }}
+            >
+              Update bible from this chapter
+            </Button>
+            <Button variant="secondary" onClick={() => setOffer(null)}>
+              Not now
+            </Button>
+          </div>
+        )}
         {path ? (
           <NoteEditor
             key={`${path}:${reload}`}
@@ -256,6 +285,7 @@ function Workspace({ api, root }: { api: Api; root: string }) {
             aiHost={aiHost}
             aiCommands={aiCommands}
             onAiStart={() => setRight(true)}
+            onAiApplied={() => setOffer(path)}
             onAiSettings={() => setAiSettings(true)}
           />
         ) : (
@@ -281,6 +311,7 @@ function Workspace({ api, root }: { api: Api; root: string }) {
             onRename={() => setRenaming(true)}
             onRestored={() => setReload((value) => value + 1)}
             onNotice={setNotice}
+            onSummarize={() => aiCommands.current?.({ action: 'summarize', scope: 'chapter' })}
           />
         </aside>
       )}
@@ -288,7 +319,17 @@ function Workspace({ api, root }: { api: Api; root: string }) {
       <Palette
         open={palette}
         notes={notes}
-        ai={chapter ? { run: aiCommands, config: aiConfig.data } : null}
+        ai={
+          chapter && path
+            ? {
+                run: aiCommands,
+                config: aiConfig.data,
+                summarizing: summarize.running,
+                stopSummarizing: summarize.stop,
+                summarizeStale: (backend) => void summarize.start(path, backend),
+              }
+            : null
+        }
         onClose={() => setPalette(false)}
         onOpen={(next) => {
           setPalette(false);
@@ -457,6 +498,8 @@ type AiHooks = {
   aiCommands: MutableRefObject<((run: AiRun) => void) | null>;
   onAiStart: () => void;
   onAiSettings: () => void;
+  /** A draft was applied to the note. */
+  onAiApplied: () => void;
 };
 
 function NoteEditor({
@@ -516,6 +559,7 @@ function EditorHost({
   aiCommands,
   onAiStart,
   onAiSettings,
+  onAiApplied,
 }: {
   api: Api;
   path: string;
@@ -637,6 +681,7 @@ function EditorHost({
     onApplied: async () => {
       await onReload();
       onNotice('Applied the draft. Undo it from History if you change your mind.');
+      onAiApplied();
     },
   });
   useEffect(() => {
@@ -646,7 +691,7 @@ function EditorHost({
       aiCommands.current = null;
     };
   }, [ai.run, aiCommands, isChapter]);
-  const panel = <AiPanel ai={ai} config={aiConfig.data} />;
+  const panel = <AiPanel ai={ai} config={aiConfig.data} onOpen={onOpen} />;
 
   const preview = useCallback(
     async (target: string) => {
@@ -734,6 +779,7 @@ function Details({
   onRename,
   onRestored,
   onNotice,
+  onSummarize,
 }: {
   api: Api;
   path: string;
@@ -743,9 +789,17 @@ function Details({
   onRename: () => void;
   onRestored: () => void;
   onNotice: (text: string) => void;
+  onSummarize: () => void;
 }) {
   const client = useQueryClient();
   const note = useQuery(noteQuery(api, path));
+  const isChapter = CHAPTER.test(path);
+  const summaries = useQuery({
+    queryKey: ['library', 'ai', 'summaries', path, note.data?.version],
+    queryFn: () => api.library.ai.summaries(path),
+    enabled: isChapter,
+  });
+  const summary = summaries.data?.find((item) => item.path === path);
   const history = useQuery({
     queryKey: ['library', 'history', path, note.data?.version],
     queryFn: () => api.library.history(path),
@@ -782,6 +836,33 @@ function Details({
           </dl>
         )}
       </section>
+      {isChapter && (
+        <section>
+          <h2>Summary</h2>
+          <p className="fine">
+            {summary
+              ? {
+                  none: 'No summary yet.',
+                  current: 'Up to date.',
+                  stale: 'Out of date: the chapter changed after it was written.',
+                }[summary.status]
+              : 'Checking…'}
+          </p>
+          {summary?.summary && (
+            <details>
+              <summary className="fine">Show summary</summary>
+              <p className="writing-summary">{summary.summary}</p>
+            </details>
+          )}
+          <Button
+            variant="secondary"
+            disabled={!idle || !summary || summary.status === 'current'}
+            onClick={onSummarize}
+          >
+            {summary?.status === 'stale' ? 'Summarize again' : 'Summarize'}
+          </Button>
+        </section>
+      )}
       {fandom && (
         <section>
           <h2>Diverge</h2>
@@ -891,6 +972,9 @@ function Palette({
   ai: {
     run: MutableRefObject<((run: AiRun) => void) | null>;
     config: WritingConfig | undefined;
+    summarizing: boolean;
+    stopSummarizing: () => void;
+    summarizeStale: (backend?: WritingChoice) => void;
   } | null;
   onClose: () => void;
   onOpen: (path: string) => void;
@@ -952,6 +1036,56 @@ function Palette({
             <Button variant="secondary" onClick={() => start({ action: 'improve' })}>
               Improve
             </Button>
+          </div>
+          <div className="writing-actions">
+            <Button variant="secondary" onClick={() => start({ action: 'check' })}>
+              Check canon (scene)
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={() => start({ action: 'check', scope: 'chapter' })}
+            >
+              Check canon (chapter)
+            </Button>
+            <Button variant="secondary" onClick={() => start({ action: 'extract' })}>
+              Update bible (scene)
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={() => start({ action: 'extract', scope: 'chapter' })}
+            >
+              Update bible (chapter)
+            </Button>
+          </div>
+          <div className="writing-actions">
+            <Button
+              variant="secondary"
+              onClick={() => start({ action: 'summarize', scope: 'chapter' })}
+            >
+              Summarize chapter
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={ai.summarizing}
+              title="Includes chapters that have no summary yet"
+              onClick={() => {
+                onClose();
+                ai.summarizeStale(override ?? undefined);
+              }}
+            >
+              Summarize stale chapters
+            </Button>
+            {ai.summarizing && (
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  ai.stopSummarizing();
+                  onClose();
+                }}
+              >
+                Stop summarizing
+              </Button>
+            )}
           </div>
           <label htmlFor="palette-rewrite">Rewrite the selection as…</label>
           <input

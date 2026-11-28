@@ -58,7 +58,7 @@ interface Entry {
 }
 
 /** Folder, frontmatter type, and the template's section headings for canon notes. */
-const CANON_TYPES = {
+export const CANON_TYPES = {
   Characters: 'character',
   Places: 'place',
   Factions: 'faction',
@@ -66,6 +66,19 @@ const CANON_TYPES = {
   Lore: 'lore',
   Timeline: 'event',
 } as const;
+/** The text of a new note of one canon folder's kind; `summary` goes under its first section. */
+export function noteTemplate(
+  folder: keyof typeof CANON_TYPES,
+  extra: { canon?: string; summary?: string } = {},
+): string {
+  const lead = extra.summary?.trim() ? `${extra.summary.trim()}\n` : '';
+  const sections =
+    folder === 'Characters'
+      ? `## Personality\n${lead}\n## Voice\n\n## State\n\n`
+      : `## Description\n${lead}\n`;
+  const order = folder === 'Timeline' ? 'order:\n' : '';
+  return `---\ntype: ${CANON_TYPES[folder]}\n${order}aliases: []\n---\n${sections}`;
+}
 const LINK = /\[\[([^[\]|#\n]+?)(#[^[\]|\n]*)?(\|[^[\]\n]*)?\]\]/g;
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
@@ -535,14 +548,7 @@ export function createLibraryEngine(options: LibraryOptions) {
     if (data.kind === 'canon-note') {
       const title = name(data.title ?? '', 'title');
       const folder = data.type ?? 'Characters';
-      const sections =
-        folder === 'Characters'
-          ? '## Personality\n\n## Voice\n\n## State\n\n'
-          : '## Description\n\n';
-      const path = make(
-        `${fandom}/Canon/${folder}/${title}.md`,
-        `---\ntype: ${CANON_TYPES[folder]}\naliases: []\n---\n${sections}`,
-      );
+      const path = make(`${fandom}/Canon/${folder}/${title}.md`, noteTemplate(folder));
       return { path, created: [path] };
     }
     const fic = ficFolder(fandom, name(data.ficTitle ?? '', 'fic title'));
@@ -562,6 +568,15 @@ export function createLibraryEngine(options: LibraryOptions) {
     return { path, created: [path] };
   }
 
+  /** Where a fic's own version of a canon note lives, and the canon note's type. */
+  function overrideFor(canonPath: string, ficPath: string): { type: string; path: string } {
+    const canon = entries.get(canonPath);
+    const type = typeof canon?.frontmatter.type === 'string' ? canon.frontmatter.type : 'character';
+    const folder =
+      Object.entries(CANON_TYPES).find(([, value]) => value === type)?.[0] ?? 'Characters';
+    return { type, path: `${ficPath}/${folder}/${basename(canonPath)}` };
+  }
+
   function diverge(input: unknown): { path: string } {
     const { canonPath, ficPath } = libraryDivergeInput.parse(input);
     readNoteFile(canonPath);
@@ -569,11 +584,7 @@ export function createLibraryEngine(options: LibraryOptions) {
     if (ficPath.endsWith('.md') || context(`${ficPath}/x`).fic !== ficPath)
       throw bad('Not a fic folder');
     if (!regularFile(locate(`${ficPath}/Fic.md`))) throw new WorkspaceError(404, 'Fic not found');
-    const canon = entries.get(canonPath);
-    const type = typeof canon?.frontmatter.type === 'string' ? canon.frontmatter.type : 'character';
-    const folder =
-      Object.entries(CANON_TYPES).find(([, value]) => value === type)?.[0] ?? 'Characters';
-    const path = `${ficPath}/${folder}/${basename(canonPath)}`;
+    const { type, path } = overrideFor(canonPath, ficPath);
     const content = `---\ntype: ${type}\ncanon: ${quote(`[[${bareOf(canonPath)}]]`)}\n---\n<!-- A section with the same heading as the canon note replaces it; other sections are inherited from canon. -->\n`;
     write({ path, content, baseVersion: null });
     return { path };
@@ -620,6 +631,14 @@ export function createLibraryEngine(options: LibraryOptions) {
     } catch {
       // History stays under the old name.
     }
+    try {
+      // A chapter's summary goes with it.
+      const oldSummary = summaryFile(from, false);
+      if (oldSummary && regularFile(oldSummary))
+        renameSync(oldSummary, summaryFile(to, true) as string);
+    } catch {
+      // The summary stays under the old name and counts as missing.
+    }
     entries.delete(from);
     track(to, readNoteFile(to));
     const updated: string[] = [];
@@ -651,6 +670,12 @@ export function createLibraryEngine(options: LibraryOptions) {
     if (!PROPOSAL_ID.test(id)) throw bad('Invalid proposal id');
     const dir = studioDir(['proposals'], create);
     return dir ? join(dir, `${id}.json`) : null;
+  }
+  function summaryFile(chapter: string, create: boolean): string | null {
+    locate(chapter);
+    const parts = chapter.split('/');
+    const dir = studioDir(['summaries', ...parts.slice(0, -1)], create);
+    return dir ? join(dir, `${parts[parts.length - 1]}.json`) : null;
   }
   /** The fandoms a fic draws canon from: its Fic.md list, plus its own folder's fandom. */
   function ficFandoms(fic: string): string[] {
@@ -744,7 +769,12 @@ export function createLibraryEngine(options: LibraryOptions) {
     },
     write,
     rename,
-    search(query: string, scope?: (path: string) => boolean): LibrarySearchHit[] {
+    search(
+      query: string,
+      scope?: (path: string) => boolean,
+      /** Changes the text a note is searched and quoted from (for example, hides lines). */
+      view?: (path: string, body: string) => string,
+    ): LibrarySearchHit[] {
       root();
       const needle = query.trim().toLowerCase();
       if (!needle) return [];
@@ -754,7 +784,8 @@ export function createLibraryEngine(options: LibraryOptions) {
         const named =
           entry.title.toLowerCase().includes(needle) ||
           entry.aliases.some((alias) => alias.toLowerCase().includes(needle));
-        const at = entry.body.toLowerCase().indexOf(needle);
+        const body = view ? view(entry.path, entry.body) : entry.body;
+        const at = body.toLowerCase().indexOf(needle);
         if (!named && at < 0) continue;
         const start = named || at < 0 ? 0 : Math.max(0, at - 40);
         hits.push({
@@ -762,7 +793,7 @@ export function createLibraryEngine(options: LibraryOptions) {
           hit: {
             path: entry.path,
             title: entry.title,
-            snippet: entry.body
+            snippet: body
               .slice(start, start + 120)
               .replace(/\s+/g, ' ')
               .trim(),
@@ -799,6 +830,10 @@ export function createLibraryEngine(options: LibraryOptions) {
     },
     create,
     diverge,
+    overrideFor(canonPath: string, ficPath: string) {
+      root();
+      return overrideFor(canonPath, ficPath).path;
+    },
     /** The indexed note at `path`, without reading the file; null when there is none. */
     indexed(path: string) {
       root();
@@ -880,6 +915,32 @@ export function createLibraryEngine(options: LibraryOptions) {
           }))
           .sort((a, b) => b.at - a.at)
           .map((item) => item.id);
+      },
+    },
+    /** Derived chapter summaries: `.studio/summaries/<chapter path>.json`. */
+    summaries: {
+      read(chapter: string): string | null {
+        const file = summaryFile(chapter, false);
+        if (!file || !regularFile(file)) return null;
+        return readFileSync(file, 'utf8');
+      },
+      write(chapter: string, json: string) {
+        const file = summaryFile(chapter, true) as string;
+        const existing = lstatOrNull(file);
+        if (existing && (!existing.isFile() || existing.isSymbolicLink()))
+          throw new WorkspaceError(403, 'The .studio folder is not safe to use', 'invalid_path');
+        const temp = join(dirname(file), `.${randomBytes(6).toString('hex')}.tmp`);
+        try {
+          writeFileSync(temp, json, { flag: 'wx', mode: 0o600 });
+          renameSync(temp, file);
+        } catch (error) {
+          try {
+            unlinkSync(temp);
+          } catch {
+            // Nothing to clean up.
+          }
+          throw error;
+        }
       },
     },
     /** Stops watching; call on shutdown. */

@@ -1,5 +1,7 @@
 import type {
   AgentRuntime,
+  CheckIssue,
+  WritingAcceptOpsResult,
   WritingAction,
   WritingBackend,
   WritingChoice,
@@ -13,6 +15,7 @@ import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } fro
 import { ApiError, type createApi } from './api';
 import { Button } from './button';
 import { Modal } from './modal';
+import { describeOp, fixInstruction, locateQuote, pendingOps } from './writing-continuity';
 import { changedRows, type DiffRow, diffParagraphs, diffWords, mergeChoices } from './writing-diff';
 import type { WritingEditorHandle } from './writing-editor';
 import type { createSaveQueue } from './writing-save';
@@ -38,6 +41,19 @@ const ACTION_LABEL: Record<WritingAction, string> = {
   continue: 'Continue',
   improve: 'Improve',
   rewrite: 'Rewrite',
+  check: 'Canon check',
+  extract: 'Update bible',
+  summarize: 'Summarize',
+};
+/** Results the person applies as text; the others have their own panels or are stored at once. */
+const TEXT_ACTIONS: WritingAction[] = ['draft', 'continue', 'improve', 'rewrite'];
+const BUSY_LABEL: Partial<Record<WritingAction, string>> = {
+  check: 'Checking…',
+  extract: 'Reading…',
+  summarize: 'Summarizing…',
+};
+const FAILURE: Record<string, string> = {
+  bad_output: 'The model did not answer in the expected format.',
 };
 
 export type AiRun = {
@@ -45,6 +61,8 @@ export type AiRun = {
   mode?: 'beats' | 'prose';
   instruction?: string;
   gist?: string;
+  /** Check and Update bible: the scene at the cursor (default) or the whole chapter. */
+  scope?: 'scene' | 'chapter';
   /** For this run only; otherwise the saved setting for the action applies. */
   backend?: WritingChoice;
 };
@@ -84,6 +102,12 @@ export function useWritingAi({
   const [running, setRunning] = useState(false);
   const [accepting, setAccepting] = useState(false);
   const [error, setError] = useState('');
+  /** The last finished canon check and bible update, kept while other runs come and go. */
+  const [checked, setChecked] = useState<WritingProposal | null>(null);
+  const [bible, setBible] = useState<WritingProposal | null>(null);
+  const [bibleResult, setBibleResult] = useState<WritingAcceptOpsResult | null>(null);
+  const [info, setInfo] = useState('');
+  const client = useQueryClient();
   const abort = useRef<AbortController | null>(null);
   const last = useRef<AiRun | null>(null);
   /** A draft the person dropped while it was still running; its events are ignored. */
@@ -115,7 +139,13 @@ export function useWritingAi({
       if (abort.current || !saved || !view) return;
       last.current = options;
       setError('');
+      setInfo('');
       setProposal(null);
+      if (options.action === 'check') setChecked(null);
+      if (options.action === 'extract') {
+        setBible(null);
+        setBibleResult(null);
+      }
       latest.current.onStarted();
       const controller = new AbortController();
       abort.current = controller;
@@ -136,6 +166,7 @@ export function useWritingAi({
               ? { selection: { from: selection.from, to: selection.to } }
               : {}),
             ...(options.mode ? { mode: options.mode } : {}),
+            ...(options.scope ? { scope: options.scope } : {}),
             ...(options.instruction ? { instruction: options.instruction } : {}),
             ...(options.gist ? { gist: options.gist } : {}),
             ...(options.backend ? { backend: options.backend } : {}),
@@ -144,11 +175,14 @@ export function useWritingAi({
           (event) => {
             const id = 'proposal' in event ? event.proposal.id : event.proposalId;
             if (dismissed.current === id) return;
-            if (
-              event.event === 'proposal.started' ||
-              event.event === 'proposal.completed' ||
-              event.event === 'proposal.failed'
-            )
+            if (event.event === 'proposal.completed') {
+              const done = event.proposal;
+              // These results have panels of their own and do not stay in the draft card.
+              if (done.action === 'check') setChecked(done);
+              else if (done.action === 'extract') setBible(done);
+              else if (done.action === 'summarize') setInfo('Summary saved.');
+              setProposal(TEXT_ACTIONS.includes(done.action) ? done : null);
+            } else if (event.event === 'proposal.started' || event.event === 'proposal.failed')
               setProposal(event.proposal);
             else if (event.event === 'proposal.reset')
               setProposal((old) => (old && old.id === id ? { ...old, output: '' } : old));
@@ -167,13 +201,14 @@ export function useWritingAi({
       } finally {
         abort.current = null;
         setRunning(false);
+        void client.invalidateQueries({ queryKey: ['library', 'ai', 'summaries'] });
         // A draft dropped mid-run is discarded on the engine once it has stopped.
         const dropped = dismissed.current;
         dismissed.current = null;
         if (dropped) void discardSoon(api, dropped);
       }
     },
-    [api, path, queue, editor],
+    [api, path, queue, editor, client],
   );
   const stop = useCallback(() => {
     if (!proposal) return abort.current?.abort();
@@ -211,7 +246,93 @@ export function useWritingAi({
     },
     [api, proposal, queue],
   );
-  return { proposal, running, accepting, error, run, stop, discard, accept, last };
+  const applyOps = useCallback(
+    async (indices: number[]) => {
+      if (!bible || indices.length === 0) return;
+      setAccepting(true);
+      setError('');
+      try {
+        const result = await api.library.ai.acceptOps(bible.id, indices);
+        setBibleResult(result);
+        setBible((old) =>
+          old?.report && 'ops' in old.report
+            ? {
+                ...old,
+                report: {
+                  ...old.report,
+                  ops: old.report.ops.map((op, index) =>
+                    result.applied.some((item) => item.index === index)
+                      ? { ...op, applied: true }
+                      : op,
+                  ),
+                },
+              }
+            : old,
+        );
+        void client.invalidateQueries({ queryKey: ['library'] });
+      } catch (cause) {
+        setError(errorText(cause));
+      } finally {
+        setAccepting(false);
+      }
+    },
+    [api, bible, client],
+  );
+  const dismissChecked = useCallback(() => {
+    if (checked) void discardSoon(api, checked.id);
+    setChecked(null);
+  }, [api, checked]);
+  const dismissBible = useCallback(() => {
+    if (bible) void discardSoon(api, bible.id);
+    setBible(null);
+    setBibleResult(null);
+  }, [api, bible]);
+  /** Selects an issue's quote in the editor; false when the text is gone. */
+  const reveal = useCallback(
+    (issue: CheckIssue): boolean => {
+      const view = editor.current;
+      const found = checked
+        ? locateQuote(view?.text() ?? '', issue, {
+            from: checked.range.from,
+            original: checked.original,
+          })
+        : null;
+      if (!view || !found) {
+        setError('That text is no longer in the note.');
+        return false;
+      }
+      setError('');
+      view.select(found.from, found.to);
+      return true;
+    },
+    [checked, editor],
+  );
+  const rewriteIssue = useCallback(
+    (issue: CheckIssue) => {
+      if (reveal(issue)) void run({ action: 'rewrite', instruction: fixInstruction(issue) });
+    },
+    [reveal, run],
+  );
+  return {
+    proposal,
+    running,
+    accepting,
+    error,
+    run,
+    stop,
+    discard,
+    accept,
+    last,
+    checked,
+    bible,
+    bibleResult,
+    info,
+    applyOps,
+    dismissChecked,
+    dismissBible,
+    reveal,
+    rewriteIssue,
+  };
 }
 export type WritingAi = ReturnType<typeof useWritingAi>;
 
@@ -335,6 +456,23 @@ export function AiBar({
         >
           Rewrite…
         </Button>
+        <Button variant="secondary" disabled={busy} onClick={() => go({ action: 'check' })}>
+          Check canon
+        </Button>
+        <Button
+          variant="secondary"
+          disabled={busy}
+          onClick={() => go({ action: 'check', scope: 'chapter' })}
+        >
+          Check chapter
+        </Button>
+        <Button
+          variant="secondary"
+          disabled={busy}
+          onClick={() => go({ action: 'extract', scope: 'chapter' })}
+        >
+          Update bible
+        </Button>
         <Button variant="secondary" onClick={onSettings}>
           AI settings
         </Button>
@@ -436,8 +574,56 @@ function DiffReview({
   );
 }
 
+/** The context a run was given and the notes it looked up. */
+function SeesPanel({ proposal }: { proposal: WritingProposal }) {
+  return (
+    <details className="writing-ai-sees">
+      <summary>What the AI sees</summary>
+      <ul>
+        {proposal.context.map((section) => (
+          <li key={section.label}>
+            <strong>{section.label}</strong> <span className="fine">{section.chars} chars</span>
+            {section.sources.length > 0 && (
+              <span className="fine writing-ai-sources">{section.sources.join(', ')}</span>
+            )}
+            {section.stale && section.stale.length > 0 && (
+              <span className="fine writing-ai-sources">
+                Stale (the chapter changed after its summary): {section.stale.join(', ')}
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+      {proposal.tools.length > 0 && (
+        <>
+          <h3>Tool calls</h3>
+          <ul>
+            {proposal.tools.map((call, index) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: calls are appended in order
+              <li key={index}>
+                <code>
+                  {call.name}({call.args})
+                </code>{' '}
+                <span className="fine">{call.status}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </details>
+  );
+}
+
 /** The proposal card: the result, what to do with it, and what the AI saw. */
-export function AiPanel({ ai, config }: { ai: WritingAi; config: WritingConfig | undefined }) {
+export function AiPanel({
+  ai,
+  config,
+  onOpen,
+}: {
+  ai: WritingAi;
+  config: WritingConfig | undefined;
+  onOpen: (path: string) => void;
+}) {
   const { proposal } = ai;
   const [retry, setRetry] = useState<WritingChoice | null>(null);
   const rows = useMemo(
@@ -461,10 +647,17 @@ export function AiPanel({ ai, config }: { ai: WritingAi; config: WritingConfig |
     setPicked(new Set(all.filter((index) => index !== cut)));
   }, [proposalId, proposal?.status]);
 
+  const results = (
+    <>
+      {ai.checked && <ContinuitySection ai={ai} proposal={ai.checked} onOpen={onOpen} />}
+      {ai.bible && <BibleSection ai={ai} proposal={ai.bible} onOpen={onOpen} />}
+    </>
+  );
   if (!proposal)
     return (
       <div className="writing-ai-panel">
         {ai.running && <p className="fine">Preparing the draft…</p>}
+        {ai.info && <output className="fine">{ai.info}</output>}
         {ai.error && (
           <p role="alert" className="error">
             {ai.error}
@@ -476,12 +669,14 @@ export function AiPanel({ ai, config }: { ai: WritingAi; config: WritingConfig |
             selection. Nothing changes until you accept.
           </p>
         )}
+        {results}
       </div>
     );
 
   const streaming = proposal.status === 'streaming';
   const done = proposal.status === 'ready' || proposal.status === 'interrupted';
   const review = proposal.action === 'improve' || proposal.action === 'rewrite';
+  const textual = TEXT_ACTIONS.includes(proposal.action);
   const verdict = {
     streaming: 'Writing…',
     ready: 'Ready',
@@ -528,10 +723,23 @@ export function AiPanel({ ai, config }: { ai: WritingAi; config: WritingConfig |
             />
           )
         )
+      ) : !textual ? (
+        streaming ? (
+          <p className="fine" aria-live="polite">
+            {BUSY_LABEL[proposal.action]}
+          </p>
+        ) : (
+          proposal.output && (
+            <details>
+              <summary>What the model said</summary>
+              <pre className="writing-ai-output">{proposal.output}</pre>
+            </details>
+          )
+        )
       ) : (
         <pre className="writing-ai-output">{proposal.output}</pre>
       )}
-      {done && (
+      {done && textual && (
         <div className="writing-actions">
           <Button
             disabled={ai.accepting || (review && picked.size === 0)}
@@ -554,7 +762,7 @@ export function AiPanel({ ai, config }: { ai: WritingAi; config: WritingConfig |
             {proposal.status === 'refused'
               ? 'The model returned nothing or declined. Try another backend.'
               : proposal.status === 'failed'
-                ? `The draft failed${proposal.error ? `: ${proposal.error}` : ''}. Try another backend.`
+                ? `The ${textual ? 'draft' : 'run'} failed${proposal.error ? `: ${FAILURE[proposal.error] ?? proposal.error}` : ''}. Try another backend.`
                 : 'Stopped. You can accept what was written, or try another backend.'}
           </p>
           <RunBackendPicker config={config} value={retry} onChange={setRetry} />
@@ -569,7 +777,7 @@ export function AiPanel({ ai, config }: { ai: WritingAi; config: WritingConfig |
             >
               Run again
             </Button>
-            {!done && (
+            {(!done || !textual) && (
               <Button variant="secondary" onClick={ai.discard}>
                 Dismiss
               </Button>
@@ -582,37 +790,263 @@ export function AiPanel({ ai, config }: { ai: WritingAi; config: WritingConfig |
           {ai.error}
         </p>
       )}
-      <details className="writing-ai-sees">
-        <summary>What the AI sees</summary>
-        <ul>
-          {proposal.context.map((section) => (
-            <li key={section.label}>
-              <strong>{section.label}</strong> <span className="fine">{section.chars} chars</span>
-              {section.sources.length > 0 && (
-                <span className="fine writing-ai-sources">{section.sources.join(', ')}</span>
+      <SeesPanel proposal={proposal} />
+      {results}
+    </div>
+  );
+}
+
+/** Canon check results: each issue selects its text, cites notes, and can start a rewrite. */
+function ContinuitySection({
+  ai,
+  proposal,
+  onOpen,
+}: {
+  ai: WritingAi;
+  proposal: WritingProposal;
+  onOpen: (path: string) => void;
+}) {
+  const issues = proposal.report && 'issues' in proposal.report ? proposal.report.issues : [];
+  return (
+    <section className="writing-continuity" aria-label="Continuity">
+      <h3>Continuity</h3>
+      {issues.length === 0 ? (
+        <p>No issues found.</p>
+      ) : (
+        <ul className="writing-issues">
+          {issues.map((issue, index) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: issues are fixed once reported
+            <li key={index} className={`writing-issue writing-issue-${issue.severity}`}>
+              <p className="writing-issue-head">
+                <strong>{issue.severity === 'error' ? 'Error' : 'Warning'}</strong>
+                {issue.quote &&
+                  (issue.unlocated ? (
+                    <span className="fine"> “{issue.quote}” (not found in the passage)</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="writing-issue-quote"
+                      onClick={() => ai.reveal(issue)}
+                    >
+                      “{issue.quote}”
+                    </button>
+                  ))}
+              </p>
+              <p>{issue.problem}</p>
+              {issue.notes.length > 0 && (
+                <p className="fine">
+                  Notes:{' '}
+                  {issue.notes.map((note) => (
+                    <button
+                      key={note}
+                      type="button"
+                      className="writing-issue-note"
+                      onClick={() => onOpen(note)}
+                    >
+                      {note.replace(/\.md$/, '').split('/').pop()}
+                    </button>
+                  ))}
+                </p>
+              )}
+              {issue.suggestion && <p className="fine">Suggestion: {issue.suggestion}</p>}
+              {!issue.unlocated && issue.quote && (
+                <Button
+                  variant="secondary"
+                  disabled={ai.running || ai.accepting}
+                  onClick={() => ai.rewriteIssue(issue)}
+                >
+                  Rewrite with this fix
+                </Button>
               )}
             </li>
           ))}
         </ul>
-        {proposal.tools.length > 0 && (
-          <>
-            <h3>Tool calls</h3>
-            <ul>
-              {proposal.tools.map((call, index) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: calls are appended in order
-                <li key={index}>
-                  <code>
-                    {call.name}({call.args})
-                  </code>{' '}
-                  <span className="fine">{call.status}</span>
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
-      </details>
-    </div>
+      )}
+      <div className="writing-actions">
+        <Button variant="secondary" onClick={ai.dismissChecked}>
+          Clear
+        </Button>
+      </div>
+      <SeesPanel proposal={proposal} />
+    </section>
   );
+}
+
+/** Extract results: one checkbox per proposed change to the fic's notes. */
+function BibleSection({
+  ai,
+  proposal,
+  onOpen,
+}: {
+  ai: WritingAi;
+  proposal: WritingProposal;
+  onOpen: (path: string) => void;
+}) {
+  const report = proposal.report && 'ops' in proposal.report ? proposal.report : null;
+  const ops = report?.ops ?? [];
+  const [picked, setPicked] = useState<ReadonlySet<number>>(new Set());
+  const proposalId = proposal.id;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: start with every change picked, once per result
+  useEffect(() => setPicked(new Set(pendingOps(ops))), [proposalId]);
+  const open = pendingOps(ops);
+  const chosen = open.filter((index) => picked.has(index));
+  return (
+    <section className="writing-bible" aria-label="Update bible">
+      <h3>Update bible</h3>
+      {ops.length === 0 ? (
+        <p>Nothing to record.</p>
+      ) : (
+        <ul className="writing-ops">
+          {ops.map((op, index) => {
+            const text = describeOp(op);
+            return (
+              // biome-ignore lint/suspicious/noArrayIndexKey: changes are fixed once reported
+              <li key={index}>
+                <label>
+                  <input
+                    type="checkbox"
+                    disabled={op.applied === true || ai.accepting}
+                    checked={op.applied === true || picked.has(index)}
+                    onChange={() =>
+                      setPicked((old) => {
+                        const next = new Set(old);
+                        if (!next.delete(index)) next.add(index);
+                        return next;
+                      })
+                    }
+                  />
+                  <span>
+                    <strong>{text.label}</strong> <span className="fine">{text.target}</span>
+                    <span className="writing-op-text">{text.text}</span>
+                  </span>
+                </label>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {report && report.rejected.length > 0 && (
+        <details>
+          <summary className="fine">
+            {report.rejected.length} suggested {report.rejected.length === 1 ? 'change' : 'changes'}{' '}
+            skipped
+          </summary>
+          <ul>
+            {report.rejected.map((reason) => (
+              <li key={reason} className="fine">
+                {reason}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      <p className="fine">Changes to canon notes go to this fic's own copy; canon is not edited.</p>
+      <div className="writing-actions">
+        <Button
+          disabled={ai.accepting || chosen.length === 0}
+          onClick={() => void ai.applyOps(chosen)}
+        >
+          {ai.accepting ? 'Applying…' : 'Apply selected'}
+        </Button>
+        <Button variant="secondary" disabled={ai.accepting} onClick={ai.dismissBible}>
+          {open.length === 0 ? 'Done' : 'Discard'}
+        </Button>
+      </div>
+      {ai.bibleResult && (
+        <div aria-live="polite">
+          {ai.bibleResult.applied.length > 0 && (
+            <p className="fine">
+              Applied {ai.bibleResult.applied.length}:{' '}
+              {[...new Set(ai.bibleResult.applied.map((item) => item.path))].map((path) => (
+                <button
+                  key={path}
+                  type="button"
+                  className="writing-issue-note"
+                  onClick={() => onOpen(path)}
+                >
+                  {path.replace(/\.md$/, '').split('/').pop()}
+                </button>
+              ))}
+            </p>
+          )}
+          {ai.bibleResult.failed.map((item) => (
+            <p key={item.index} role="alert" className="error">
+              Change {item.index + 1}: {item.error}
+            </p>
+          ))}
+        </div>
+      )}
+      <SeesPanel proposal={proposal} />
+    </section>
+  );
+}
+
+/**
+ * Summarizes every chapter of a fic that has no current summary, one at a time. Nothing runs
+ * unless the person asks.
+ */
+export function useSummarizeStale(api: Api, notify: (text: string) => void) {
+  const client = useQueryClient();
+  const [running, setRunning] = useState(false);
+  const abort = useRef<AbortController | null>(null);
+  useEffect(() => () => abort.current?.abort(), []);
+  const start = useCallback(
+    async (chapterPath: string, backend?: WritingChoice) => {
+      if (abort.current) return;
+      const controller = new AbortController();
+      abort.current = controller;
+      setRunning(true);
+      let failed = 0;
+      let done = 0;
+      try {
+        const todo = (await api.library.ai.summaries(chapterPath)).filter(
+          (chapter) => chapter.status !== 'current',
+        );
+        if (todo.length === 0) return notify('Every chapter has a current summary.');
+        for (const [index, chapter] of todo.entries()) {
+          if (controller.signal.aborted) break;
+          const name = chapter.path.replace(/\.md$/, '').split('/').pop();
+          notify(`Summarizing ${index + 1} of ${todo.length}: ${name}…`);
+          try {
+            const note = await api.library.note(chapter.path);
+            await api.library.ai.run(
+              {
+                action: 'summarize',
+                path: chapter.path,
+                offset: 0,
+                baseVersion: note.version,
+                scope: 'chapter',
+                ...(backend ? { backend } : {}),
+              },
+              controller.signal,
+              (event) => {
+                if (event.event === 'proposal.completed') done++;
+                else if (event.event === 'proposal.failed') failed++;
+              },
+            );
+          } catch (cause) {
+            if (controller.signal.aborted) break;
+            failed++;
+            notify(`Could not summarize ${name}: ${errorText(cause)}`);
+          }
+        }
+        notify(
+          controller.signal.aborted
+            ? `Stopped after ${done} of ${todo.length}${failed ? `; ${failed} failed` : ''}.`
+            : `Summarized ${done} of ${todo.length} chapters${failed ? `; ${failed} failed` : ''}.`,
+        );
+      } catch (cause) {
+        notify(errorText(cause));
+      } finally {
+        abort.current = null;
+        setRunning(false);
+        void client.invalidateQueries({ queryKey: ['library', 'ai', 'summaries'] });
+      }
+    },
+    [api, client, notify],
+  );
+  const stop = useCallback(() => abort.current?.abort(), []);
+  return { running, start, stop };
 }
 
 /** Which backend and model each kind of action uses. */
@@ -671,7 +1105,7 @@ export function AiSettingsDialog({
             ))}
             <p className="fine">
               Claude Code, Codex and OpenCode only write text here: no files, no shell, an empty
-              temporary folder. Canon check and Extract take effect in a later update.
+              temporary folder. Canon check and Update bible read the notes and answer with a list.
             </p>
             <Button type="submit">{save.isPending ? 'Saving…' : 'Save'}</Button>
             <Button type="button" variant="secondary" onClick={onClose}>

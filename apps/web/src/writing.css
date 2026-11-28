@@ -406,3 +406,55 @@
     max-height: none;
   }
 }
+
+/* Continuity and Update bible */
+.writing-issues,
+.writing-ops {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+.writing-issue {
+  border-left: 3px solid var(--border);
+  padding-left: 8px;
+}
+.writing-issue-error {
+  border-left-color: var(--danger);
+}
+.writing-issue p {
+  margin: 2px 0;
+}
+.writing-issue-quote,
+.writing-issue-note {
+  background: none;
+  border: 0;
+  padding: 0 2px;
+  color: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+}
+.writing-ops label {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+.writing-op-text {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.writing-continuity,
+.writing-bible {
+  margin-top: 12px;
+}
+.writing-offer {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.writing-summary {
+  white-space: pre-wrap;
+}
