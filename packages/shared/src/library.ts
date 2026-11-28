@@ -141,7 +141,15 @@ export const writingImportInput = z
       .string()
       .trim()
       .max(2048)
-      .refine((value) => /^https?:\/\//i.test(value), 'Only http and https URLs are allowed'),
+      .refine((value) => /^https?:\/\//i.test(value), 'Only http and https URLs are allowed')
+      .refine((value) => {
+        try {
+          const url = new URL(value);
+          return !url.username && !url.password;
+        } catch {
+          return false;
+        }
+      }, 'URLs with credentials are not allowed'),
     fandom: title,
     type: z.enum(['Characters', 'Places', 'Factions', 'Items', 'Lore', 'Timeline']),
     backend: writingChoice.optional(),
