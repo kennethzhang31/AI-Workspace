@@ -87,6 +87,21 @@ const versionOf = (content: string) =>
 const bareOf = (path: string) => path.replace(/\.md$/, '');
 const bad = (message: string) => new WorkspaceError(400, message, 'invalid_path');
 
+/** A single path segment from user text: no separators, no leading dot, no control characters. */
+function name(value: string, label: string): string {
+  const clean = value.trim();
+  if (
+    !clean ||
+    /[/\\]/.test(clean) ||
+    clean.startsWith('.') ||
+    [...clean].some((ch) => ch.charCodeAt(0) < 32)
+  )
+    throw bad(`Invalid ${label}`);
+  return clean;
+}
+
+export const segmentName = name;
+
 /** Applies `fn` to every `[[link]]` outside fenced code blocks and inline code. */
 function mapLinks(
   content: string,
@@ -510,17 +525,6 @@ export function createLibraryEngine(options: LibraryOptions) {
   }
 
   // --- templates -----------------------------------------------------------------------------
-  function name(value: string, label: string): string {
-    const clean = value.trim();
-    if (
-      !clean ||
-      /[/\\]/.test(clean) ||
-      clean.startsWith('.') ||
-      [...clean].some((ch) => ch.charCodeAt(0) < 32)
-    )
-      throw bad(`Invalid ${label}`);
-    return clean;
-  }
   const ficFolder = (fandom: string, ficTitle: string) =>
     fandom === 'Crossovers' ? `Crossovers/${ficTitle}` : `${fandom}/Fics/${ficTitle}`;
   const quote = (value: string) => JSON.stringify(value);
@@ -847,6 +851,16 @@ export function createLibraryEngine(options: LibraryOptions) {
             links: entry.links,
           }
         : null;
+    },
+    /** Every indexed note, for the graph view. */
+    all() {
+      root();
+      return [...entries.values()].map((entry) => ({
+        path: entry.path,
+        title: entry.title,
+        frontmatter: entry.frontmatter,
+        links: entry.links,
+      }));
     },
     /** Paths of the notes under a folder, sorted by name. */
     list(folder: string): string[] {

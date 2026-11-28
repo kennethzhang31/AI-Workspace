@@ -9,7 +9,9 @@ import {
   ChevronRight,
   FileText,
   Folder,
+  List,
   Maximize2,
+  Network,
   PanelLeft,
   PanelRight,
   Plus,
@@ -41,7 +43,9 @@ import {
 } from './writing-ai';
 import { WritingEditor, type WritingEditorHandle } from './writing-editor';
 import { ficFolders, matchNotes, type NoteRef, noteRefs } from './writing-links';
+import { ficOfPath, headingOffset } from './writing-publish';
 import { createSaveQueue, type SaveState, saveAsCopy } from './writing-save';
+import { ExportDialog, GraphView, ImportDialog, OutlineView } from './writing-views';
 import './writing.css';
 
 type Api = ReturnType<typeof createApi>;
@@ -138,7 +142,13 @@ function Workspace({ api, root }: { api: Api; root: string }) {
   const [reload, setReload] = useState(0);
   const [aiHost, setAiHost] = useState<HTMLElement | null>(null);
   const [aiSettings, setAiSettings] = useState(false);
+  const [view, setView] = useState<'note' | 'outline' | 'graph'>('note');
+  /** A scene heading to scroll to in the note just opened; the nonce makes a repeat count. */
+  const [reveal, setReveal] = useState<{ heading: string; nonce: number } | null>(null);
+  const [exporting, setExporting] = useState<'ao3' | 'ffn' | null>(null);
+  const [importing, setImporting] = useState(false);
   const aiCommands = useRef<((run: AiRun) => void) | null>(null);
+  const flushSave = useRef<(() => Promise<boolean>) | null>(null);
   const aiConfig = useAiConfig(api);
   /** The chapter whose draft was just applied: offer to update the bible from it. */
   const [offer, setOffer] = useState<string | null>(null);
@@ -159,10 +169,13 @@ function Workspace({ api, root }: { api: Api; root: string }) {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const open = (next: string) => {
+  const open = (next: string, heading?: string) => {
     setNotice('');
     setPath(next);
+    setView('note');
+    setReveal(heading ? { heading, nonce: Date.now() } : null);
   };
+  const ficFolder = path ? ficOfPath(path) : null;
   const showLeft = left && !focus;
   const showRight = right && !focus && path !== null;
   return (
@@ -185,6 +198,25 @@ function Workspace({ api, root }: { api: Api; root: string }) {
             {SAVE_LABEL[save]}
           </output>
         )}
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="Outline"
+          aria-pressed={view === 'outline'}
+          disabled={!ficFolder}
+          onClick={() => setView(view === 'outline' ? 'note' : 'outline')}
+        >
+          <List size={16} strokeWidth={1.5} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="Graph"
+          aria-pressed={view === 'graph'}
+          onClick={() => setView(view === 'graph' ? 'note' : 'graph')}
+        >
+          <Network size={16} strokeWidth={1.5} aria-hidden="true" />
+        </button>
         <button
           type="button"
           className="icon-button"
@@ -273,25 +305,35 @@ function Workspace({ api, root }: { api: Api; root: string }) {
             </Button>
           </div>
         )}
+        {view === 'outline' && ficFolder && <OutlineView api={api} fic={ficFolder} onOpen={open} />}
+        {view === 'graph' && (
+          <GraphView api={api} tree={tree.data ?? []} fic={ficFolder} onOpen={open} />
+        )}
         {path ? (
-          <NoteEditor
-            key={`${path}:${reload}`}
-            api={api}
-            path={path}
-            notes={notes}
-            onOpen={open}
-            onNotice={setNotice}
-            onSave={setSave}
-            aiHost={aiHost}
-            aiCommands={aiCommands}
-            onAiStart={() => setRight(true)}
-            onAiApplied={() => setOffer(path)}
-            onAiSettings={() => setAiSettings(true)}
-          />
+          <div hidden={view !== 'note'}>
+            <NoteEditor
+              key={`${path}:${reload}`}
+              api={api}
+              path={path}
+              notes={notes}
+              onOpen={open}
+              onNotice={setNotice}
+              onSave={setSave}
+              aiHost={aiHost}
+              aiCommands={aiCommands}
+              onAiStart={() => setRight(true)}
+              onAiApplied={() => setOffer(path)}
+              onAiSettings={() => setAiSettings(true)}
+              reveal={reveal}
+              flushSave={flushSave}
+            />
+          </div>
         ) : (
-          <p className="muted writing-empty">
-            Open a note from the list, or press Ctrl+K to find one.
-          </p>
+          view === 'note' && (
+            <p className="muted writing-empty">
+              Open a note from the list, or press Ctrl+K to find one.
+            </p>
+          )
         )}
       </main>
       {showRight && path && (
@@ -312,13 +354,41 @@ function Workspace({ api, root }: { api: Api; root: string }) {
             onRestored={() => setReload((value) => value + 1)}
             onNotice={setNotice}
             onSummarize={() => aiCommands.current?.({ action: 'summarize', scope: 'chapter' })}
+            onExport={(target) =>
+              void (async () => {
+                // The export reads the saved note, so pending edits are saved first.
+                if (flushSave.current && !(await flushSave.current()))
+                  return setNotice('The note could not be saved, so nothing was exported.');
+                setExporting(target);
+              })()
+            }
           />
         </aside>
       )}
       <AiSettingsDialog api={api} open={aiSettings} onClose={() => setAiSettings(false)} />
+      {path && (
+        <ExportDialog api={api} path={path} target={exporting} onClose={() => setExporting(null)} />
+      )}
+      <ImportDialog
+        api={api}
+        open={importing}
+        tree={tree.data ?? []}
+        defaultFandom={path?.split('/')[0] ?? ''}
+        onClose={() => setImporting(false)}
+        onCreated={(next) => {
+          setImporting(false);
+          refresh();
+          open(next);
+        }}
+      />
       <Palette
         open={palette}
         notes={notes}
+        views={{
+          outline: ficFolder ? () => setView('outline') : null,
+          graph: () => setView('graph'),
+          importWiki: () => setImporting(true),
+        }}
         ai={
           chapter && path
             ? {
@@ -500,6 +570,10 @@ type AiHooks = {
   onAiSettings: () => void;
   /** A draft was applied to the note. */
   onAiApplied: () => void;
+  /** Saves the open note's pending edits; resolves false when they could not be saved. */
+  flushSave: MutableRefObject<(() => Promise<boolean>) | null>;
+  /** Scrolls to a scene heading once the note is open. */
+  reveal: { heading: string; nonce: number } | null;
 };
 
 function NoteEditor({
@@ -560,6 +634,8 @@ function EditorHost({
   onAiStart,
   onAiSettings,
   onAiApplied,
+  reveal,
+  flushSave,
 }: {
   api: Api;
   path: string;
@@ -575,6 +651,11 @@ function EditorHost({
   const isChapter = CHAPTER.test(path);
   const aiConfig = useAiConfig(api);
   const [initial] = useState(note.content);
+  useEffect(() => {
+    if (!reveal) return;
+    const at = headingOffset(editor.current?.text() ?? '', reveal.heading);
+    if (at !== null) editor.current?.select(at, at);
+  }, [reveal]);
   const [state, setState] = useState<SaveState>('saved');
   const [message, setMessage] = useState('');
   const queue = useRef<ReturnType<typeof createSaveQueue> | null>(null);
@@ -685,6 +766,15 @@ function EditorHost({
     },
   });
   useEffect(() => {
+    flushSave.current = async () => {
+      await queue.current?.flush();
+      return !queue.current?.pending();
+    };
+    return () => {
+      flushSave.current = null;
+    };
+  }, [flushSave]);
+  useEffect(() => {
     if (!isChapter) return;
     aiCommands.current = ai.run;
     return () => {
@@ -780,6 +870,7 @@ function Details({
   onRestored,
   onNotice,
   onSummarize,
+  onExport,
 }: {
   api: Api;
   path: string;
@@ -790,6 +881,7 @@ function Details({
   onRestored: () => void;
   onNotice: (text: string) => void;
   onSummarize: () => void;
+  onExport: (target: 'ao3' | 'ffn') => void;
 }) {
   const client = useQueryClient();
   const note = useQuery(noteQuery(api, path));
@@ -861,6 +953,31 @@ function Details({
           >
             {summary?.status === 'stale' ? 'Summarize again' : 'Summarize'}
           </Button>
+        </section>
+      )}
+      {(isChapter || path.endsWith('/Fic.md')) && ficOfPath(path) && (
+        <section>
+          <h2>Publish</h2>
+          <p className="fine">
+            {isChapter ? 'This chapter.' : 'The whole fic, chapters in order.'} Nothing is changed
+            in your notes.
+          </p>
+          <div className="writing-actions">
+            <Button
+              variant="secondary"
+              disabled={save === 'conflict'}
+              onClick={() => onExport('ao3')}
+            >
+              Copy for AO3
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={save === 'conflict'}
+              onClick={() => onExport('ffn')}
+            >
+              Export for FFN
+            </Button>
+          </div>
         </section>
       )}
       {fandom && (
@@ -962,12 +1079,14 @@ function Details({
 function Palette({
   open,
   notes,
+  views,
   ai,
   onClose,
   onOpen,
 }: {
   open: boolean;
   notes: NoteRef[];
+  views: { outline: (() => void) | null; graph: () => void; importWiki: () => void };
   /** The open chapter's AI commands, when a chapter is open. */
   ai: {
     run: MutableRefObject<((run: AiRun) => void) | null>;
@@ -1020,6 +1139,40 @@ function Palette({
           ))}
         </ul>
       </form>
+      <fieldset className="writing-ai-palette">
+        <legend>Views</legend>
+        <div className="writing-actions">
+          {views.outline && (
+            <Button
+              variant="secondary"
+              onClick={() => {
+                onClose();
+                views.outline?.();
+              }}
+            >
+              Open outline
+            </Button>
+          )}
+          <Button
+            variant="secondary"
+            onClick={() => {
+              onClose();
+              views.graph();
+            }}
+          >
+            Open graph
+          </Button>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              onClose();
+              views.importWiki();
+            }}
+          >
+            Import from wiki…
+          </Button>
+        </div>
+      </fieldset>
       {ai && (
         <fieldset className="writing-ai-palette">
           <legend>AI on this scene</legend>

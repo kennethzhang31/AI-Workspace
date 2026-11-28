@@ -21,8 +21,12 @@ import type {
   EvalTrial,
   EvalTrialSummary,
   LibraryConfig,
+  LibraryExportInput,
+  LibraryExportResult,
+  LibraryGraph,
   LibraryHistoryEntry,
   LibraryNote,
+  LibraryOutline,
   LibrarySearchHit,
   LibraryTreeNode,
   MailAccount,
@@ -52,6 +56,7 @@ import type {
   WritingChapterSummary,
   WritingConfig,
   WritingEvent,
+  WritingImportInput,
   WritingProposal,
   WritingRunInput,
   WritingSettings,
@@ -454,6 +459,12 @@ export function createApi() {
       }) => request<{ path: string; created: string[] }>('library/create', value),
       diverge: (canonPath: string, ficPath: string) =>
         request<{ path: string }>('library/diverge', { canonPath, ficPath }),
+      exportStory: (value: LibraryExportInput) =>
+        request<LibraryExportResult>('library/export', value),
+      outline: (fic: string) =>
+        request<LibraryOutline>(`library/outline?${new URLSearchParams({ fic })}`),
+      graph: (scope: string) =>
+        request<LibraryGraph>(`library/graph?${new URLSearchParams({ scope })}`),
       ai: {
         config: () => request<WritingConfig>('library/ai/config'),
         saveSettings: (settings: WritingSettings) =>
@@ -469,6 +480,13 @@ export function createApi() {
         /** Extract: applies the chosen changes (by index) to the fic's notes. */
         acceptOps: (proposalId: string, ops: number[]) =>
           request<WritingAcceptOpsResult>('library/ai/accept', { proposalId, ops }),
+        /** Import: creates the reviewed note; fails with 409 when the title is taken. */
+        acceptNote: (proposalId: string, title: string, content: string) =>
+          request<{ path: string; version: string }>('library/ai/accept', {
+            proposalId,
+            title,
+            content,
+          }),
         stop: (proposalId: string) => request('library/ai/stop', { proposalId }),
         discard: (proposalId: string) => request('library/ai/discard', { proposalId }),
         accept: (proposalId: string, text: string, baseVersion: string) =>
@@ -479,7 +497,7 @@ export function createApi() {
           }),
         /** Streams one run. Resolves when the stream ends; `receive` sees every event. */
         async run(
-          input: WritingRunInput,
+          input: WritingRunInput | WritingImportInput,
           signal: AbortSignal,
           receive: (event: WritingEvent) => void,
         ) {

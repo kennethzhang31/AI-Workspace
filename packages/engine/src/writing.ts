@@ -12,18 +12,21 @@ import {
   type WritingConfig,
   type WritingEvent,
   type WritingGroup,
+  type WritingImportInput,
   type WritingProposal,
   type WritingSettings,
   type WritingSummary,
   writingAcceptInput,
   writingDiscardInput,
+  writingImportInput,
   writingRunInput,
   writingSettingsSchema,
   writingStopInput,
 } from '@ai-workspace/shared';
 import type { ChatProvider } from './chat.js';
-import type { LibraryEngine } from './library.js';
-import { createGenerator } from './writing-ai.js';
+import { type ChatToolDeps, ToolError, webFetch } from './chat-tools.js';
+import { type LibraryEngine, segmentName } from './library.js';
+import { createGenerator, type WritingTool } from './writing-ai.js';
 import {
   assemble,
   beatsBlock,
@@ -34,6 +37,7 @@ import {
   readSummary,
 } from './writing-context.js';
 import { applyExtractOps, parseCheck, parseExtract } from './writing-continuity.js';
+import { IMPORT_SYSTEM, importPrompt, parseImport } from './writing-import.js';
 import { vaultTools } from './writing-tools.js';
 
 export interface WritingAiOptions {
@@ -43,6 +47,8 @@ export interface WritingAiOptions {
   /** Which live runtimes are installed; the agent host's cached probe. */
   runtimes: () => Promise<{ runtime: string; available: boolean; detail: string }[]>;
   createAgent?: (runtime: 'claude' | 'codex' | 'opencode') => LiveAgent;
+  /** Network hooks for wiki import; tests pass fakes so nothing leaves the machine. */
+  fetchDeps?: ChatToolDeps;
 }
 
 const GROUP: Record<WritingAction, WritingGroup> = {
@@ -53,6 +59,7 @@ const GROUP: Record<WritingAction, WritingGroup> = {
   check: 'check',
   extract: 'extract',
   summarize: 'extract',
+  import: 'extract',
 };
 /** Actions whose result is text applied to the note; the others have their own way of ending. */
 const TEXT_ACTIONS: WritingAction[] = ['draft', 'continue', 'improve', 'rewrite'];
@@ -119,6 +126,173 @@ export function createWritingAi(options: WritingAiOptions) {
     return model;
   }
 
+  /** Runs the model for a proposal, streaming its events in order whatever the model's pace. */
+  async function generate(
+    proposal: WritingProposal,
+    job: {
+      backend: WritingBackend;
+      model: string | null;
+      system: string;
+      prompt: string;
+      tools: WritingTool[];
+      signal: AbortSignal;
+      controller: AbortController;
+      emit: (event: WritingEvent) => Promise<void>;
+    },
+  ) {
+    let bytes = 0;
+    let overLimit = false;
+    const queue: WritingEvent[] = [];
+    let sending: Promise<void> = Promise.resolve();
+    const flush = () => {
+      sending = sending.then(async () => {
+        for (let event = queue.shift(); event; event = queue.shift())
+          await job.emit(event).catch(() => {});
+      });
+      return sending;
+    };
+    const result = await generator.generate({
+      backend: job.backend,
+      model: job.model,
+      system: job.system,
+      prompt: job.prompt,
+      tools: job.tools,
+      signal: job.signal,
+      onText: (text) => {
+        if (overLimit) return;
+        bytes += Buffer.byteLength(text);
+        if (bytes > CHAT_LIMITS.assistantBytes) {
+          overLimit = true;
+          job.controller.abort();
+          return;
+        }
+        proposal.output += text;
+        queue.push({ event: 'proposal.delta', proposalId: proposal.id, text });
+        void flush();
+      },
+      onReset: () => {
+        bytes = 0;
+        overLimit = false;
+        proposal.output = '';
+        queue.push({ event: 'proposal.reset', proposalId: proposal.id });
+        void flush();
+      },
+      onTool: (call) => {
+        proposal.tools.push({
+          ...call,
+          result: call.result.slice(0, WRITING_LIMITS.toolResultStored),
+        });
+        queue.push({ event: 'proposal.tool', proposalId: proposal.id, call });
+        void flush();
+      },
+    });
+    await flush();
+    return { result, overLimit };
+  }
+
+  /** Wiki import: fetch the page, have the model draft a new canon note, and keep it as a proposal. */
+  async function beginImport(request: WritingImportInput) {
+    const fandom = segmentName(request.fandom, 'fandom');
+    if (fandom === 'Crossovers')
+      throw new WorkspaceError(400, 'Choose a fandom, not Crossovers', 'invalid_request');
+    // One import per folder at a time; it is the proposal's path until the note is named.
+    const key = `${fandom}/Canon/${request.type}`;
+    if (active.has(key)) throw busy();
+    const choice = request.backend ?? settings().actions.extract;
+    const model = await availability(choice.backend, choice.model);
+    if (active.has(key)) throw busy();
+    const proposal: WritingProposal = {
+      id: randomUUID(),
+      action: 'import',
+      mode: null,
+      path: key,
+      baseVersion: '',
+      range: { from: 0, to: 0 },
+      original: '',
+      lead: '',
+      trail: '',
+      report: null,
+      output: '',
+      backend: choice.backend,
+      model,
+      status: 'streaming',
+      error: null,
+      context: [{ label: 'Wiki page', chars: 0, sources: [request.url] }],
+      tools: [],
+      createdAt: new Date().toISOString(),
+    };
+    save(proposal);
+    const controller = new AbortController();
+    active.set(key, { proposalId: proposal.id, controller });
+    return {
+      proposal,
+      abort: () => controller.abort(),
+      async run(emit: (event: WritingEvent) => Promise<void>) {
+        const signal = AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(WRITING_LIMITS.totalMs),
+        ]);
+        try {
+          await emit({ event: 'proposal.started', proposal: { ...proposal } });
+          let page: string;
+          try {
+            page = await webFetch(request.url, options.fetchDeps ?? {}, signal);
+          } catch (error) {
+            if (signal.aborted) throw error;
+            throw new Error(error instanceof ToolError ? error.message : 'Fetch failed');
+          }
+          if (!page.trim()) throw new Error('The page has no readable text');
+          const section = proposal.context[0];
+          if (section) section.chars = page.length;
+          const { result, overLimit } = await generate(proposal, {
+            backend: choice.backend,
+            model,
+            system: IMPORT_SYSTEM,
+            prompt: importPrompt(request, page),
+            tools: [],
+            signal,
+            controller,
+            emit,
+          });
+          proposal.output = result.text || proposal.output.trim();
+          proposal.status = overLimit
+            ? 'failed'
+            : result.status === 'completed'
+              ? 'ready'
+              : result.status;
+          proposal.error = overLimit
+            ? 'The draft is longer than the limit'
+            : (result.error ?? null);
+          if (proposal.status === 'ready' && !proposal.output.trim()) proposal.status = 'refused';
+          if (proposal.status === 'ready') {
+            const note = parseImport(proposal.output, { ...request, fandom });
+            if (note) {
+              proposal.report = { note };
+              proposal.path = note.path;
+            } else {
+              proposal.status = 'failed';
+              proposal.error = 'bad_output';
+            }
+          }
+        } catch (error) {
+          proposal.status = 'failed';
+          proposal.error = error instanceof Error ? error.message : 'Import failed';
+        } finally {
+          active.delete(key);
+          try {
+            save(proposal);
+          } catch {
+            // The result still reaches the open page.
+          }
+        }
+        await emit({
+          event: proposal.status === 'ready' ? 'proposal.completed' : 'proposal.failed',
+          proposal: { ...proposal },
+        }).catch(() => {});
+      },
+    };
+  }
+
   return {
     settings,
     async config(): Promise<WritingConfig> {
@@ -160,6 +334,8 @@ export function createWritingAi(options: WritingAiOptions) {
 
     /** Validates a run and claims the note; call `run` on the result to stream it. */
     async begin(input: unknown) {
+      if ((input as { action?: unknown } | null)?.action === 'import')
+        return beginImport(writingImportInput.parse(input));
       const request = writingRunInput.parse(input);
       if (active.has(request.path)) throw busy();
       const choice = request.backend ?? settings().actions[GROUP[request.action]];
@@ -210,8 +386,6 @@ export function createWritingAi(options: WritingAiOptions) {
         proposal,
         abort: () => controller.abort(),
         async run(emit: (event: WritingEvent) => Promise<void>) {
-          let bytes = 0;
-          let overLimit = false;
           let stored = false;
           const signal = AbortSignal.any([
             controller.signal,
@@ -219,52 +393,16 @@ export function createWritingAi(options: WritingAiOptions) {
           ]);
           try {
             await emit({ event: 'proposal.started', proposal: { ...proposal } });
-            // Events are sent in order, one at a time, whatever the model's pace.
-            const queue: WritingEvent[] = [];
-            let sending: Promise<void> = Promise.resolve();
-            const flush = () => {
-              sending = sending.then(async () => {
-                for (let event = queue.shift(); event; event = queue.shift())
-                  await emit(event).catch(() => {});
-              });
-              return sending;
-            };
-            const result = await generator.generate({
+            const { result, overLimit } = await generate(proposal, {
               backend: choice.backend,
               model,
               system: prepared.system,
               prompt: prepared.prompt,
               tools: proposal.action === 'summarize' ? [] : vaultTools(library, request.path),
               signal,
-              onText: (text) => {
-                if (overLimit) return;
-                bytes += Buffer.byteLength(text);
-                if (bytes > CHAT_LIMITS.assistantBytes) {
-                  overLimit = true;
-                  controller.abort();
-                  return;
-                }
-                proposal.output += text;
-                queue.push({ event: 'proposal.delta', proposalId: proposal.id, text });
-                void flush();
-              },
-              onReset: () => {
-                bytes = 0;
-                overLimit = false;
-                proposal.output = '';
-                queue.push({ event: 'proposal.reset', proposalId: proposal.id });
-                void flush();
-              },
-              onTool: (call) => {
-                proposal.tools.push({
-                  ...call,
-                  result: call.result.slice(0, WRITING_LIMITS.toolResultStored),
-                });
-                queue.push({ event: 'proposal.tool', proposalId: proposal.id, call });
-                void flush();
-              },
+              controller,
+              emit,
             });
-            await flush();
             proposal.output = result.text || proposal.output.trim();
             if (proposal.action === 'continue' || proposal.mode === 'prose') {
               const parts = insertParts(
@@ -361,7 +499,12 @@ export function createWritingAi(options: WritingAiOptions) {
       return found;
     },
     /** Text results replace a range of the note; Extract takes the indices of changes to apply. */
-    accept(input: unknown): { version: string; content: string } | WritingAcceptOpsResult {
+    accept(
+      input: unknown,
+    ):
+      | { version: string; content: string }
+      | WritingAcceptOpsResult
+      | { path: string; version: string } {
       const parsed = writingAcceptInput.parse(input);
       const proposal = load(parsed.proposalId);
       if ('ops' in parsed) {
@@ -379,6 +522,21 @@ export function createWritingAi(options: WritingAiOptions) {
         if (report.ops.every((op) => op.applied)) proposal.status = 'accepted';
         save(proposal);
         return result;
+      }
+      if ('title' in parsed) {
+        const report = proposal.report;
+        if (proposal.action !== 'import' || !report || !('note' in report))
+          throw new WorkspaceError(400, 'This result is not a note to create', 'invalid_request');
+        if (proposal.status !== 'ready')
+          throw new WorkspaceError(409, 'This note cannot be created', 'not_ready');
+        // The title is the user's to change; the folder is the one the import was made for.
+        const folder = report.note.path.split('/').slice(0, -1).join('/');
+        const path = `${folder}/${segmentName(parsed.title.replace(/\.md$/i, ''), 'title')}.md`;
+        const { version } = library.write({ path, content: parsed.content, baseVersion: null });
+        proposal.status = 'accepted';
+        proposal.path = path;
+        save(proposal);
+        return { path, version };
       }
       if (!TEXT_ACTIONS.includes(proposal.action))
         throw new WorkspaceError(400, 'This result is not applied as text', 'invalid_request');

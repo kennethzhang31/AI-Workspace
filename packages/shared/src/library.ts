@@ -64,7 +64,7 @@ export type WritingBackend = (typeof WRITING_BACKENDS)[number];
 /** Which setting an action uses: Draft and Continue share one, Improve and Rewrite another. */
 export const WRITING_GROUPS = ['draft', 'improve', 'check', 'extract'] as const;
 export type WritingGroup = (typeof WRITING_GROUPS)[number];
-export const WRITING_ACTIONS = [
+export const WRITING_RUN_ACTIONS = [
   'draft',
   'continue',
   'improve',
@@ -73,6 +73,9 @@ export const WRITING_ACTIONS = [
   'extract',
   'summarize',
 ] as const;
+/** Every kind of proposal; `import` makes a new canon note from a wiki page. */
+export const WRITING_ACTIONS = [...WRITING_RUN_ACTIONS, 'import'] as const;
+export type WritingRunAction = (typeof WRITING_RUN_ACTIONS)[number];
 export type WritingAction = (typeof WRITING_ACTIONS)[number];
 export const WRITING_LIMITS = {
   /** Characters of assembled context sent to a model. */
@@ -108,7 +111,7 @@ export const writingSettingsSchema = z
   .strict();
 export const writingRunInput = z
   .object({
-    action: z.enum(WRITING_ACTIONS),
+    action: z.enum(WRITING_RUN_ACTIONS),
     path: libraryPath,
     /** Cursor position in the note, in UTF-16 units. */
     offset: z.number().int().min(0).max(LIBRARY_LIMITS.noteBytes),
@@ -130,6 +133,20 @@ export const writingRunInput = z
     backend: writingChoice.optional(),
   })
   .strict();
+/** Wiki import: fetch a page and draft a new canon note from it. */
+export const writingImportInput = z
+  .object({
+    action: z.literal('import'),
+    url: z
+      .string()
+      .trim()
+      .max(2048)
+      .refine((value) => /^https?:\/\//i.test(value), 'Only http and https URLs are allowed'),
+    fandom: title,
+    type: z.enum(['Characters', 'Places', 'Factions', 'Items', 'Lore', 'Timeline']),
+    backend: writingChoice.optional(),
+  })
+  .strict();
 export const writingStopInput = z.object({ proposalId: z.string().uuid() }).strict();
 export const writingDiscardInput = writingStopInput;
 const writingAcceptText = z
@@ -146,11 +163,20 @@ const writingAcceptOps = z
     ops: z.array(z.number().int().min(0).max(WRITING_LIMITS.extractOps)).min(1).max(60),
   })
   .strict();
-export const writingAcceptInput = z.union([writingAcceptText, writingAcceptOps]);
+/** Import: the title and text of the new canon note, as edited in the review. */
+const writingAcceptNote = z
+  .object({
+    proposalId: z.string().uuid(),
+    title: z.string().trim().min(1).max(200),
+    content: z.string().max(LIBRARY_LIMITS.noteBytes),
+  })
+  .strict();
+export const writingAcceptInput = z.union([writingAcceptText, writingAcceptOps, writingAcceptNote]);
 
 export type WritingSettings = z.infer<typeof writingSettingsSchema>;
 export type WritingChoice = z.infer<typeof writingChoice>;
 export type WritingRunInput = z.infer<typeof writingRunInput>;
+export type WritingImportInput = z.infer<typeof writingImportInput>;
 export type WritingBackendStatus = {
   backend: WritingBackend;
   available: boolean;
@@ -199,7 +225,9 @@ export type ExtractReportOp = ExtractOp & {
 };
 export type WritingReport =
   | { issues: CheckIssue[] }
-  | { ops: ExtractReportOp[]; rejected: string[] };
+  | { ops: ExtractReportOp[]; rejected: string[] }
+  /** Import: the note to create, and the page it came from. */
+  | { note: { path: string; content: string; source: string } };
 export type WritingAcceptOpsResult = {
   applied: { index: number; path: string }[];
   failed: { index: number; error: string }[];
@@ -265,3 +293,56 @@ export type WritingEvent =
   | { event: 'proposal.tool'; proposalId: string; call: WritingToolRecord }
   | { event: 'proposal.completed'; proposal: WritingProposal }
   | { event: 'proposal.failed'; proposal: WritingProposal };
+
+// --- views and export --------------------------------------------------------------------
+export const LIBRARY_VIEW_LIMITS = { graphNodes: 1500 } as const;
+export const libraryExportInput = z
+  .object({
+    /** A chapter, or a Fic.md for the whole fic. */
+    path: libraryPath,
+    target: z.enum(['ao3', 'ffn']),
+    format: z.enum(['html', 'txt']).optional(),
+    sceneBreaks: z.enum(['rule', 'stars', 'headings']).optional(),
+  })
+  .strict();
+export type LibraryExportInput = z.infer<typeof libraryExportInput>;
+export type LibraryExportResult = {
+  target: 'ao3' | 'ffn';
+  format: 'html' | 'txt';
+  /** The text to post or save: an HTML fragment (AO3), a document (FFN html) or plain text. */
+  body: string;
+  /** Labelled fields to copy one by one. */
+  metadata: { key: string; label: string; value: string }[];
+  warnings: string[];
+  words: number;
+  chapters: number;
+};
+export type LibraryOutlineScene = {
+  heading: string | null;
+  card: { gist: string; pov: string; place: string; characters: string[]; threads: string[] };
+  words: number;
+};
+export type LibraryOutline = {
+  fic: string;
+  chapters: {
+    path: string;
+    title: string;
+    words: number;
+    summary: WritingSummaryStatus;
+    scenes: LibraryOutlineScene[];
+  }[];
+  threads: { name: string; path: string | null; status: string | null; chapters: string[] }[];
+  words: number;
+};
+export type LibraryGraphNode = {
+  path: string;
+  title: string;
+  type: string;
+  fandom: string | null;
+  fic: string | null;
+};
+export type LibraryGraph = {
+  nodes: LibraryGraphNode[];
+  edges: { from: string; to: string; kind?: 'override' }[];
+  truncated: boolean;
+};

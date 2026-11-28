@@ -1,8 +1,8 @@
 import {
   WorkspaceError,
   WRITING_LIMITS,
-  type WritingAction,
   type WritingContextSection,
+  type WritingRunAction,
   type WritingSummary,
 } from '@ai-workspace/shared';
 import type { LibraryEngine } from './library.js';
@@ -429,7 +429,7 @@ export interface AssembleInput {
   library: LibraryEngine;
   path: string;
   offset: number;
-  action: WritingAction;
+  action: WritingRunAction;
   selection?: { from: number; to: number } | undefined;
   instruction?: string | undefined;
   gist?: string | undefined;

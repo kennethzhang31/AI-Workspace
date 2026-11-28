@@ -8,6 +8,7 @@ import {
   agentRuntimeSchema,
   LIBRARY_LIMITS,
   LIVE_LIMITS,
+  libraryExportInput,
   MAIL_LIMITS,
   MAX_BODY_BYTES,
   mailOlderInput,
@@ -47,6 +48,8 @@ import {
 import { serveWebDist } from './static.js';
 import { createWorktrees, type Worktrees } from './worktrees.js';
 import { createWritingAi, type WritingAi } from './writing.js';
+import { exportStory } from './writing-export.js';
+import { graph, outline } from './writing-views.js';
 
 /** How many sessions one outcomes view checks for a merge, and how soon one is checked again. */
 const MERGE_CHECKS = 20;
@@ -488,6 +491,11 @@ export function createApp(options: EngineOptions) {
   app.post('/api/v1/library/restore', (c) => c.json(writing.restore(input(c))));
   app.post('/api/v1/library/create', (c) => c.json(writing.create(input(c)), 201));
   app.post('/api/v1/library/diverge', (c) => c.json(writing.diverge(input(c)), 201));
+  app.post('/api/v1/library/export', (c) =>
+    c.json(exportStory(writing, libraryExportInput.parse(input(c)))),
+  );
+  app.get('/api/v1/library/outline', (c) => c.json(outline(writing, c.req.query('fic') ?? '')));
+  app.get('/api/v1/library/graph', (c) => c.json(graph(writing, c.req.query('scope') ?? '')));
   app.get('/api/v1/library/ai/config', async (c) => c.json(await writingAi.config()));
   app.post('/api/v1/library/ai/settings', (c) => c.json(writingAi.setSettings(input(c))));
   app.get('/api/v1/library/ai/proposals', (c) =>

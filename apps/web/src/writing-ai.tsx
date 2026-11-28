@@ -8,6 +8,7 @@ import type {
   WritingConfig,
   WritingGroup,
   WritingProposal,
+  WritingRunAction,
   WritingSettings,
 } from '@ai-workspace/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -44,6 +45,7 @@ const ACTION_LABEL: Record<WritingAction, string> = {
   check: 'Canon check',
   extract: 'Update bible',
   summarize: 'Summarize',
+  import: 'Import from wiki',
 };
 /** Results the person applies as text; the others have their own panels or are stored at once. */
 const TEXT_ACTIONS: WritingAction[] = ['draft', 'continue', 'improve', 'rewrite'];
@@ -57,7 +59,7 @@ const FAILURE: Record<string, string> = {
 };
 
 export type AiRun = {
-  action: WritingAction;
+  action: WritingRunAction;
   mode?: 'beats' | 'prose';
   instruction?: string;
   gist?: string;

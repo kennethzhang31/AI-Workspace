@@ -458,3 +458,152 @@
 .writing-summary {
   white-space: pre-wrap;
 }
+
+/* Outline, graph, export and import. */
+.writing-outline h2 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+.writing-outline-chapter h3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin: 16px 0 6px;
+}
+.writing-link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.writing-link-button:hover {
+  text-decoration: underline;
+}
+.writing-link-button:focus-visible,
+.writing-scene:focus-visible,
+.writing-node-dot:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.writing-scenes {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.writing-scene {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.writing-scene:hover {
+  background: var(--fill);
+}
+.writing-grid-wrap {
+  overflow-x: auto;
+}
+.writing-grid {
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.writing-grid th,
+.writing-grid td {
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: center;
+  white-space: nowrap;
+}
+.writing-grid th[scope="row"] {
+  text-align: left;
+}
+.writing-grid td {
+  color: var(--accent);
+}
+.writing-graph-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-bottom: 8px;
+}
+.writing-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.writing-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+.writing-graph-svg {
+  width: 100%;
+  height: min(70vh, 640px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  cursor: grab;
+  touch-action: none;
+}
+.writing-edge {
+  stroke: var(--muted);
+  stroke-width: 1;
+}
+.writing-edge-override {
+  stroke-dasharray: 4 3;
+  stroke: var(--accent);
+}
+.writing-node-dot {
+  cursor: pointer;
+}
+.writing-node-label {
+  fill: var(--foreground);
+  font-size: 11px;
+  pointer-events: none;
+}
+.writing-field {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+.writing-field-value {
+  margin: 2px 0 0;
+  max-height: 6em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.writing-warnings {
+  margin: 8px 0;
+  padding: 8px 12px 8px 28px;
+  border-radius: var(--radius-small);
+  background: var(--warning-surface);
+  color: var(--warning);
+}
+.writing-import-text {
+  width: 100%;
+  font: 13px var(--mono);
+}
+@media (prefers-reduced-motion: reduce) {
+  .writing-node-dot {
+    transition: none;
+  }
+}
