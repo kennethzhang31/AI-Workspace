@@ -1,0 +1,172 @@
+/* AI Workspace look for the stageshow kit. The kit's tokens are mapped onto the
+   app's own tokens from styles.css, so every stage follows data-theme and
+   data-mode live. Unlayered on purpose: the kit's tokens sit in @layer
+   stageshow, and unlayered rules win over layered ones. Shadows are hairlines
+   only, because the app draws no shadows on dark. */
+
+.aiw .ss-stage {
+  --ss-canvas: var(--background);
+  --ss-surface: var(--surface);
+  --ss-chrome: var(--sidebar);
+  --ss-raised: var(--surface-raised);
+  --ss-well: var(--background);
+  --ss-fill: color-mix(in srgb, var(--foreground) 8%, var(--surface));
+
+  --ss-ink-1: color-mix(in srgb, var(--foreground) 4%, transparent);
+  --ss-ink-2: color-mix(in srgb, var(--foreground) 6%, transparent);
+  --ss-ink-3: color-mix(in srgb, var(--foreground) 9%, transparent);
+  --ss-ink-4: color-mix(in srgb, var(--foreground) 13%, transparent);
+  --ss-ink-5: color-mix(in srgb, var(--foreground) 18%, transparent);
+
+  --ss-line: var(--border);
+  --ss-line-faint: color-mix(in srgb, var(--foreground) 5%, transparent);
+  --ss-text: var(--muted);
+  --ss-text-strong: var(--foreground);
+  --ss-text-faint: var(--subtle);
+  --ss-icon: var(--muted);
+  --ss-icon-faint: var(--subtle);
+
+  --ss-accent: var(--accent);
+  --ss-accent-2: var(--accent);
+  --ss-accent-soft: var(--accent-surface);
+  --ss-accent-text: var(--accent);
+  --ss-success: var(--success);
+  --ss-success-soft: var(--success-surface);
+  --ss-success-text: var(--success);
+  --ss-danger: var(--danger);
+  --ss-danger-soft: var(--danger-surface);
+  --ss-danger-text: var(--danger);
+  --ss-warning: var(--warning);
+  --ss-warning-soft: var(--warning-surface);
+  --ss-warning-text: var(--warning);
+
+  --ss-shadow-window: 0 0 0 1px var(--border);
+  --ss-shadow-hero: 0 0 0 1px var(--border);
+  --ss-shadow-satellite: 0 0 0 1px var(--border);
+  --ss-shadow-ground: 0 0 0 1px var(--border);
+  --ss-shadow-card: 0 0 0 1px var(--border);
+  --ss-shadow-float: 0 0 0 1px var(--border);
+  --ss-shadow-lift: 0 0 0 1px var(--control-border);
+
+  --ss-font: var(--font-body);
+  --ss-mono: var(--mono);
+  --ss-radius-sm: 6px;
+  --ss-radius-md: var(--radius-small);
+  --ss-radius-lg: var(--radius-surface);
+  --ss-radius-window: var(--radius-surface);
+  --ss-control: 30px;
+  --ss-row: 26px;
+
+  color: var(--foreground);
+  background: transparent;
+}
+
+.aiw-host .ss-fit {
+  height: auto;
+}
+
+/* Shared faux-app atoms, drawn from the app's own classes in workbench.css */
+.aiw .aiw-mono {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0;
+}
+
+.aiw .aiw-caption {
+  font-size: 11px;
+  color: var(--subtle);
+  font-weight: 500;
+}
+
+.aiw .aiw-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--radius-small);
+  border: 1px solid var(--control-border);
+  background: var(--surface);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+.aiw .aiw-btn[data-kind="primary"] {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-ink);
+}
+
+.aiw .aiw-btn[data-kind="ghost"] {
+  background: transparent;
+  color: var(--muted);
+}
+
+.aiw .aiw-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  background: var(--fill);
+  color: var(--muted);
+  box-sizing: border-box;
+}
+
+.aiw .aiw-badge[data-tone="warning"] {
+  background: var(--warning-surface);
+  color: var(--warning);
+}
+
+.aiw .aiw-badge[data-tone="success"] {
+  background: var(--success-surface);
+  color: var(--success);
+}
+
+.aiw .aiw-runtime {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.aiw .aiw-dot {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--claude);
+}
+
+.aiw .aiw-dot[data-runtime="codex"] {
+  background: var(--codex);
+}
+
+.aiw .aiw-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  box-sizing: border-box;
+}
+
+.aiw .aiw-ruled > * + * {
+  border-top: 1px solid var(--border);
+}
+
+/* Window lights: neutral hairline rings, not the platform's colours. The
+   workstation is a browser app, so the traffic lights carry no colour. */
+.aiw .ss-window__dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 28%, transparent);
+}

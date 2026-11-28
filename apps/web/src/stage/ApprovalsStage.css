@@ -1,0 +1,166 @@
+/* Scoped under .ap: one window, the request card in its body. */
+.ap .ss-stage {
+  overflow: hidden;
+}
+
+.ap .ap-win {
+  position: absolute;
+  left: 20px;
+  top: 20px;
+  width: 560px;
+  height: 320px;
+}
+
+.ap .ss-stage[data-layout="compact"] .ap-win {
+  left: 16px;
+  top: 16px;
+  width: 326px;
+  height: 282px;
+}
+
+.ap .ap-body {
+  position: relative;
+  box-sizing: border-box;
+  height: 100%;
+  padding: 16px;
+}
+
+.ap .ap-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+}
+
+.ap .ap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 22px;
+}
+
+.ap .ap-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.ap .ap-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: -4px;
+}
+
+.ap .ap-expires {
+  color: var(--muted);
+}
+
+.ap .ap-facts {
+  display: grid;
+  grid-template-columns: 124px minmax(0, 1fr);
+  row-gap: 8px;
+  column-gap: 12px;
+  margin: 0;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.ap .ap-facts dt {
+  color: var(--muted);
+}
+
+.ap .ap-facts dd {
+  margin: 0;
+  color: var(--foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ap .ap-code {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--background);
+  color: var(--foreground);
+  line-height: 18px;
+  white-space: pre;
+  overflow: hidden;
+}
+
+.ap .ap-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: auto;
+}
+
+.ap .ap-used {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--success);
+  white-space: nowrap;
+}
+
+.ap .ap-buttons {
+  display: inline-flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* Narrow column: the facts can shrink, code wraps, the actions wrap under the note */
+.ap .ap-card,
+.ap .ap-body {
+  min-width: 0;
+}
+
+.ap .ss-stage[data-layout="compact"] .ap-facts {
+  grid-template-columns: 112px minmax(0, 1fr);
+  font-size: 11px;
+}
+
+.ap .ss-stage[data-layout="compact"] .ap-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ap .ap-foot {
+  flex-wrap: wrap;
+}
+
+/* Earlier approvals, filler under the request: the pane keeps its rows while the request comes and goes */
+.ap .ap-earlier {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 16px;
+}
+
+.ap .ap-meta {
+  font-size: 11px;
+  color: var(--subtle);
+}
+
+/* The request fills the pane, so it wraps to the column instead of its longest line */
+.ap .ss-swap {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.ap .ss-swap__in,
+.ap .ss-swap__out {
+  width: 100%;
+  height: 100%;
+}
+
+.ap .ap-count {
+  font-size: 11px;
+  color: var(--subtle);
+}

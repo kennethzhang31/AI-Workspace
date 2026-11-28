@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=AI Workspace
+Comment=Desktop shell for the local AI Workspace engine
+# Run from the checkout; for an AppImage use Exec=/path/to/AI-Workspace.AppImage instead.
+Exec=pnpm --dir /srv/data/repos/ai-workspace --filter @ai-workspace/desktop start
+Icon=/srv/data/repos/ai-workspace/apps/desktop/assets/icon.png
+Terminal=false
+Categories=Development;
+StartupWMClass=ai-workspace

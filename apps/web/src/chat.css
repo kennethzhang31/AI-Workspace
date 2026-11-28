@@ -1,0 +1,283 @@
+/* Chat: a plain transcript on the page, the user's turns on a raised surface, and the composer as
+   the one raised object. Rules are scoped under .chat-workspace so they win over desk.css, which
+   loads after this sheet and restates the shared recipes. */
+/* The sidebar's chat list keeps the width of the project list beneath it. */
+.sidebar-chats {
+  display: grid;
+  gap: 2px;
+  flex: none;
+  min-width: 0;
+  margin-top: 2px;
+  padding-left: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.sidebar-chats .session-option {
+  width: 100%;
+}
+.chat-workspace {
+  min-width: 0;
+}
+/* Entry views (no chat selected, or a chat with no messages yet): the content is centred vertically
+   in the pane below the top bar, between the page title or chat heading and the bottom. The pane
+   fills the viewport, so there is room to centre in; a taller content simply scrolls as before. */
+.main-content:has(.chat-workspace[data-entry]) {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100dvh - 49px);
+}
+.chat-workspace[data-entry] {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+}
+.chat-workspace[data-entry] > .empty-stage,
+.chat-workspace[data-entry] > .chat-composer {
+  margin-block: auto;
+}
+@media (max-width: 720px) {
+  /* On a phone the sidebar header stacks above the connection bar. */
+  .main-content:has(.chat-workspace[data-entry]) {
+    min-height: calc(100dvh - 98px);
+  }
+}
+.chat-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  flex-wrap: wrap;
+  gap: 24px;
+}
+.chat-heading h2 {
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 500;
+}
+.chat-heading .fine {
+  margin-top: 4px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--subtle);
+}
+.chat-move {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.chat-move label {
+  width: 100%;
+}
+.chat-move select {
+  max-width: 240px;
+}
+.chat-workspace select {
+  min-height: 36px;
+}
+.chat-transcript {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 32px;
+}
+.chat-workspace .chat-transcript > .chat-message {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.chat-workspace .chat-message header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+.chat-workspace .chat-message header strong {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.chat-workspace .chat-message header .fine {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--subtle);
+}
+.chat-workspace .chat-message > p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.chat-workspace .chat-assistant > p {
+  font-size: 15px;
+  line-height: 24px;
+  color: var(--foreground);
+}
+/* Model thinking: collapsed, subdued, and scrolled rather than growing the transcript. */
+.chat-workspace .chat-thinking {
+  min-width: 0;
+  max-width: 100%;
+}
+.chat-workspace .chat-thinking summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+.chat-workspace .chat-thinking-text {
+  margin-top: 4px;
+  max-height: 240px;
+  overflow: auto;
+  padding: 8px 12px;
+  border-radius: var(--radius-small);
+  background: var(--fill);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.chat-workspace .chat-user {
+  justify-items: end;
+  justify-self: end;
+  max-width: min(85%, 640px);
+}
+.chat-workspace .chat-user header {
+  justify-content: flex-end;
+}
+.chat-workspace .chat-user p {
+  padding: 12px 16px;
+  border-radius: var(--radius-surface);
+  background: var(--surface-raised);
+}
+.chat-workspace .chat-composer {
+  display: grid;
+  gap: 8px;
+  padding: 12px 12px 8px 16px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-surface);
+  /* Frosted: translucent so the pixel field blurs behind the composer. */
+  background: var(--composer-glass);
+  -webkit-backdrop-filter: blur(var(--composer-blur));
+  backdrop-filter: blur(var(--composer-blur));
+  box-shadow: none;
+}
+.chat-workspace .chat-composer textarea::placeholder {
+  color: var(--composer-soft);
+  opacity: 1;
+}
+/* Without backdrop-filter the glass cannot blur what is behind it, so the creatures would show
+   through unsoftened. The composer then uses a near-opaque fill, which keeps its text readable. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .chat-workspace .chat-composer {
+    background: var(--composer-glass-fallback);
+  }
+}
+.chat-workspace .chat-composer:focus-within {
+  border-color: var(--focus-ring);
+}
+.chat-workspace .chat-composer textarea,
+.chat-workspace .chat-composer textarea:focus-visible {
+  width: 100%;
+  min-height: 52px;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--composer-ink);
+  outline: none;
+  resize: vertical;
+}
+.chat-workspace .chat-composer select.model-chip {
+  width: auto;
+  max-width: 100%;
+  margin-left: -8px;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: transparent;
+  color: var(--composer-soft);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 16px;
+}
+.chat-workspace .chat-composer select.model-chip:hover:not(:disabled) {
+  background: var(--fill);
+  color: var(--foreground);
+}
+.chat-workspace .chat-composer .actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.chat-workspace .chat-composer .actions .fine {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--composer-soft);
+}
+@media (max-width: 720px) {
+  .chat-workspace .chat-user {
+    max-width: 92%;
+  }
+  .chat-move {
+    width: 100%;
+  }
+  .chat-move select {
+    flex: 1;
+    min-width: 0;
+  }
+}
+/* Tool calls the model made: collapsed rows above the answer, arguments and result as plain text. */
+.chat-workspace .chat-tool {
+  min-width: 0;
+  max-width: 100%;
+}
+.chat-workspace .chat-tool > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.chat-workspace .chat-tool > summary:hover {
+  background: var(--fill);
+  color: var(--foreground);
+}
+.chat-workspace .chat-tool > summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.chat-workspace .chat-tool-name {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.chat-workspace .chat-tool-status.error {
+  color: var(--danger, var(--muted));
+}
+.chat-workspace .chat-tool-text {
+  margin-top: 4px;
+  max-height: 240px;
+  overflow: auto;
+  padding: 8px 12px;
+  border-radius: var(--radius-small);
+  background: var(--fill);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--muted);
+}
+.chat-workspace .chat-tool-text pre {
+  margin: 0 0 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

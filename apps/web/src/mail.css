@@ -1,0 +1,489 @@
+/* Mail: folders, message list and reader side by side; one column at phone width. Ruled rows,
+   one accent for selection, focus and the unread dot, mono for times and counts. Every colour is a
+   token from styles.css. */
+.mail-view {
+  display: grid;
+  grid-template-columns: 200px minmax(340px, 0.7fr) minmax(0, 1fr);
+  gap: 16px;
+  min-width: 0;
+}
+/* Mail uses the full width, like the session workbench. */
+.main-content:has(.mail-view) {
+  max-width: none;
+}
+/* Each pane scrolls on its own, so the reader stays beside the list. */
+.mail-folders,
+.mail-list,
+.mail-reader {
+  position: sticky;
+  top: 16px;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-width: 0;
+}
+.mail-reader > .mail-back {
+  display: none;
+}
+
+/* Icons: 16px line icons in the text colour; the header buttons are 36px, like .button. */
+.mail-icon {
+  flex: none;
+}
+.mail-folders-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.mail-folders-head .button {
+  flex: 1;
+}
+.mail-icon-button {
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    background-color var(--dur-press) var(--ease-out),
+    color var(--dur-press) var(--ease-out);
+}
+.mail-icon-button:hover:not(:disabled) {
+  background: var(--fill);
+  color: var(--foreground);
+}
+.mail-icon-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.mail-icon-button[aria-pressed="true"] {
+  color: var(--foreground);
+}
+.mail-icon-button:focus-visible,
+.mail-row:focus-visible,
+.mail-folder:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+/* The spinner runs only while a sync is in progress. */
+.mail-icon-button.spinning .mail-icon {
+  animation: mail-spin 1s linear infinite;
+}
+@keyframes mail-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mail-icon-button.spinning .mail-icon {
+    animation: none;
+  }
+}
+
+/* Folders: a plain list; the selected folder takes the surface and the accent marker. */
+.mail-folders {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+}
+.mail-folders ul,
+.mail-list ul,
+.mail-messages,
+.mail-attachments,
+.mail-files ul,
+.mail-account-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.mail-folders ul {
+  display: grid;
+  gap: 2px;
+}
+.mail-folder {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.mail-folder:hover {
+  background: var(--fill);
+  color: var(--foreground);
+}
+.mail-folder.selected {
+  background: var(--surface-selected);
+  color: var(--foreground);
+  font-weight: 500;
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.mail-account-error {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+/* Message list: one row height, a hairline between rows, selection as the only fill. */
+.mail-list {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  border-right: 1px solid var(--border);
+  padding-right: 16px;
+}
+.mail-search {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-bottom: 4px;
+  background: var(--background);
+}
+.mail-search input {
+  width: 100%;
+}
+.mail-list ul {
+  display: grid;
+  border-top: 1px solid var(--border);
+}
+.mail-row {
+  position: relative;
+  display: grid;
+  align-content: start;
+  gap: 0;
+  width: 100%;
+  height: 72px;
+  min-width: 0;
+  padding: 8px 12px 8px 20px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  text-align: left;
+  cursor: pointer;
+}
+.mail-row:hover {
+  background: var(--fill);
+}
+.mail-row.selected {
+  background: var(--surface-selected);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+/* The unread dot sits in the gutter, so names and subjects keep one left edge. */
+.mail-dot {
+  position: absolute;
+  left: 8px;
+  top: 15px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.mail-row-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.mail-row-top time {
+  flex: none;
+  color: var(--subtle);
+  font-size: 12px;
+  line-height: 20px;
+}
+.mail-row-subject {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.mail-row-subject .mail-icon {
+  color: var(--muted);
+}
+.mail-row-subject .mail-icon[fill="currentColor"] {
+  color: var(--warning);
+}
+.mail-row-from,
+.mail-row-subject-text,
+.mail-row-snippet {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.mail-row-subject-text {
+  flex: 0 1 auto;
+}
+.mail-row-snippet {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+.mail-row.unread .mail-row-from,
+.mail-row.unread .mail-row-subject-text {
+  font-weight: 500;
+}
+.mail-list-more {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  padding: 8px 0;
+}
+.mail-empty {
+  padding: 24px 12px;
+}
+
+/* Reader: the subject, the actions, then each message as a surface. */
+.mail-thread,
+.mail-composer {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.mail-thread-head {
+  display: grid;
+  gap: 12px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.mail-thread-head h2,
+.mail-composer > h2 {
+  margin: 0;
+  font-size: 16px;
+  line-height: 24px;
+  overflow-wrap: anywhere;
+}
+.mail-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.mail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.mail-actions-quiet {
+  gap: 2px;
+}
+.mail-messages {
+  display: grid;
+  gap: 12px;
+}
+.mail-message {
+  min-width: 0;
+  padding: 16px 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+}
+.mail-message > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  margin-bottom: 16px;
+}
+.mail-message > header time {
+  margin-left: auto;
+}
+.mail-message > header p {
+  width: 100%;
+  margin: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.mail-message .mail-text {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--foreground);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 24px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mail-html iframe {
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: #fff;
+}
+.mail-images {
+  margin: 0 0 8px;
+  color: var(--muted);
+}
+.mail-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.mail-attachments li {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.mail-attachments .mail-icon {
+  color: var(--muted);
+}
+
+/* Composer and forms: label above field, 16px between fields, one radius for every control. */
+.mail-composer > label,
+.mail-account-form > label,
+.mail-settings > label,
+.mail-servers > label {
+  display: grid;
+  gap: 4px;
+}
+.mail-composer textarea {
+  font-family: var(--font-body);
+  resize: vertical;
+}
+.mail-ai {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  min-width: 0;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+}
+.mail-ai input {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.mail-ai p {
+  margin: 0;
+}
+.mail-files {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.mail-files ul {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+}
+
+/* Link account: a narrow column, a button sized to its label, aligned to the left edge. */
+.mail-link {
+  display: grid;
+  gap: 16px;
+  max-width: 480px;
+  margin: 0;
+}
+.mail-link h2 {
+  margin: 0;
+  font-size: 16px;
+  line-height: 24px;
+}
+.mail-link > p {
+  margin: 0;
+}
+.mail-account-form,
+.mail-settings {
+  display: grid;
+  gap: 16px;
+}
+.mail-account-form > .mail-submit {
+  justify-self: start;
+  width: auto;
+  border-radius: var(--radius-small);
+}
+.mail-servers {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 112px;
+  gap: 16px;
+}
+/* Settings: the AI section and the accounts section are ruled apart; buttons keep their label width. */
+.mail-settings + .mail-settings {
+  margin-top: 8px;
+  padding-top: 24px;
+  border-top: 1px solid var(--border);
+}
+.mail-settings > .button {
+  justify-self: start;
+}
+.mail-account-list li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.mail-account-list .button {
+  flex: none;
+  white-space: nowrap;
+}
+
+@media (max-width: 960px) {
+  .mail-view {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mail-folders,
+  .mail-list,
+  .mail-reader {
+    position: static;
+    max-height: none;
+    overflow: visible;
+  }
+  /* One pane at a time: the list, or the open conversation with a way back. */
+  .mail-view.reading .mail-folders,
+  .mail-view.reading .mail-list,
+  .mail-view:not(.reading) .mail-reader {
+    display: none;
+  }
+  .mail-reader > .mail-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 40px;
+    margin-bottom: 8px;
+  }
+  .mail-folders ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .mail-folder {
+    width: auto;
+  }
+  .mail-list {
+    border-right: 0;
+    padding-right: 0;
+  }
+}

@@ -1,0 +1,1635 @@
+/* The project team diagram (team.tsx): Star, Solar and Lanes layouts, and the overview card.
+   Surfaces are neutral; colour only marks runtime identity (--claude, --codex) and semantic state. */
+:root {
+  /* Ink for text on a runtime-coloured node, the same in every theme. */
+  --node-ink: #1b1a17;
+}
+
+.pt-page {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.pt-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+}
+/* View switches: the same recipe as .mode-toggle in desk.css (fill track, 2px inset, surface thumb). */
+.pt-segmented {
+  display: inline-flex;
+  gap: 0;
+  margin: 0;
+  padding: 2px;
+  min-inline-size: auto;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: var(--fill);
+}
+.pt-segmented button {
+  display: block;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  cursor: pointer;
+}
+.pt-segmented button:hover {
+  color: var(--foreground);
+}
+.pt-segmented button.on,
+.pt-segmented button[aria-pressed="true"],
+.pt-segmented button[aria-selected="true"] {
+  color: var(--foreground);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.pt-segmented button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.pt-changes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.pt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}
+.pt-field {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.pt-field textarea,
+.pt-field input,
+.pt-field select {
+  color: var(--foreground);
+  background: var(--surface);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-small);
+  padding: 6px 8px;
+}
+
+/* Nodes: a surface with a hairline; the runtime is the only colour on them. */
+.pt-node,
+.pt-task,
+.pt-lib-item,
+.pt-caps {
+  position: relative;
+  z-index: 1;
+  text-align: left;
+  color: var(--foreground);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  cursor: pointer;
+}
+.pt-node {
+  display: grid;
+  gap: 4px;
+  width: 210px;
+  padding: 16px;
+}
+.pt-node.compact {
+  width: 170px;
+  padding: 12px;
+}
+.pt-node.coordinator:not(.compact) {
+  width: 290px;
+}
+.pt-node.coordinator {
+  background: var(--surface-raised);
+  border-color: var(--control-border);
+}
+.pt-node.you {
+  width: 170px;
+  border-style: dashed;
+}
+.pt-node.you.attention {
+  border-color: var(--warning);
+}
+.pt-node.broken,
+.pt-lib-item.broken {
+  border-color: var(--danger);
+  background: var(--danger-surface);
+}
+[class*="pt-"].selected {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.pt-node-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.pt-node-head strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  font-weight: 500;
+}
+.pt-node-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+/* Icons take the text colour; the words beside them carry the state. */
+.pt-page .ui-icon,
+.team-page .ui-icon,
+.pt-team-card .ui-icon,
+.agent-library .ui-icon {
+  vertical-align: -3px;
+}
+.pt-node-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.pt-node-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--subtle);
+}
+.pt-node-foot:empty {
+  display: none;
+}
+.pt-node-foot > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+/* Quiet mono tags: a readout, not a pill. */
+.pt-tag {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--subtle);
+  white-space: nowrap;
+}
+.pt-default {
+  display: inline-flex;
+  color: var(--muted);
+}
+/* Role text sits quietly after the runtime meta. */
+.pt-role {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--subtle);
+}
+.pt-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
+}
+
+/* Tasks */
+.pt-task {
+  display: grid;
+  gap: 4px;
+  width: 210px;
+  padding: 12px;
+}
+.pt-task.completed,
+.pt-task.cancelled {
+  opacity: 0.6;
+}
+.pt-task.awaiting {
+  border-color: var(--warning);
+}
+.pt-task.failed {
+  border-color: var(--danger);
+}
+.pt-task.flash-up {
+  box-shadow:
+    0 0 0 3px var(--success-surface),
+    0 0 0 4px var(--success);
+}
+.pt-task.flash-down {
+  box-shadow:
+    0 0 0 3px var(--surface-selected),
+    0 0 0 4px var(--foreground);
+}
+.pt-task-msg {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.pt-task-msg.ask {
+  color: var(--warning);
+}
+.pt-task-msg.approve {
+  font-family: var(--mono);
+  color: var(--warning);
+}
+/* Status dots: the only motion is a working task, which breathes slowly. */
+.pt-dot {
+  display: inline-block;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--subtle);
+}
+.pt-dot.running {
+  background: var(--foreground);
+  animation: pt-breathe 1.6s var(--ease-out) infinite;
+}
+.pt-dot.queued {
+  background: var(--muted);
+}
+.pt-dot.awaiting {
+  background: var(--warning);
+}
+.pt-dot.reported {
+  background: var(--muted);
+}
+.pt-dot.completed {
+  background: var(--success);
+}
+.pt-dot.failed {
+  background: var(--danger);
+}
+
+/* Edges (Star) */
+.pt-edges {
+  position: absolute;
+  inset: 0 auto auto 0;
+  pointer-events: none;
+  z-index: 0;
+  overflow: visible;
+}
+.pt-edge {
+  fill: none;
+  stroke: var(--control-border);
+  stroke-width: 1;
+}
+.pt-edge.delegates,
+.pt-edge.running,
+.pt-edge.queued,
+.pt-edge.awaiting {
+  stroke: var(--muted);
+}
+.pt-edge.faint,
+.pt-edge.completed,
+.pt-edge.cancelled {
+  stroke: var(--border);
+}
+.pt-edge.approval-path {
+  stroke: var(--warning);
+  stroke-dasharray: 1 4;
+  opacity: 0.5;
+}
+.pt-edge.broken,
+.pt-edge.failed {
+  stroke: var(--danger);
+  stroke-dasharray: 4 4;
+}
+.pt-edge.approval {
+  stroke: var(--warning);
+  stroke-width: 1.5;
+  stroke-dasharray: 6 4;
+}
+.pt-edge.question {
+  stroke: var(--warning);
+  stroke-width: 1.5;
+}
+.pt-edge.overlap {
+  stroke: var(--danger);
+  stroke-dasharray: 3 5;
+}
+.pt-edge-label {
+  font-family: var(--mono);
+  font-size: 11px;
+  fill: var(--muted);
+  paint-order: stroke;
+  stroke: var(--background);
+  stroke-width: 4px;
+}
+.pt-edge-label.overlap {
+  fill: var(--danger);
+}
+.pt-edge-label.approval,
+.pt-edge-label.question {
+  fill: var(--warning);
+}
+/* One-shot data pulses along an edge: they travel once and stop. */
+.pt-edge-pulse {
+  fill: none;
+  stroke: var(--foreground);
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-dasharray: 5 200;
+  animation: pt-down 0.9s var(--ease-out) forwards;
+}
+.pt-edge-pulse.up {
+  stroke: var(--success);
+  animation-name: pt-up;
+}
+@keyframes pt-down {
+  from {
+    stroke-dashoffset: 5;
+  }
+  to {
+    stroke-dashoffset: -100;
+  }
+}
+@keyframes pt-up {
+  from {
+    stroke-dashoffset: -100;
+  }
+  to {
+    stroke-dashoffset: 5;
+  }
+}
+@keyframes pt-breathe {
+  50% {
+    opacity: 0.5;
+  }
+}
+
+/* Library and inspector */
+.pt-library h3,
+.pt-inspector h3 {
+  margin: 0 0 4px;
+  font-size: 14px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pt-library ul {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.pt-library.tray ul {
+  display: flex;
+  flex-wrap: wrap;
+}
+.pt-lib-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 16px;
+}
+.pt-library.tray .pt-lib-item {
+  width: auto;
+}
+.pt-lib-item > span:nth-child(1) {
+  display: grid;
+  flex: 1;
+  gap: 4px;
+  min-width: 0;
+}
+.pt-lib-item > span:nth-child(1) > strong {
+  font-weight: 500;
+}
+.pt-lib-item[draggable="true"] {
+  cursor: grab;
+}
+.pt-lib-actions {
+  display: flex;
+  gap: 12px;
+  padding: 4px 16px 0;
+}
+.pt-inspector {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  padding: 16px;
+  align-self: start;
+  position: sticky;
+  top: 12px;
+}
+.pt-inspector > p.fine {
+  margin-top: 0;
+}
+/* Approvals: a hairline with the warning edge, as in .notice. */
+.pt-approval {
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--warning);
+  background: transparent;
+  border-radius: var(--radius-small);
+  padding: 12px 16px;
+  margin: 8px 0;
+}
+.pt-approval code {
+  display: block;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--foreground);
+  word-break: break-all;
+}
+.pt-overlap-note {
+  color: var(--danger);
+}
+.pt-mini-list {
+  padding-left: 16px;
+}
+.pt-add-slot {
+  display: grid;
+  place-items: center;
+  min-height: 64px;
+  min-width: 170px;
+  padding: 8px 12px;
+  border: 1px dashed var(--control-border);
+  border-radius: var(--radius-surface);
+  color: var(--subtle);
+  font-size: 12px;
+}
+.pt-drop-hover,
+.pt-drop-hover .pt-add-slot {
+  outline: 2px dashed var(--accent);
+  outline-offset: 4px;
+}
+.pt-node.worker.pt-drop-hover {
+  outline-color: var(--danger);
+  cursor: not-allowed;
+}
+
+/* Variant A: Star */
+.pt-a {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 280px;
+  gap: 24px;
+  align-items: start;
+}
+.pt-a-rail {
+  display: grid;
+  gap: 16px;
+  align-self: start;
+  position: sticky;
+  top: 12px;
+}
+.pt-a-rail .pt-inspector {
+  position: static;
+}
+.pt-a .pt-node:not(.coordinator),
+.pt-a .pt-task {
+  width: 180px;
+}
+.pt-a-canvas {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 56px;
+  padding: 32px 24px 72px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-media);
+  overflow-x: auto;
+}
+.pt-a-top > * {
+  flex: none;
+}
+.pt-a-caps {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  z-index: 1;
+}
+.pt-a-top {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 48px;
+  align-items: center;
+}
+.pt-a-workers {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  width: 100%;
+  align-items: start;
+  gap: 40px 24px;
+  padding: 12px;
+  border-radius: var(--radius-surface);
+}
+.pt-a-col {
+  display: grid;
+  gap: 32px;
+  justify-items: center;
+}
+.pt-col-label {
+  margin: 0;
+  font-size: 13px;
+  color: var(--foreground);
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+}
+
+/* Variant B: Solar, drawn as an instrument: hairline rings and flat nodes on a plain surface. */
+.pt-b {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.pt-b-stage {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.pt-b .pt-inspector {
+  position: static;
+  max-width: 1120px;
+  width: 100%;
+  margin: 0 auto;
+}
+.pt-solar {
+  --orbit: var(--control-border);
+  position: relative;
+  width: 100%;
+  max-width: 1120px;
+  aspect-ratio: 16 / 11;
+  margin: 0 auto;
+  overflow: hidden;
+  border-radius: var(--radius-media);
+  border: 1px solid var(--border);
+  color: var(--foreground);
+  background: var(--surface);
+}
+.pt-solar .pt-edges {
+  z-index: 1;
+}
+.pt-orbit {
+  fill: none;
+  stroke: var(--orbit);
+  stroke-width: 1;
+}
+.pt-orbit.broken {
+  stroke: var(--danger);
+  stroke-dasharray: 4 4;
+}
+.pt-beam {
+  stroke-width: 1.5;
+}
+.pt-beam.question {
+  stroke: var(--warning);
+}
+.pt-beam.approval {
+  stroke: var(--warning);
+  stroke-dasharray: 4 4;
+}
+.pt-beam.overlap {
+  stroke: var(--danger);
+  stroke-dasharray: 2 3;
+}
+
+/* Bodies: flat discs. A worker is its runtime's colour; the coordinator is a hairline node. */
+.pt-sun,
+.pt-planet,
+.pt-moon,
+.pt-station {
+  position: absolute;
+  border-radius: 50%;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+  color: inherit;
+}
+.pt-sun {
+  z-index: 3;
+  width: 80px;
+  height: 80px;
+  transform: translate(-50%, -50%);
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--control-border);
+}
+.pt-sun-core,
+.pt-planet-core {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  font: 500 14px var(--mono);
+}
+.pt-sun-core {
+  color: var(--foreground);
+}
+.pt-planet {
+  transition: box-shadow var(--dur) var(--ease-out);
+}
+.pt-planet.claude {
+  background: var(--claude);
+  color: var(--node-ink);
+}
+.pt-planet.codex {
+  background: var(--codex);
+  color: var(--node-ink);
+}
+.pt-planet.broken {
+  background: var(--surface);
+  color: var(--danger);
+  box-shadow: inset 0 0 0 1px var(--danger);
+}
+.pt-body-label {
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 8px);
+  transform: translateX(-50%);
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 16px;
+  pointer-events: none;
+}
+.pt-body-label strong {
+  font-size: 13px;
+  font-weight: 500;
+}
+.pt-body-label > span {
+  color: var(--muted);
+}
+.pt-sun .pt-body-label {
+  top: calc(100% + 12px);
+}
+/* Selection is a hairline ring in the foreground; keyboard focus uses the focus ring. */
+.pt-solar .selected {
+  outline: none;
+}
+.pt-sun.selected,
+.pt-planet.selected,
+.pt-station.selected {
+  box-shadow:
+    0 0 0 1px var(--surface),
+    0 0 0 2px var(--foreground);
+}
+.pt-sun:focus-visible,
+.pt-planet:focus-visible,
+.pt-moon:focus-visible,
+.pt-station:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 4px;
+}
+.pt-planet.pt-drop-hover {
+  outline: 2px dashed var(--danger);
+  outline-offset: 6px;
+  cursor: not-allowed;
+}
+.pt-sun.pt-drop-hover {
+  outline: 2px dashed var(--foreground);
+  outline-offset: 8px;
+}
+.pt-solar.pt-drop-hover {
+  outline: 2px dashed var(--accent);
+  outline-offset: 4px;
+}
+/* Moons are task states: a hairline disc, filled for working, warning for a decision. */
+.pt-moon {
+  display: inline-grid;
+  place-items: center;
+  transform: translate(-50%, -50%);
+  font: 500 11px var(--mono);
+  color: var(--foreground);
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--control-border);
+}
+.pt-moon.queued,
+.pt-moon.running {
+  background: var(--foreground);
+  color: var(--background);
+  box-shadow: none;
+}
+.pt-moon.running {
+  animation: pt-breathe 1.6s var(--ease-out) infinite;
+}
+.pt-moon.awaiting {
+  background: var(--warning);
+  color: var(--background);
+  box-shadow: none;
+}
+.pt-moon.asking {
+  background: var(--warning-surface);
+  color: var(--warning);
+  box-shadow: inset 0 0 0 1px var(--warning);
+}
+.pt-moon.completed {
+  background: var(--success);
+  color: var(--background);
+  box-shadow: none;
+  opacity: 0.7;
+}
+.pt-moon.failed {
+  background: var(--danger);
+  color: var(--background);
+  box-shadow: none;
+}
+.pt-moon.cancelled {
+  background: var(--fill-strong);
+  color: var(--subtle);
+  box-shadow: none;
+  opacity: 0.6;
+}
+.pt-moon.flash-up {
+  box-shadow:
+    0 0 0 3px var(--success-surface),
+    0 0 0 4px var(--success);
+}
+.pt-moon.flash-down {
+  box-shadow:
+    0 0 0 3px var(--surface-selected),
+    0 0 0 4px var(--foreground);
+}
+.pt-solar .pt-edge-pulse {
+  stroke: var(--foreground);
+}
+.pt-solar .pt-edge-pulse.up {
+  stroke: var(--success);
+}
+
+/* Hairline spokes: sun to planets and to You, planets to their moons. */
+.pt-tether {
+  stroke: var(--control-border);
+  stroke-width: 1;
+}
+.pt-tether.moon {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+.pt-tether.moon.final {
+  stroke-dasharray: 2 3;
+}
+.pt-tether.you {
+  stroke: var(--control-border);
+}
+.pt-tether.broken {
+  stroke: var(--danger);
+  stroke-dasharray: 4 4;
+}
+.pt-tether.selected {
+  stroke: var(--foreground);
+  stroke-width: 1.5;
+}
+
+/* You: a small flat node with a hairline; attention is a warning edge, not motion. */
+.pt-station {
+  z-index: 6;
+  width: 40px;
+  height: 40px;
+  transform: translate(-50%, -50%);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--control-border);
+  color: var(--foreground);
+}
+.pt-station .pt-planet-core {
+  font-size: 12px;
+}
+.pt-station.attention {
+  box-shadow:
+    inset 0 0 0 1px var(--warning),
+    0 0 0 3px var(--warning-surface);
+}
+
+/* Corner text: caps, motion and legend, as quiet mono readouts. */
+.pt-solar-caps {
+  position: absolute;
+  left: 16px;
+  bottom: 12px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pt-solar-legend {
+  position: absolute;
+  right: 16px;
+  bottom: 12px;
+  z-index: 6;
+  display: flex;
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+}
+.pt-solar-legend li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pt-solar-legend .pt-moon {
+  position: static;
+  transform: none;
+  width: 8px;
+  height: 8px;
+  animation: none;
+  cursor: default;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pt-moon.running,
+  .pt-dot.running,
+  .pt-edge-pulse {
+    animation: none;
+  }
+}
+
+/* Quiet meta for the permission and caps readout: mono, separated by dots, no pill. */
+.pt-caps {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.pt-caps > span + span::before {
+  content: "·";
+  margin: 0 8px;
+  color: var(--subtle);
+}
+.pt-caps:hover,
+.pt-caps.selected {
+  color: var(--foreground);
+  background: var(--fill);
+  outline: none;
+}
+
+/* Variant C: Lanes */
+.pt-c {
+  display: grid;
+  gap: 24px;
+  max-width: 980px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.pt-c-needs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--warning);
+  border-radius: var(--radius-small);
+  background: transparent;
+  min-width: 0;
+}
+.pt-c-needs > * {
+  min-width: 0;
+}
+.pt-c-needs .pt-approval {
+  margin: 0;
+}
+.pt-c-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+}
+.pt-c-tree {
+  list-style: none;
+  margin: 0 0 0 16px;
+  padding: 16px 0 0 0;
+  border-left: 1px solid var(--control-border);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+.pt-c-lane {
+  position: relative;
+  padding-left: 32px;
+}
+.pt-c-lane::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 32px;
+  width: 24px;
+  border-top: 1px solid var(--control-border);
+}
+.pt-c-tasks {
+  display: flex;
+  gap: 12px;
+  overflow-x: auto;
+  padding: 4px;
+  flex: 1;
+  min-width: 0;
+}
+.pt-c-tasks .pt-task {
+  flex: none;
+}
+.pt-c-inline {
+  margin: 12px 0 8px;
+  padding: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  max-width: 560px;
+}
+.pt-c-library summary {
+  cursor: pointer;
+  font-weight: 500;
+}
+
+/* Notices */
+.pt-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 20;
+  max-width: calc(100% - 32px);
+  padding: 8px 16px;
+  background: var(--surface-raised);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-small);
+  box-shadow: var(--shadow-floating);
+  font-size: 13px;
+}
+
+@media (max-width: 1100px) {
+  .pt-a {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pt-a-rail {
+    position: static;
+  }
+  .pt-inspector {
+    position: static;
+  }
+}
+@media (max-width: 720px) {
+  .pt-node,
+  .pt-task {
+    width: 160px;
+  }
+  .pt-a-top {
+    gap: 16px;
+  }
+  .pt-c-row > .pt-c-tasks {
+    flex-basis: 100%;
+  }
+}
+.pt-page > *,
+.pt-approval,
+.pt-c-needs > * {
+  min-width: 0;
+}
+
+/* Overview card: compact lanes in Solar's visual language, on the normal app surface. */
+.pt-team-card {
+  --tc-line: var(--control-border);
+  padding: 16px;
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.pt-team-card header {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.pt-team-card h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+}
+.pt-team-card header .link-button {
+  margin-left: auto;
+}
+.pt-team-card-needs {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--warning);
+}
+.pt-tc-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 8px 4px 0;
+  border: 0;
+  background: none;
+  color: var(--foreground);
+  text-align: left;
+  cursor: pointer;
+}
+.pt-tc-row strong {
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pt-tc-meta {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pt-tc-row.coordinator .pt-tc-meta {
+  margin-left: 4px;
+}
+.pt-tc-sun {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--control-border);
+}
+.pt-tc-planet {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+}
+.pt-tc-planet.claude {
+  background: var(--claude);
+}
+.pt-tc-planet.codex {
+  background: var(--codex);
+}
+.pt-tc-planet.broken {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--danger);
+}
+/* The coordinator's trunk, with a dotted branch to each worker. */
+.pt-tc-workers {
+  list-style: none;
+  margin: 4px 0 0 8px;
+  padding: 0;
+}
+.pt-tc-worker {
+  position: relative;
+  display: grid;
+  /* Moons sit right after their planet's name; the summary is right-aligned. */
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 0 4px 24px;
+}
+.pt-tc-worker::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid var(--tc-line);
+}
+.pt-tc-worker:last-child::after {
+  bottom: auto;
+  height: 16px;
+}
+.pt-tc-worker::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 16px;
+  width: 16px;
+  border-top: 1px solid var(--tc-line);
+}
+.pt-tc-worker:hover::before,
+.pt-tc-worker:focus-within::before {
+  border-top-color: var(--foreground);
+}
+.pt-tc-worker.broken strong {
+  color: var(--muted);
+}
+.pt-tc-moons {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.pt-moon.pt-tc-moon {
+  position: static;
+  transform: none;
+  width: 16px;
+  height: 16px;
+  font-size: 10px;
+  box-shadow: none;
+}
+.pt-moon.pt-tc-moon.final {
+  width: 8px;
+  height: 8px;
+}
+.pt-moon.pt-tc-moon.awaiting {
+  box-shadow: 0 0 0 2px var(--warning-surface);
+}
+.pt-tc-moon:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.pt-tc-more {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+@media (max-width: 560px) {
+  .pt-tc-worker {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .pt-tc-worker > .pt-tc-meta {
+    grid-column: 1 / -1;
+    padding-left: 20px;
+    margin-top: -4px;
+  }
+}
+
+/* Team page */
+.team-page {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.team-page-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  justify-content: space-between;
+  gap: 12px 20px;
+}
+.team-page-header h1 {
+  margin: 0;
+  font-size: 20px;
+  line-height: 28px;
+}
+.team-diagram-toggle {
+  justify-self: start;
+}
+/* Sidebar: the Team row, first under each project. */
+.session-option.team-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.team-option-sun {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--surface-raised);
+  box-shadow: inset 0 0 0 1px var(--control-border);
+}
+
+/* Session details: the session's own team, expandable to the full diagram. */
+.pt-team-card-foot {
+  margin-top: 8px;
+}
+.project-dialog:has(.session-team-dialog) {
+  width: min(1180px, calc(100% - 32px));
+  max-width: none;
+}
+.session-team-dialog {
+  display: grid;
+  gap: 16px;
+}
+.session-team-dialog > .pt-segmented {
+  justify-self: start;
+}
+
+/* Shared teams: the picker on a project's Team page and the editor's name fields. */
+.pt-team-picker {
+  min-width: 14rem;
+}
+.pt-team-meta {
+  display: grid;
+  gap: 8px;
+  max-width: 36rem;
+  justify-items: start;
+}
+.pt-team-meta .pt-field {
+  width: 100%;
+}
+.agents-tabs {
+  margin-bottom: 16px;
+}
+
+/* Agent library: cards of one size, a runtime readout, and a quiet add card. Scoped to beat
+   the card rules in workbench.css. */
+.agent-library .agent-cards {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+}
+.agent-library .agent-card {
+  display: flex;
+  min-width: 0;
+}
+.agent-library .agent-card-button {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  width: 100%;
+  min-height: 0;
+  height: 100%;
+  padding: 16px;
+  font-size: 14px;
+  line-height: 20px;
+}
+.agent-library .agent-card-button:hover,
+.agent-library .agent-card-button:focus-visible {
+  border-color: var(--control-border);
+}
+.agent-library .agent-card-button strong {
+  font-weight: 500;
+}
+.agent-library .agent-card-button .fine,
+.agent-library .agent-card-button .agent-card-description {
+  font-size: 13px;
+  line-height: 18px;
+}
+.agent-library .agent-card-button .agent-card-description {
+  color: var(--muted);
+}
+.agent-card-role {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--muted);
+}
+.agent-card-role.unset {
+  color: var(--subtle);
+}
+.agent-card-file {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--subtle);
+}
+.agent-card-usage {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--subtle);
+}
+.agent-library .agent-card-error {
+  font-size: 13px;
+  line-height: 18px;
+}
+.agent-library .agent-card.add {
+  display: flex;
+}
+.agent-library .agent-card.add .agent-card-button {
+  place-content: center;
+  justify-items: center;
+  gap: 4px;
+  min-height: 0;
+  padding: 16px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+}
+.agent-library .agent-card.add .agent-card-button:hover {
+  color: var(--foreground);
+  background: var(--fill);
+}
+
+/* One-time role setup: the labels and selects sit in one grid, so every select lines up. */
+.role-setup {
+  display: grid;
+  gap: 16px;
+}
+.role-setup-banner {
+  margin-bottom: 16px;
+}
+.role-setup .role-setup-list {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border);
+}
+.role-setup .role-setup-list li {
+  border-bottom: 1px solid var(--border);
+}
+.role-setup .role-setup-list label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 12rem;
+  gap: 16px;
+  align-items: center;
+  padding: 12px 0;
+  font-size: 14px;
+  color: var(--foreground);
+}
+.role-setup .role-setup-list label > span {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.role-setup .role-setup-list select {
+  width: 100%;
+  min-height: 36px;
+}
+.role-setup .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+/* The dialog's close button is a quiet icon, not a ringed control. */
+.project-dialog:has(.role-setup) > header .icon-button {
+  width: 32px;
+  height: 32px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+  outline-offset: 2px;
+}
+
+/* Orchestrator instructions: the coordinator's note with toggleable presets. */
+.pt-instructions textarea {
+  min-height: 128px;
+  resize: vertical;
+}
+.pt-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  border: 0;
+  margin: 8px 0 0;
+  padding: 0;
+}
+.pt-presets legend {
+  margin-bottom: 4px;
+}
+.pt-preset {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-press) var(--ease-out),
+    border-color var(--dur-press) var(--ease-out),
+    color var(--dur-press) var(--ease-out);
+}
+.pt-preset:hover {
+  color: var(--foreground);
+  border-color: var(--control-border);
+}
+.pt-preset:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.pt-preset.on {
+  color: var(--foreground);
+  background: var(--fill-strong);
+  border-color: var(--control-border);
+}
+
+/* The built-in coordinator: its generated prompt preview. */
+.pt-preview {
+  margin-top: 12px;
+}
+.pt-preview summary {
+  cursor: pointer;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+}
+.pt-preview pre {
+  max-height: 352px;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  font-size: 12px;
+  line-height: 20px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.pt-no-reviewer {
+  margin: 0 0 12px;
+}
+
+/* The coordinator's plan ledger in session details. */
+.pt-plan {
+  margin-top: 12px;
+}
+.pt-plan h3 {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+  font-size: 14px;
+  font-weight: 500;
+  margin: 0 0 8px;
+}
+.pt-plan ol {
+  margin: 0 0 8px;
+  padding-left: 20px;
+}
+.pt-plan-facts {
+  white-space: pre-wrap;
+}
+.pt-plan-empty {
+  margin-top: 12px;
+}
+
+/* Project memory on the Team page. */
+.pt-memory {
+  margin-top: 24px;
+  max-width: 48rem;
+}
+.pt-memory ul {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+}
+.pt-memory li {
+  border-top: 1px solid var(--border);
+  padding: 12px 0;
+}
+.pt-memory li p {
+  margin: 0 0 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.pt-memory-edit textarea,
+.needs-question textarea {
+  width: 100%;
+  margin-top: 4px;
+}
+.pt-memory-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+/* Outcomes on the Team page: reuses the memory section's width and list rhythm. */
+.pt-outcomes-scroll {
+  overflow-x: auto;
+  margin: 8px 0;
+}
+.pt-outcomes table {
+  border-collapse: collapse;
+  width: 100%;
+}
+.pt-outcomes caption {
+  text-align: left;
+  padding-bottom: 4px;
+}
+.pt-outcomes th,
+.pt-outcomes td {
+  border-top: 1px solid var(--border);
+  padding: 8px 12px 8px 0;
+  text-align: left;
+  white-space: nowrap;
+}
+.pt-outcomes thead th {
+  font-weight: 600;
+}
+.pt-outcomes tbody th {
+  font-weight: 400;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Evals on the Team page: the case table reuses Outcomes; the editor is a plain side panel. */
+.pt-eval-open {
+  background: none;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 0;
+  text-align: left;
+  text-decoration: underline;
+}
+.pt-eval-editor {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-top: 12px;
+  padding: 12px;
+}
+.pt-eval-field {
+  display: block;
+  margin-top: 8px;
+}
+.pt-eval-editor input,
+.pt-eval-editor select,
+.pt-eval-editor textarea {
+  display: block;
+  margin-top: 4px;
+  width: 100%;
+}
+.pt-eval-editor h3 {
+  margin: 0;
+}
+.pt-eval-validation {
+  border-top: 1px solid var(--border);
+  margin-top: 12px;
+  padding-top: 8px;
+}
+
+/* Eval run grid: one cell per trial, the result as a word (colour is never the only cue). */
+.pt-eval-cell {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 2px 8px;
+}
+.pt-eval-pass {
+  border-color: var(--success, currentColor);
+}
+.pt-eval-fail,
+.pt-eval-error {
+  border-style: dashed;
+}
+.pt-eval-tainted {
+  border-style: dotted;
+}
+.pt-eval-compare th,
+.pt-eval-compare td {
+  text-align: left;
+  padding-right: 12px;
+}
+
+/* Hover and selection clear the outline above; keyboard focus always gets it back. */
+.pt-caps:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Review passes: the Team page controls and the Needs you item. */
+.pt-review {
+  border-top: 1px solid var(--border);
+  margin-top: 16px;
+  padding-top: 12px;
+}
+.pt-review h3 {
+  font-size: 1rem;
+  margin: 0 0 4px;
+}
+.pt-review-schedule {
+  display: block;
+  margin-top: 8px;
+}
+.review-proposal {
+  border-top: 1px solid var(--border);
+  margin-top: 12px;
+  padding-top: 12px;
+}
+.review-old {
+  background: var(--surface-sunken, transparent);
+  border-left: 3px solid var(--border);
+  margin: 4px 0 8px;
+  padding: 4px 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-decoration: line-through;
+  font-family: inherit;
+}
+.review-item .mono {
+  font-family: var(--mono);
+}

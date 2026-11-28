@@ -1,0 +1,46 @@
+[
+ {
+  "shape": "Split Studio",
+  "theme": "coral",
+  "axes": "light/grotesk-sans/warm",
+  "hero": "Banner",
+  "nav": "edge-aligned",
+  "footer": "colophon block",
+  "imagery": "real approval workspace screenshot (Playwright), verified with capture.mjs",
+  "photos": [],
+  "entry": "apps/web/src/landing.tsx",
+  "fingerprint": "split/banner/edge-aligned/colophon/product/rows",
+  "sections": [
+   "welcome and real workspace preview",
+   "destination rows",
+   "colophon"
+  ],
+  "signature": "the actual approval workspace",
+  "waived": [
+   "1",
+   "8"
+  ],
+  "dismissed": [
+   "77"
+  ],
+  "prompt": "A dedicated local AI Workspace landing at / with Open projects to /project; researchers and developers; quiet utilitarian front door",
+  "deal": "workspace-researchers-developers-local-first-6d5b·bb30fb77·2026-10-28·r0",
+  "draw": "dc89f0",
+  "reviews": "in-thread; no subagent tool available",
+  "sweep": "0 FAIL, 0 REFLEX, 0 WARN, 1 DISMISSED; rendered http://127.0.0.1:5173/",
+  "date": "2026-10-28",
+  "mode": "build"
+ },
+ {
+  "mode": "redesign",
+  "depth": "restyle",
+  "scope": "app",
+  "theme": "ios (by request)",
+  "signature": "frosted sidebar and grouped inset lists",
+  "waived": [
+   "24b"
+  ],
+  "prompt": "Rework the UI with an iOS feeling, keep functionality",
+  "date": "2026-10-26"
+ }
+]

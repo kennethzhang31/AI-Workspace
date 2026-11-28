@@ -1,0 +1,22 @@
+{
+  "name": "@ai-workspace/desktop",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Desktop shell for AI Workspace",
+  "homepage": "https://localhost/ai-workspace",
+  "author": "AI Workspace <noreply@localhost>",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "start": "pnpm build && electron .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --root ../.. apps/desktop/src",
+    "package": "pnpm build && node -e \"require('node:fs').writeFileSync('dist/repo.json', JSON.stringify({ repo: require('node:path').resolve('../..') }))\" && electron-builder --linux AppImage deb --publish never"
+  },
+  "devDependencies": {
+    "electron": "^39.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "desktopName": "ai-workspace.desktop"
+}

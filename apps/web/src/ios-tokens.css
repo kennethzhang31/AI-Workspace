@@ -1,0 +1,177 @@
+/* Not imported. The pre-redesign head of styles.css (the iOS tokens), kept with ios.css so the
+   previous look can be restored. Rebuilt from a session read; both files are safe to delete. */
+/* Hallmark · v2.0.0 · redesign: restyle · scope: app · genre: modern-minimal · theme: iOS (by request: Warm, Editorial, Space redone in the iOS idiom) · signature: frosted sidebar and grouped inset lists · built: the project */
+/* Critique: an iOS system on a kept layout; one content inset, one tint, every colour a token, motion on transform and opacity only. */
+/* Hallmark · waive 24b · padding 14px 16px on list rows, 9px badges, the kept layout's 6px and 10px gaps · iOS row metrics and a kept layout sit off the 4px scale by design */
+/* Hallmark · answered: body is 15px (iPadOS compact text), not 16px; the app is a dense work tool and the layout is kept. The tint is a quiet slate blue by request: #3d6b99 under white in light (5.5:1), #8aabcf under ink in dark. Editorial dark and Space use iOS true black #000 by request. Gate 56 reports .sidebar and .connection-bar: they stick in separate grid columns and never stack; the window must keep scrolling because agent.tsx follows streamed output with window.scrollY. */
+/* @import "tailwindcss"; @import "@fontsource-variable/inter"; @import "@fontsource-variable/source-serif-4"; */
+
+:root {
+  color-scheme: light;
+  font-family: var(--font-body);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  /* Themes change tokens only. main.tsx sets data-theme and the resolved data-mode before first
+     render; the bare :root values are Warm light. Apple devices get SF Pro, others Inter. */
+  --font-body:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", system-ui, sans-serif;
+  --font-display:
+    -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter Variable", system-ui, sans-serif;
+  --display-weight: 700;
+  --display-tracking: -0.022em;
+  --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  /* Runtime identity markers, the same in every theme. */
+  --claude: #d9926a;
+  --codex: #5e9be0;
+  --opencode: #5fb38a;
+  /* Warm light: iOS grouped greys nudged warm. */
+  --background: #f3f2ef;
+  --surface: #ffffff;
+  --surface-raised: #ebeae6;
+  --surface-selected: #e2e1dc;
+  --sidebar: #f7f6f3;
+  --foreground: #1c1c1e;
+  --muted: #6c6b70;
+  --subtle: #8a898e;
+  --border: #dddcd7;
+  --control-border: #cfcec9;
+  --accent: #3d6b99;
+  --accent-ink: #ffffff;
+  --accent-surface: #e5ecf3;
+  --success: #248a3d;
+  --success-surface: #e6f4ea;
+  --danger: #d70015;
+  --danger-surface: #fde8ea;
+  --warning: #b25000;
+  --warning-surface: #fff1df;
+  --focus-ring: #3d6b99;
+  --fill: rgb(120 120 128 / 0.12);
+  --fill-strong: rgb(120 120 128 / 0.2);
+  --thumb: #ffffff;
+  --switch-thumb: #ffffff;
+  --material-bar: rgb(247 246 243 / 0.72);
+  --material-sidebar: rgb(242 241 238 / 0.78);
+  --material-sheet: rgb(255 255 255 / 0.9);
+  --scrim: rgb(0 0 0 / 0.3);
+  --shadow-surface: 0 1px 2px rgb(0 0 0 / 0.04);
+  --shadow-thumb: 0 3px 8px rgb(0 0 0 / 0.12), 0 3px 1px rgb(0 0 0 / 0.04);
+  --shadow-floating: 0 10px 40px rgb(0 0 0 / 0.14), 0 2px 8px rgb(0 0 0 / 0.06);
+  --shadow-composer: 0 2px 12px rgb(0 0 0 / 0.06);
+  --blur: saturate(180%) blur(20px);
+  --radius-small: 10px;
+  --radius-surface: 14px;
+  --radius-media: 18px;
+  --radius-sheet: 20px;
+  --content-max: 1120px;
+  /* Motion: the iOS sheet curve and a short press. */
+  --ease-ios: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-out: cubic-bezier(0.25, 1, 0.5, 1);
+  --dur-press: 120ms;
+  --dur: 240ms;
+  --dur-sheet: 420ms;
+  color: var(--foreground);
+  background: var(--background);
+}
+:root[data-mode="dark"] {
+  color-scheme: dark;
+  --background: #0e0d0c;
+  --surface: #1c1b1a;
+  --surface-raised: #2a2928;
+  --surface-selected: #363533;
+  --sidebar: #161514;
+  --foreground: #f5f5f7;
+  --muted: #aeadaa;
+  --subtle: #8e8d8a;
+  --border: #33322f;
+  --control-border: #45443f;
+  --accent: #8aabcf;
+  --accent-ink: #0d1824;
+  --accent-surface: #1b2633;
+  --success: #30d158;
+  --success-surface: #12301b;
+  --danger: #ff6961;
+  --danger-surface: #3a1614;
+  --warning: #ffb340;
+  --warning-surface: #3a2608;
+  --focus-ring: #8aabcf;
+  --fill: rgb(120 120 128 / 0.24);
+  --fill-strong: rgb(120 120 128 / 0.36);
+  --thumb: #636366;
+  --material-bar: rgb(22 21 20 / 0.72);
+  --material-sidebar: rgb(28 27 26 / 0.74);
+  --material-sheet: rgb(36 35 34 / 0.92);
+  --scrim: rgb(0 0 0 / 0.5);
+  --shadow-surface: none;
+  --shadow-thumb: 0 3px 8px rgb(0 0 0 / 0.3);
+  --shadow-floating: 0 12px 40px rgb(0 0 0 / 0.5);
+  --shadow-composer: 0 2px 12px rgb(0 0 0 / 0.3);
+}
+/* Editorial: neutral iOS greys with New York titles. */
+:root[data-theme="editorial"] {
+  --font-display:
+    "New York", "Iowan Old Style", "Source Serif 4 Variable", ui-serif, Georgia, serif;
+  --display-weight: 600;
+  --display-tracking: -0.01em;
+  --background: #f2f2f7;
+  --surface: #ffffff;
+  --surface-raised: #e5e5ea;
+  --surface-selected: #dcdce1;
+  --sidebar: #f9f9fb;
+  --foreground: #000000;
+  --muted: #6c6c70;
+  --subtle: #8a8a8e;
+  --border: #d8d8dc;
+  --control-border: #c7c7cc;
+  --material-bar: rgb(249 249 251 / 0.72);
+  --material-sidebar: rgb(242 242 247 / 0.78);
+}
+:root[data-theme="editorial"][data-mode="dark"] {
+  --background: #000000;
+  --surface: #1c1c1e;
+  --surface-raised: #2c2c2e;
+  --surface-selected: #3a3a3c;
+  --sidebar: #121214;
+  --foreground: #ffffff;
+  --muted: #aeaeb2;
+  --subtle: #8e8e93;
+  --border: #38383a;
+  --control-border: #48484a;
+  --material-bar: rgb(18 18 20 / 0.72);
+  --material-sidebar: rgb(28 28 30 / 0.74);
+}
+/* Space is dark only (main.tsx never resolves it to light): OLED black, cool greys. */
+:root[data-theme="space"] {
+  color-scheme: dark;
+  --background: #000000;
+  --surface: #111114;
+  --surface-raised: #1c1c21;
+  --surface-selected: #2a2a31;
+  --sidebar: #08080a;
+  --foreground: #f5f5f7;
+  --muted: #a8a8b0;
+  --subtle: #85858e;
+  --border: #26262c;
+  --control-border: #3a3a42;
+  --accent: #8aabcf;
+  --accent-ink: #0d1824;
+  --accent-surface: #182230;
+  --success: #30d158;
+  --success-surface: #0f2a17;
+  --danger: #ff6961;
+  --danger-surface: #36130f;
+  --warning: #ffb340;
+  --warning-surface: #352306;
+  --focus-ring: #8aabcf;
+  --fill: rgb(120 120 128 / 0.24);
+  --fill-strong: rgb(120 120 128 / 0.36);
+  --thumb: #636366;
+  --material-bar: rgb(8 8 10 / 0.7);
+  --material-sidebar: rgb(17 17 20 / 0.72);
+  --material-sheet: rgb(28 28 33 / 0.92);
+  --scrim: rgb(0 0 0 / 0.6);
+  --shadow-surface: none;
+  --shadow-thumb: 0 3px 8px rgb(0 0 0 / 0.3);
+  --shadow-floating: 0 12px 40px rgb(0 0 0 / 0.6);
+  --shadow-composer: 0 2px 12px rgb(0 0 0 / 0.4);
+}

@@ -1,0 +1,32 @@
+{
+  "name": "ai-workspace",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.28.2",
+  "engines": {
+    "node": ">=22.12.0 <23",
+    "pnpm": "10.x"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @ai-workspace/engine --filter @ai-workspace/web dev",
+    "dev:engine": "pnpm --filter @ai-workspace/engine dev",
+    "dev:web": "pnpm --filter @ai-workspace/web dev",
+    "typecheck": "pnpm -r typecheck && tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "build": "pnpm typecheck && pnpm --filter @ai-workspace/web build",
+    "check": "biome check .",
+    "format": "biome check --write .",
+    "dev:desktop": "pnpm --filter @ai-workspace/desktop start"
+  },
+  "devDependencies": {
+    "@hono/node-server": "^1.13.8",
+    "@biomejs/biome": "2.3.4",
+    "@playwright/test": "1.56.1",
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}
