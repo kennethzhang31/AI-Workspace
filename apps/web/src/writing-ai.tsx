@@ -410,114 +410,196 @@ export function RunBackendPicker({
 }
 
 /** The buttons above the editor. Rewrite asks what to change first. */
+/** The rewrite box, shown in the margin beside the passage it rewrites. */
+export function RewriteComposer({
+  ai,
+  config,
+  quote,
+  onClose,
+  beforeRun,
+}: {
+  ai: WritingAi;
+  config: WritingConfig | undefined;
+  /** The selected passage, or empty when nothing is selected. */
+  quote: string;
+  onClose: () => void;
+  /** Runs just before the rewrite starts, to put the selection back on the passage. */
+  beforeRun?: () => void;
+}) {
+  const [instruction, setInstruction] = useState('');
+  const [override, setOverride] = useState<WritingChoice | null>(null);
+  const busy = ai.running || ai.accepting;
+  return (
+    <form
+      className="writing-ai-rewrite"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!instruction.trim() || !quote) return;
+        beforeRun?.();
+        void ai.run({
+          action: 'rewrite',
+          instruction: instruction.trim(),
+          ...(override ? { backend: override } : {}),
+        });
+        onClose();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') onClose();
+      }}
+    >
+      <p className="writing-card-head">
+        <strong>Rewrite</strong>
+      </p>
+      {quote ? (
+        <blockquote className="writing-quote">{quote}</blockquote>
+      ) : (
+        <p className="fine">Select a passage in the text first.</p>
+      )}
+      <label htmlFor="ai-rewrite" className="fine">
+        How should it change?
+      </label>
+      <textarea
+        id="ai-rewrite"
+        // biome-ignore lint/a11y/noAutofocus: the box opens because the person asked to type here
+        autoFocus
+        rows={2}
+        value={instruction}
+        onChange={(event) => setInstruction(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault();
+            event.currentTarget.form?.requestSubmit();
+          }
+        }}
+        maxLength={2000}
+        placeholder="Make it colder and shorter"
+      />
+      <RunBackendPicker config={config} value={override} onChange={setOverride} />
+      <div className="writing-actions writing-card-actions">
+        <Button type="button" variant="secondary" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button type="submit" disabled={busy || !quote || !instruction.trim()}>
+          Rewrite
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 export function AiBar({
   ai,
   config,
   onSettings,
+  rewriting = false,
+  onRewrite,
 }: {
   ai: WritingAi;
   config: WritingConfig | undefined;
   onSettings: () => void;
+  /** The rewrite box is open beside the text. */
+  rewriting?: boolean;
+  onRewrite?: () => void;
 }) {
-  const [rewriting, setRewriting] = useState(false);
-  const [instruction, setInstruction] = useState('');
-  const [override, setOverride] = useState<WritingChoice | null>(null);
   const busy = ai.running || ai.accepting;
-  const go = (options: AiRun) =>
-    void ai.run({ ...options, ...(override ? { backend: override } : {}) });
+  const go = (options: AiRun) => void ai.run(options);
   return (
     <div className="writing-ai-bar">
-      <div className="writing-actions" role="toolbar" aria-label="AI drafting">
-        <Button
-          variant="secondary"
-          disabled={busy}
-          onClick={() => go({ action: 'draft', mode: 'beats' })}
-        >
-          Draft beats
-        </Button>
-        <Button
-          variant="secondary"
-          disabled={busy}
-          onClick={() => go({ action: 'draft', mode: 'prose' })}
-        >
-          Draft prose
-        </Button>
-        <Button
-          variant="secondary"
-          disabled={busy}
-          title="Ctrl+Enter"
-          onClick={() => go({ action: 'continue' })}
-        >
-          Continue
-        </Button>
-        <Button variant="secondary" disabled={busy} onClick={() => go({ action: 'improve' })}>
-          Improve
-        </Button>
-        <Button
-          variant="secondary"
-          aria-expanded={rewriting}
-          disabled={busy}
-          onClick={() => setRewriting(!rewriting)}
-        >
-          Rewrite…
-        </Button>
-        <Button variant="secondary" disabled={busy} onClick={() => go({ action: 'check' })}>
-          Check canon
-        </Button>
-        <Button
-          variant="secondary"
-          disabled={busy}
-          onClick={() => go({ action: 'check', scope: 'chapter' })}
-        >
-          Check chapter
-        </Button>
-        <Button
-          variant="secondary"
-          disabled={busy}
-          onClick={() => go({ action: 'extract', scope: 'chapter' })}
-        >
-          Update bible
-        </Button>
-        <Button variant="secondary" onClick={onSettings}>
-          AI settings
-        </Button>
-      </div>
-      {config && (
-        <button
-          type="button"
-          className="fine"
-          title={GROUPS.map(
-            (group) => `${GROUP_LABEL[group]}: ${choiceText(config.settings.actions[group])}`,
-          ).join('\n')}
-          onClick={onSettings}
-        >
-          Draft: {choiceText(config.settings.actions.draft)}
-        </button>
-      )}
-      {rewriting && (
-        <form
-          className="writing-ai-rewrite"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!instruction.trim()) return;
-            go({ action: 'rewrite', instruction: instruction.trim() });
-            setRewriting(false);
-          }}
-        >
-          <label htmlFor="ai-rewrite">Select a passage, then say how to rewrite it</label>
-          <input
-            id="ai-rewrite"
-            value={instruction}
-            onChange={(event) => setInstruction(event.target.value)}
-            maxLength={2000}
-            placeholder="Make it colder and shorter"
-          />
-          <RunBackendPicker config={config} value={override} onChange={setOverride} />
-          <Button type="submit" disabled={busy || !instruction.trim()}>
-            Rewrite
+      <div className="writing-ai-row">
+        <div className="writing-actions" role="toolbar" aria-label="AI drafting">
+          <Button
+            variant="secondary"
+            className="writing-chip"
+            disabled={busy}
+            title="Ctrl+Enter"
+            onClick={() => go({ action: 'continue' })}
+          >
+            Continue
           </Button>
-        </form>
-      )}
+          <Button
+            variant="secondary"
+            className="writing-chip"
+            disabled={busy}
+            onClick={() => go({ action: 'draft', mode: 'prose' })}
+          >
+            Draft prose
+          </Button>
+          <Button
+            variant="secondary"
+            className="writing-chip"
+            disabled={busy}
+            onClick={() => go({ action: 'improve' })}
+          >
+            Improve
+          </Button>
+          <Button
+            variant="secondary"
+            className="writing-chip"
+            aria-expanded={rewriting}
+            disabled={busy}
+            onClick={onRewrite}
+          >
+            Rewrite…
+          </Button>
+          <details className="writing-more">
+            <summary className="button button-secondary writing-chip">More</summary>
+            <div
+              className="writing-menu"
+              role="menu"
+              onClick={(event) => event.currentTarget.closest('details')?.removeAttribute('open')}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy}
+                onClick={() => go({ action: 'draft', mode: 'beats' })}
+              >
+                Draft beats
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy}
+                onClick={() => go({ action: 'check' })}
+              >
+                Check canon
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy}
+                onClick={() => go({ action: 'check', scope: 'chapter' })}
+              >
+                Check chapter
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy}
+                onClick={() => go({ action: 'extract', scope: 'chapter' })}
+              >
+                Update bible
+              </button>
+              <hr />
+              <button type="button" role="menuitem" onClick={onSettings}>
+                AI settings…
+              </button>
+            </div>
+          </details>
+        </div>
+        {config && (
+          <button
+            type="button"
+            className="fine writing-model"
+            title={GROUPS.map(
+              (group) => `${GROUP_LABEL[group]}: ${choiceText(config.settings.actions[group])}`,
+            ).join('\n')}
+            onClick={onSettings}
+          >
+            Draft: {choiceText(config.settings.actions.draft)}
+          </button>
+        )}
+      </div>
     </div>
   );
 }
@@ -636,12 +718,19 @@ export function AiPanel({
   ai,
   config,
   onOpen,
+  placement = 'all',
 }: {
   ai: WritingAi;
   config: WritingConfig | undefined;
   onOpen: (path: string) => void;
+  /**
+   * Where this copy sits. `side` leaves improve and rewrite results to the margin beside the
+   * text; `margin` shows only that result, as a card. `all` shows everything in one place.
+   */
+  placement?: 'all' | 'side' | 'margin';
 }) {
-  const { proposal } = ai;
+  const proposal =
+    placement === 'side' && ai.proposal && isReview(ai.proposal) ? null : ai.proposal;
   const [retry, setRetry] = useState<WritingChoice | null>(null);
   const rows = useMemo(
     () =>
@@ -673,14 +762,17 @@ export function AiPanel({
   if (!proposal)
     return (
       <div className="writing-ai-panel">
-        {ai.running && <p className="fine">Preparing the draft…</p>}
+        {placement === 'side' && ai.proposal && (
+          <p className="fine">The suggestion is shown beside the text.</p>
+        )}
+        {ai.running && !ai.proposal && <p className="fine">Preparing the draft…</p>}
         {ai.info && <output className="fine">{ai.info}</output>}
         {ai.error && (
           <p role="alert" className="error">
             {ai.error}
           </p>
         )}
-        {!ai.running && !ai.error && (
+        {!ai.running && !ai.error && !ai.proposal && (
           <p className="fine">
             Draft beats or prose from the scene card, continue at the cursor, or improve a
             selection. Nothing changes until you accept.
@@ -808,9 +900,14 @@ export function AiPanel({
         </p>
       )}
       <SeesPanel proposal={proposal} />
-      {results}
+      {placement !== 'margin' && results}
     </div>
   );
+}
+
+/** Improve and rewrite: results reviewed paragraph by paragraph beside the passage. */
+export function isReview(proposal: WritingProposal) {
+  return proposal.action === 'improve' || proposal.action === 'rewrite';
 }
 
 /** Canon check results: each issue selects its text, cites notes, and can start a rewrite. */
@@ -1092,7 +1189,7 @@ export function AiSettingsDialog({
   return (
     <Modal
       title="AI settings"
-      id="writing-ai-settings"
+      id="writing-ai-settings" className="writing-dialog"
       open={open}
       pending={save.isPending}
       onClose={onClose}

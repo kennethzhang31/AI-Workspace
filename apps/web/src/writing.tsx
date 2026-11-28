@@ -37,6 +37,8 @@ import {
   AiPanel,
   type AiRun,
   AiSettingsDialog,
+  isReview,
+  RewriteComposer,
   RunBackendPicker,
   useAiConfig,
   useSummarizeStale,
@@ -134,6 +136,8 @@ function Workspace({ api, root }: { api: Api; root: string }) {
   const [left, setLeft] = useState(true);
   const [right, setRight] = useState(true);
   const [focus, setFocus] = useState(false);
+  /** A suggestion is open in the margin beside the text, so the details panel steps aside. */
+  const [margin, setMargin] = useState(false);
   const [search, setSearch] = useState('');
   const [palette, setPalette] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -166,6 +170,15 @@ function Workspace({ api, root }: { api: Api; root: string }) {
         event.preventDefault();
         setPalette(true);
       }
+      // Ctrl+S saves the open note now, instead of the browser saving the page as HTML.
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        const flush = flushSave.current;
+        if (flush)
+          void flush().then((saved) => {
+            if (!saved) setNotice('The note could not be saved.');
+          });
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -179,7 +192,7 @@ function Workspace({ api, root }: { api: Api; root: string }) {
   };
   const ficFolder = path ? ficOfPath(path) : null;
   const showLeft = left && !focus;
-  const showRight = right && !focus && path !== null;
+  const showRight = right && !focus && !margin && path !== null;
   return (
     <div className={`writing-view${showLeft ? ' with-left' : ''}${showRight ? ' with-right' : ''}`}>
       <header className="writing-toolbar">
@@ -192,14 +205,13 @@ function Workspace({ api, root }: { api: Api; root: string }) {
         >
           <PanelLeft size={16} strokeWidth={1.5} aria-hidden="true" />
         </button>
-        <span className="writing-path" title={root}>
-          {path ?? 'Library'}
-        </span>
+        <Crumbs path={path} root={root} />
         {path && (
           <output className={`writing-save writing-save-${save}`} aria-live="polite">
             {SAVE_LABEL[save]}
           </output>
         )}
+        <span className="writing-sep" aria-hidden="true" />
         <button
           type="button"
           className="icon-button"
@@ -219,6 +231,15 @@ function Workspace({ api, root }: { api: Api; root: string }) {
         >
           <Network size={16} strokeWidth={1.5} aria-hidden="true" />
         </button>
+        <span className="writing-sep" aria-hidden="true" />
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="Open note (Ctrl+K)"
+          onClick={() => setPalette(true)}
+        >
+          <Search size={16} strokeWidth={1.5} aria-hidden="true" />
+        </button>
         <button
           type="button"
           className="icon-button"
@@ -228,14 +249,7 @@ function Workspace({ api, root }: { api: Api; root: string }) {
         >
           <Settings size={16} strokeWidth={1.5} aria-hidden="true" />
         </button>
-        <button
-          type="button"
-          className="icon-button"
-          aria-label="Open note (Ctrl+K)"
-          onClick={() => setPalette(true)}
-        >
-          <Search size={16} strokeWidth={1.5} aria-hidden="true" />
-        </button>
+        <span className="writing-sep" aria-hidden="true" />
         <button
           type="button"
           className="icon-button"
@@ -337,13 +351,18 @@ function Workspace({ api, root }: { api: Api; root: string }) {
               onAiSettings={() => setAiSettings(true)}
               reveal={reveal}
               flushSave={flushSave}
+              onMargin={setMargin}
             />
           </div>
         ) : (
           view === 'note' && (
-            <p className="muted writing-empty">
-              Open a note from the list, or press Ctrl+K to find one.
-            </p>
+            <div className="writing-empty">
+              <FileText size={28} strokeWidth={1.25} aria-hidden="true" />
+              <p>Open a note from the list</p>
+              <p className="muted">
+                or press <kbd>Ctrl</kbd> <kbd>K</kbd> to find one
+              </p>
+            </div>
           )
         )}
       </main>
@@ -489,7 +508,7 @@ function Tree({
                 onClick={() => onOpen(node.path)}
               >
                 <FileText size={14} strokeWidth={1.5} aria-hidden="true" />
-                <span>{node.name}</span>
+                <span title={node.name}>{node.name}</span>
               </button>
             </li>
           );
@@ -515,7 +534,7 @@ function Tree({
                 aria-hidden="true"
               />
               <Folder size={14} strokeWidth={1.5} aria-hidden="true" />
-              <span>{node.name}</span>
+              <span title={node.name}>{node.name}</span>
             </button>
             {!collapsed && render(node.children ?? [], depth + 1)}
           </li>
@@ -524,6 +543,29 @@ function Tree({
     </ul>
   );
   return render(nodes, 0);
+}
+
+/** The open note as a breadcrumb: folders muted, the note itself named, no extension. */
+function Crumbs({ path, root }: { path: string | null; root: string }) {
+  if (!path)
+    return (
+      <span className="writing-path" title={root}>
+        <span className="writing-crumb-current">Library</span>
+      </span>
+    );
+  const parts = path.replace(/\.md$/, '').split('/');
+  const name = parts.pop() as string;
+  return (
+    <span className="writing-path" title={path}>
+      {parts.map((part, index) => (
+        <span key={`${index}:${part}`} className="writing-crumb">
+          {part}
+          <ChevronRight size={12} strokeWidth={1.5} aria-hidden="true" />
+        </span>
+      ))}
+      <span className="writing-crumb-current">{name}</span>
+    </span>
+  );
 }
 
 function SearchResults({
@@ -601,6 +643,8 @@ type AiHooks = {
   flushSave: MutableRefObject<(() => Promise<boolean>) | null>;
   /** Scrolls to a scene heading once the note is open. */
   reveal: { heading: string; nonce: number } | null;
+  /** A suggestion card is open beside the text and needs the room the details panel takes. */
+  onMargin: (open: boolean) => void;
 };
 
 function NoteEditor({
@@ -663,6 +707,7 @@ function EditorHost({
   onAiApplied,
   reveal,
   flushSave,
+  onMargin,
 }: {
   api: Api;
   path: string;
@@ -808,7 +853,79 @@ function EditorHost({
       aiCommands.current = null;
     };
   }, [ai.run, aiCommands, isChapter]);
-  const panel = <AiPanel ai={ai} config={aiConfig.data} onOpen={onOpen} />;
+  /** The rewrite box, open beside the passage it is about. */
+  const [composer, setComposer] = useState<{ quote: string } | null>(null);
+  /** The menu a right-click on selected text opens. */
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  /** Where the margin card sits, in pixels from the top of the editor. */
+  const [top, setTop] = useState(0);
+  const proposal = ai.proposal;
+  const reviewing =
+    proposal !== null &&
+    isReview(proposal) &&
+    proposal.status !== 'accepted' &&
+    proposal.status !== 'discarded';
+  const lastAction = ai.last.current?.action;
+  const preparing =
+    ai.running && !proposal && (lastAction === 'improve' || lastAction === 'rewrite');
+  const margin = isChapter && (composer !== null || reviewing || preparing);
+  const page = useRef<HTMLDivElement>(null);
+  // Measured a frame later, once the editor and the page have finished laying out.
+  const measure = useCallback(() => {
+    requestAnimationFrame(() => {
+      const view = editor.current;
+      const range = view?.suggestion();
+      if (view && range) setTop(Math.max(0, view.topOf(range.from)));
+    });
+  }, []);
+  useEffect(() => {
+    if (!margin || !page.current) return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(page.current);
+    return () => observer.disconnect();
+  }, [margin, measure]);
+  // The passage the margin card is about: the selection for a rewrite box or a run that has not
+  // answered yet, then the range the result replaces. Set once per phase so edits can move it.
+  const phase = composer ? 'compose' : reviewing ? `review:${proposal.id}` : preparing ? 'wait' : '';
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the mark is placed once per phase
+  useEffect(() => {
+    const view = editor.current;
+    if (!view) return;
+    if (phase === 'compose' || phase === 'wait') {
+      const { from, to } = view.selection();
+      // A run with nothing selected keeps the mark it had, if any.
+      if (from < to) view.setSuggestion({ from, to });
+    } else if (phase.startsWith('review:') && proposal) view.setSuggestion(proposal.range);
+    else view.setSuggestion(null);
+    measure();
+  }, [phase]);
+  useEffect(() => {
+    onMargin(margin);
+  }, [margin, onMargin]);
+  useEffect(() => () => onMargin(false), [onMargin]);
+  const openComposer = useCallback(() => {
+    const view = editor.current;
+    if (!view) return;
+    const { from, to } = view.selection();
+    setComposer({ quote: view.text().slice(from, to) });
+  }, []);
+  useEffect(() => {
+    if (!menu) return;
+    const close = () => setMenu(null);
+    const onKey = (event: KeyboardEvent) => event.key === 'Escape' && close();
+    window.addEventListener('pointerdown', close);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', close);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [menu]);
+  const busy = ai.running || ai.accepting;
+  const panel = (
+    <AiPanel ai={ai} config={aiConfig.data} onOpen={onOpen} placement={margin ? 'side' : 'all'} />
+  );
 
   const preview = useCallback(
     async (target: string) => {
@@ -870,19 +987,106 @@ function EditorHost({
           {message}
         </p>
       )}
-      {isChapter && <AiBar ai={ai} config={aiConfig.data} onSettings={onAiSettings} />}
-      {isChapter && (aiHost ? createPortal(panel, aiHost) : panel)}
-      <WritingEditor
-        handle={editor}
-        onGhostAccept={() => void ai.accept(ai.proposal?.output.trim() ?? '')}
-        onGhostDiscard={ai.discard}
-        onContinue={() => void ai.run({ action: 'continue' })}
-        initial={initial}
-        notes={notes}
-        onChange={(text) => queue.current?.edit(text)}
-        onOpenLink={(target) => void openLink(target)}
-        preview={preview}
-      />
+      {isChapter && (
+        <AiBar
+          ai={ai}
+          config={aiConfig.data}
+          onSettings={onAiSettings}
+          rewriting={composer !== null}
+          onRewrite={() => (composer ? setComposer(null) : openComposer())}
+        />
+      )}
+      {isChapter && (aiHost ? createPortal(panel, aiHost) : !margin && panel)}
+      <div ref={page} className={`writing-page${margin ? ' with-margin' : ''}`}>
+        <WritingEditor
+          handle={editor}
+          onGhostAccept={() => void ai.accept(ai.proposal?.output.trim() ?? '')}
+          onGhostDiscard={ai.discard}
+          onContinue={() => void ai.run({ action: 'continue' })}
+          onSelectionMenu={isChapter ? (x, y) => setMenu({ x, y }) : undefined}
+          onGeometry={margin ? measure : undefined}
+          initial={initial}
+          notes={notes}
+          onChange={(text) => queue.current?.edit(text)}
+          onOpenLink={(target) => void openLink(target)}
+          preview={preview}
+        />
+        {margin && (
+          <aside className="writing-margin" aria-label="Suggestion">
+            <div className="writing-card" style={{ ['--card-top' as string]: `${top}px` }}>
+              {composer ? (
+                <RewriteComposer
+                  ai={ai}
+                  config={aiConfig.data}
+                  quote={composer.quote}
+                  onClose={() => setComposer(null)}
+                  beforeRun={() => {
+                    const range = editor.current?.suggestion();
+                    if (range) editor.current?.select(range.from, range.to);
+                  }}
+                />
+              ) : reviewing ? (
+                <AiPanel ai={ai} config={aiConfig.data} onOpen={onOpen} placement="margin" />
+              ) : (
+                <div className="writing-ai-panel">
+                  <p className="writing-card-head">
+                    <strong>{lastAction === 'rewrite' ? 'Rewrite' : 'Improve'}</strong>
+                  </p>
+                  <p className="fine" aria-live="polite">
+                    Preparing the suggestion…
+                  </p>
+                </div>
+              )}
+            </div>
+          </aside>
+        )}
+      </div>
+      {menu && (
+        <div
+          className="writing-menu writing-context"
+          role="menu"
+          aria-label="Selected text"
+          style={{
+            left: Math.min(menu.x, window.innerWidth - 200),
+            top: Math.min(menu.y, window.innerHeight - 180),
+          }}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={() => setMenu(null)}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            disabled={busy}
+            onClick={() => void ai.run({ action: 'improve' })}
+          >
+            Improve
+          </button>
+          <button type="button" role="menuitem" disabled={busy} onClick={openComposer}>
+            Rewrite…
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            disabled={busy}
+            onClick={() => void ai.run({ action: 'check' })}
+          >
+            Check canon
+          </button>
+          <hr />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const view = editor.current;
+              if (!view) return;
+              const { from, to } = view.selection();
+              void navigator.clipboard?.writeText(view.text().slice(from, to));
+            }}
+          >
+            Copy
+          </button>
+        </div>
+      )}
     </>
   );
 }
@@ -1079,7 +1283,7 @@ function Details({
       <section>
         <h2>History</h2>
         {history.data?.length ? (
-          <ul className="writing-links">
+          <ul className="writing-links writing-history">
             {history.data.map((entry) => (
               <li key={entry.id}>
                 <span className="fine">{new Date(entry.at).toLocaleString()}</span>
@@ -1150,7 +1354,7 @@ function Palette({
   };
   const matches = matchNotes(notes, query, 12);
   return (
-    <Modal title="Open note" id="writing-palette" open={open} pending={false} onClose={onClose}>
+    <Modal title="Open note" id="writing-palette" className="writing-dialog" open={open} pending={false} onClose={onClose}>
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -1343,7 +1547,7 @@ function CreateDialog({
     onSuccess: (result) => onCreated(result.path),
   });
   return (
-    <Modal title="New" id="writing-create" open={open} pending={create.isPending} onClose={onClose}>
+    <Modal title="New" id="writing-create" className="writing-dialog" open={open} pending={create.isPending} onClose={onClose}>
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -1468,7 +1672,7 @@ function RenameDialog({
   return (
     <Modal
       title="Rename"
-      id="writing-rename"
+      id="writing-rename" className="writing-dialog"
       open={open}
       pending={rename.isPending}
       onClose={onClose}
@@ -1529,7 +1733,7 @@ function DeleteDialog({
   return (
     <Modal
       title="Delete note"
-      id="writing-delete"
+      id="writing-delete" className="writing-dialog"
       open={open}
       pending={remove.isPending}
       onClose={() => {

@@ -6,6 +6,7 @@ import { EditorState, Prec, StateEffect, StateField } from '@codemirror/state';
 import {
   Decoration,
   type DecorationSet,
+  drawSelection,
   EditorView,
   hoverTooltip,
   keymap,
@@ -85,6 +86,25 @@ const ghostField = StateField.define<Ghost>({
   ],
 });
 
+/** The passage a rewrite is about, marked like a commented range; it follows edits around it. */
+type Range = { from: number; to: number } | null;
+const setSuggestion = StateEffect.define<Range>();
+const suggestMark = Decoration.mark({ class: 'cm-suggest' });
+const suggestionField = StateField.define<Range>({
+  create: () => null,
+  update(value, transaction) {
+    for (const effect of transaction.effects) if (effect.is(setSuggestion)) return effect.value;
+    if (!value || !transaction.docChanged) return value;
+    const from = transaction.changes.mapPos(value.from, 1);
+    const to = transaction.changes.mapPos(value.to, -1);
+    return from < to ? { from, to } : null;
+  },
+  provide: (field) =>
+    EditorView.decorations.from(field, (range) =>
+      range ? Decoration.set([suggestMark.range(range.from, range.to)]) : Decoration.none,
+    ),
+});
+
 /** What the page can ask of the editor. */
 export type WritingEditorHandle = {
   /** The main selection; `head` is the cursor. */
@@ -94,6 +114,12 @@ export type WritingEditorHandle = {
   text: () => string;
   /** Selects a range and scrolls it into view. */
   select: (from: number, to: number) => void;
+  /** Marks the passage a suggestion is about, or clears the mark. */
+  setSuggestion: (range: { from: number; to: number } | null) => void;
+  /** The marked passage now, after any edits around it. */
+  suggestion: () => { from: number; to: number } | null;
+  /** The top of the line holding `pos`, in pixels from the top of the editor box. */
+  topOf: (pos: number) => number;
 };
 
 export type WritingEditorProps = {
@@ -102,6 +128,10 @@ export type WritingEditorProps = {
   onGhostAccept?: () => void;
   onGhostDiscard?: () => void;
   onContinue?: () => void;
+  /** Right-click on selected text: the page shows its own menu at these coordinates. */
+  onSelectionMenu?: (x: number, y: number) => void;
+  /** Line heights or positions changed, so anything aligned to the text should re-measure. */
+  onGeometry?: () => void;
   /** The text loaded into the editor; remount (change `key`) to load other text. */
   initial: string;
   notes: NoteRef[];
@@ -153,7 +183,10 @@ export function WritingEditor(props: WritingEditorProps) {
         doc: latest.current.initial,
         extensions: [
           history(),
+          // Draws the selection itself, so it stays visible while a rewrite box has focus.
+          drawSelection(),
           ghostField,
+          suggestionField,
           Prec.highest(
             keymap.of([
               {
@@ -190,9 +223,31 @@ export function WritingEditor(props: WritingEditorProps) {
           autocompletion({ override: [complete], icons: false }),
           EditorView.updateListener.of((update) => {
             if (update.docChanged) latest.current.onChange(update.state.doc.toString());
+            if (update.docChanged || update.geometryChanged || update.viewportChanged)
+              latest.current.onGeometry?.();
           }),
           EditorView.domEventHandlers({
+            // A right-click inside the selection keeps it: the browser would otherwise move
+            // the caret there, and the menu acts on the selected text.
+            contextmenu: (event, editor) => {
+              const { from, to } = editor.state.selection.main;
+              const pos = editor.posAtCoords({ x: event.clientX, y: event.clientY });
+              if (from === to || pos === null || pos < from || pos > to) return false;
+              if (!latest.current.onSelectionMenu) return false;
+              event.preventDefault();
+              latest.current.onSelectionMenu(event.clientX, event.clientY);
+              return true;
+            },
             mousedown: (event, editor) => {
+              if (event.button === 2) {
+                const { from, to } = editor.state.selection.main;
+                const pos = editor.posAtCoords({ x: event.clientX, y: event.clientY });
+                if (from < to && pos !== null && pos >= from && pos <= to) {
+                  event.preventDefault();
+                  return true;
+                }
+                return false;
+              }
               if (!(event.metaKey || event.ctrlKey)) return false;
               const pos = editor.posAtCoords({ x: event.clientX, y: event.clientY });
               const link = pos === null ? null : lineLink(editor, pos);
@@ -236,6 +291,26 @@ export function WritingEditor(props: WritingEditorProps) {
             effects: EditorView.scrollIntoView(Math.min(from, end), { y: 'center' }),
           });
           view.focus();
+        },
+        setSuggestion: (range) => {
+          const end = view.state.doc.length;
+          view.dispatch({
+            effects: setSuggestion.of(
+              range && range.from < range.to
+                ? { from: Math.min(range.from, end), to: Math.min(range.to, end) }
+                : null,
+            ),
+          });
+        },
+        suggestion: () => view.state.field(suggestionField),
+        topOf: (pos) => {
+          const at = Math.min(pos, view.state.doc.length);
+          const box = host.current?.getBoundingClientRect().top ?? 0;
+          // Read from the live layout; documentTop is cached until the editor next measures.
+          const coords = view.coordsAtPos(at, 1);
+          if (coords) return coords.top - box;
+          const content = view.contentDOM.getBoundingClientRect().top;
+          return view.lineBlockAt(at).top + content - box;
         },
         setGhost: (text, pos) =>
           view.dispatch({

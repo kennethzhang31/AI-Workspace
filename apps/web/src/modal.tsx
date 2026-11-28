@@ -7,6 +7,7 @@ export function Modal({
   open,
   pending,
   onClose,
+  className = '',
   children,
 }: {
   title: string;
@@ -14,6 +15,8 @@ export function Modal({
   open: boolean;
   pending: boolean;
   onClose: () => void;
+  /** Extra classes for a page that styles its dialogs; the base look stays shared. */
+  className?: string;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -32,7 +35,7 @@ export function Modal({
   return (
     <dialog
       ref={ref}
-      className="project-dialog"
+      className={`project-dialog ${className}`.trim()}
       aria-labelledby={`${id}-heading`}
       onClose={onClose}
       onCancel={(event) => {

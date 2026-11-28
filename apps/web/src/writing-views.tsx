@@ -474,7 +474,7 @@ export function ExportDialog({
   return (
     <Modal
       title={target === 'ao3' ? 'Copy for AO3' : 'Export for FFN'}
-      id="writing-export"
+      id="writing-export" className="writing-dialog"
       open={open}
       pending={false}
       onClose={onClose}
@@ -638,7 +638,7 @@ export function ImportDialog({
   return (
     <Modal
       title="Import from wiki"
-      id="writing-import"
+      id="writing-import" className="writing-dialog"
       open={open}
       pending={running || accept.isPending}
       onClose={close}
