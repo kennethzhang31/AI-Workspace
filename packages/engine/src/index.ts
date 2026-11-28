@@ -6,7 +6,9 @@ import type { Store } from '@ai-workspace/db';
 import {
   type AgentEvent,
   agentRuntimeSchema,
+  LIBRARY_LIMITS,
   LIVE_LIMITS,
+  libraryExportInput,
   MAIL_LIMITS,
   MAX_BODY_BYTES,
   mailOlderInput,
@@ -29,6 +31,7 @@ import { type AgentHost, createAgentHost, STOPPED_BEFORE_START } from './agent.j
 import { type AgentLibrary, createAgentLibrary } from './agents.js';
 import { type ChatProvider, createChatEngine } from './chat.js';
 import { type CoordinatorGuidanceFile, createCoordinatorGuidance } from './coordinator-guidance.js';
+import { createLibraryEngine, type LibraryEngine } from './library.js';
 import { createMailEngine, type MailEngine } from './mail.js';
 import {
   createFolderOpener,
@@ -44,6 +47,9 @@ import {
 } from './skills.js';
 import { serveWebDist } from './static.js';
 import { createWorktrees, type Worktrees } from './worktrees.js';
+import { createWritingAi, type WritingAi } from './writing.js';
+import { exportStory } from './writing-export.js';
+import { graph, outline } from './writing-views.js';
 
 /** How many sessions one outcomes view checks for a merge, and how soon one is checked again. */
 const MERGE_CHECKS = 20;
@@ -72,6 +78,10 @@ export interface EngineOptions {
   agentLibrary?: AgentLibrary;
   /** Linked mail accounts; created on demand when omitted. */
   mail?: MailEngine;
+  /** The Writing Library folder; created on demand when omitted. */
+  writing?: LibraryEngine;
+  /** AI drafting for the Writing view; created on demand when omitted. */
+  writingAi?: WritingAi;
   /** Where skills are read from; the real home directory and environment when omitted. */
   skills?: SkillEnvironment;
   /** Built web UI folder (apps/web/dist). When it holds a build, the engine serves it. */
@@ -97,6 +107,7 @@ export function createApp(options: EngineOptions) {
   const { store } = options;
   const chat = createChatEngine(store, options.chatProvider);
   const mail = options.mail ?? createMailEngine({ store, chatProvider: options.chatProvider });
+  const writing = options.writing ?? createLibraryEngine({ store });
   const pickDirectory = options.nativeDirectoryPicker ?? createNativeDirectoryPicker();
   const openFolder = options.folderOpener ?? createFolderOpener();
   const scratchRoot = options.agentScratchRoot ?? join(tmpdir(), 'ai-workspace-agents');
@@ -110,6 +121,14 @@ export function createApp(options: EngineOptions) {
     options.coordinatorGuidance ?? createCoordinatorGuidance(join(dataFolder, 'coordinator.md'));
   const agents =
     options.agentHost ?? createAgentHost({ store, scratchRoot, skills: skillEnvironment });
+  const writingAi =
+    options.writingAi ??
+    createWritingAi({
+      store,
+      library: writing,
+      chatProvider: options.chatProvider,
+      runtimes: () => agents.runtimes(),
+    });
   const worktrees = options.worktrees ?? createWorktrees(join(scratchRoot, 'worktrees'));
   const orchestrator =
     options.orchestrator ??
@@ -209,8 +228,13 @@ export function createApp(options: EngineOptions) {
   const bodyBoundary: MiddlewareHandler<Env> = async (c, next) => {
     // Attachment uploads are binary and larger; their route reads its own body.
     if (c.req.path === '/api/v1/mail/uploads') return next();
+    // Notes can be longer than other requests.
+    const maxBytes =
+      c.req.path === '/api/v1/library/note' || c.req.path === '/api/v1/library/ai/accept'
+        ? LIBRARY_LIMITS.requestBytes
+        : MAX_BODY_BYTES;
     const contentLength = c.req.header('Content-Length');
-    if (contentLength && (!/^\d+$/.test(contentLength) || Number(contentLength) > MAX_BODY_BYTES))
+    if (contentLength && (!/^\d+$/.test(contentLength) || Number(contentLength) > maxBytes))
       throw new WorkspaceError(413, 'Request body too large');
     // Read incrementally: Content-Length may be absent or dishonest.
     const reader = c.req.raw.body?.getReader();
@@ -222,7 +246,7 @@ export function createApp(options: EngineOptions) {
           const { done, value } = await reader.read();
           if (done) break;
           size += value.byteLength;
-          if (size > MAX_BODY_BYTES) {
+          if (size > maxBytes) {
             await reader.cancel();
             throw new WorkspaceError(413, 'Request body too large');
           }
@@ -449,6 +473,57 @@ export function createApp(options: EngineOptions) {
   });
   app.post('/api/v1/mail/send', async (c) => c.json(await mail.send(input(c))));
   app.post('/api/v1/mail/drafts', async (c) => c.json(await mail.saveDraft(input(c))));
+  app.get('/api/v1/library/config', (c) => c.json(writing.config()));
+  app.post('/api/v1/library/root', (c) => c.json(writing.setRoot(input(c))));
+  app.get('/api/v1/library/tree', (c) => c.json({ tree: writing.tree() }));
+  app.get('/api/v1/library/note', (c) => c.json(writing.read(c.req.query('path') ?? '')));
+  app.post('/api/v1/library/note', (c) => c.json(writing.write(input(c))));
+  app.post('/api/v1/library/rename', (c) => c.json(writing.rename(input(c))));
+  app.get('/api/v1/library/search', (c) =>
+    c.json({ hits: writing.search(c.req.query('q') ?? '') }),
+  );
+  app.get('/api/v1/library/resolve', (c) =>
+    c.json({ path: writing.resolve(c.req.query('link') ?? '', c.req.query('from') ?? '') }),
+  );
+  app.get('/api/v1/library/history', (c) =>
+    c.json({ entries: writing.history(c.req.query('path') ?? '') }),
+  );
+  app.post('/api/v1/library/restore', (c) => c.json(writing.restore(input(c))));
+  app.post('/api/v1/library/create', (c) => c.json(writing.create(input(c)), 201));
+  app.post('/api/v1/library/diverge', (c) => c.json(writing.diverge(input(c)), 201));
+  app.post('/api/v1/library/export', (c) =>
+    c.json(exportStory(writing, libraryExportInput.parse(input(c)))),
+  );
+  app.get('/api/v1/library/outline', (c) => c.json(outline(writing, c.req.query('fic') ?? '')));
+  app.get('/api/v1/library/graph', (c) => c.json(graph(writing, c.req.query('scope') ?? '')));
+  app.get('/api/v1/library/ai/config', async (c) => c.json(await writingAi.config()));
+  app.post('/api/v1/library/ai/settings', (c) => c.json(writingAi.setSettings(input(c))));
+  app.get('/api/v1/library/ai/proposals', (c) =>
+    c.json({ proposals: writingAi.list(c.req.query('path') ?? '') }),
+  );
+  app.get('/api/v1/library/ai/summaries', (c) =>
+    c.json({ chapters: writingAi.summaries(c.req.query('path') ?? '') }),
+  );
+  app.post('/api/v1/library/ai/run', async (c) => {
+    const attempt = await writingAi.begin(input(c));
+    return streamSSE(c, async (stream) => {
+      const abort = () => attempt.abort();
+      c.req.raw.signal.addEventListener('abort', abort, { once: true });
+      stream.onAbort(abort);
+      if (c.req.raw.signal.aborted) abort();
+      try {
+        await attempt.run(async (event) => {
+          if (!stream.aborted)
+            await stream.writeSSE({ event: event.event, data: JSON.stringify(event) });
+        });
+      } finally {
+        c.req.raw.signal.removeEventListener('abort', abort);
+      }
+    });
+  });
+  app.post('/api/v1/library/ai/stop', (c) => c.json(writingAi.stop(input(c))));
+  app.post('/api/v1/library/ai/accept', (c) => c.json(writingAi.accept(input(c))));
+  app.post('/api/v1/library/ai/discard', (c) => c.json(writingAi.discard(input(c))));
   app.get('/api/v1/agent/runtimes', async (c) => c.json({ runtimes: await agents.runtimes() }));
   app.get('/api/v1/agent/runtimes/:runtime/models', async (c) => {
     const runtime = agentRuntimeSchema.safeParse(c.req.param('runtime'));

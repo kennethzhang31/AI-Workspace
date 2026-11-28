@@ -15,6 +15,7 @@ export * from './agent.js';
 export * from './chat.js';
 export * from './coordinator.js';
 export * from './evals.js';
+export * from './library.js';
 export * from './live.js';
 export * from './mail.js';
 export * from './skills.js';

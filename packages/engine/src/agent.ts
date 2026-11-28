@@ -79,7 +79,7 @@ const listRuntimeModels = (runtime: AgentRuntime, cwd: string) => {
       return listCodexModels({ cwd });
   }
 };
-const createRuntimeAgent = (runtime: AgentRuntime): LiveAgent => {
+export const createRuntimeAgent = (runtime: AgentRuntime): LiveAgent => {
   switch (runtime) {
     case 'claude':
       return createClaudeLiveAgent();

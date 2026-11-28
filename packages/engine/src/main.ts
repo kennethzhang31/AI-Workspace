@@ -9,6 +9,7 @@ import { createAgentLibrary } from './agents.js';
 import { chatProviderFromEnv } from './chat.js';
 import { createCoordinatorGuidance } from './coordinator-guidance.js';
 import { createApp } from './index.js';
+import { createLibraryEngine } from './library.js';
 import { createMailEngine } from './mail.js';
 import { createOrchestrator } from './orchestrator.js';
 import { createWorktrees } from './worktrees.js';
@@ -54,6 +55,7 @@ const orchestrator = createOrchestrator({
   coordinatorGuidance,
 });
 const mail = createMailEngine({ store, chatProvider });
+const writing = createLibraryEngine({ store });
 const app = createApp({
   supervisorToken: process.env.AI_WORKSPACE_SUPERVISOR_TOKEN,
   chatProvider,
@@ -64,6 +66,7 @@ const app = createApp({
   orchestrator,
   coordinatorGuidance,
   mail,
+  writing,
   webDist:
     process.env.AI_WORKSPACE_WEB_DIST ??
     fileURLToPath(new URL('../../../apps/web/dist', import.meta.url)),
@@ -85,6 +88,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const)
       orchestrator.close();
       agentLibrary.close();
       mail.stop();
+      writing.close();
       void agentHost.close().finally(() => {
         store.close();
         process.exit(0);

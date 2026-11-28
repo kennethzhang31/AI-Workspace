@@ -1,0 +1,609 @@
+/* Writing: files, editor and note details side by side; one column at phone width. Every colour
+   is a token from styles.css; prose uses the serif face the app already loads. */
+.main-content:has(.writing-view) {
+  max-width: none;
+}
+.writing-view {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "bar" "main";
+  gap: 0 16px;
+  min-width: 0;
+}
+.writing-view.with-left {
+  grid-template-columns: 260px minmax(0, 1fr);
+  grid-template-areas: "bar bar" "left main";
+}
+.writing-view.with-right {
+  grid-template-columns: minmax(0, 1fr) 280px;
+  grid-template-areas: "bar bar" "main right";
+}
+.writing-view.with-left.with-right {
+  grid-template-columns: 260px minmax(0, 1fr) 280px;
+  grid-template-areas: "bar bar bar" "left main right";
+}
+.writing-toolbar {
+  grid-area: bar;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+.writing-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 13px;
+}
+.writing-save {
+  font: 12px var(--mono);
+  color: var(--muted);
+}
+.writing-save-conflict,
+.writing-save-error {
+  color: var(--danger);
+}
+.writing-left,
+.writing-right {
+  position: sticky;
+  top: 16px;
+  align-self: start;
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-width: 0;
+}
+.writing-left {
+  grid-area: left;
+}
+.writing-right {
+  grid-area: right;
+  display: grid;
+  gap: 16px;
+}
+.writing-right h2 {
+  font-size: 13px;
+  color: var(--muted);
+  margin: 0 0 6px;
+}
+.writing-center {
+  grid-area: main;
+  min-width: 0;
+}
+.writing-search {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+.writing-search input {
+  flex: 1;
+  min-width: 0;
+}
+.writing-tree,
+.writing-hits,
+.writing-links {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.writing-tree .writing-tree {
+  padding-left: 12px;
+}
+.writing-node,
+.writing-hit,
+.writing-links button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: none;
+  color: var(--foreground);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.writing-node:hover,
+.writing-hit:hover,
+.writing-links button:hover {
+  background: var(--fill);
+}
+.writing-node[aria-current="page"],
+.writing-hit[aria-current="page"] {
+  background: var(--accent-surface);
+}
+.writing-node:focus-visible,
+.writing-hit:focus-visible,
+.writing-links button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.writing-chevron {
+  transition: transform var(--dur) var(--ease-out);
+}
+.writing-dir[aria-expanded="true"] .writing-chevron {
+  transform: rotate(90deg);
+}
+.writing-hit {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+.writing-snippet {
+  color: var(--muted);
+  font-size: 12px;
+}
+.writing-links li {
+  display: flex;
+  flex-direction: column;
+}
+.writing-unresolved {
+  padding: 4px 6px;
+  font-size: 13px;
+  color: var(--warning);
+}
+.writing-info {
+  margin: 8px 0 0;
+  font-size: 12px;
+}
+.writing-info dt {
+  color: var(--muted);
+}
+.writing-info dd {
+  margin: 0 0 4px;
+  overflow-wrap: anywhere;
+}
+.writing-actions {
+  display: flex;
+  gap: 8px;
+}
+.writing-empty,
+.writing-notice {
+  margin: 0 0 12px;
+}
+.writing-conflict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-small);
+  background: var(--warning-surface);
+  color: var(--warning);
+}
+.writing-conflict span {
+  flex: 1 1 200px;
+}
+.writing-setup {
+  max-width: 560px;
+}
+
+/* The editor: serif prose in a comfortable measure; links and headings styled, not hidden. */
+.writing-editor .cm-editor {
+  background: transparent;
+  color: var(--foreground);
+}
+.writing-editor .cm-editor.cm-focused {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 4px;
+  border-radius: var(--radius-small);
+}
+.writing-editor .cm-scroller {
+  font-family: "Source Serif 4 Variable", Georgia, serif;
+  font-size: 18px;
+  line-height: 1.7;
+}
+.writing-editor .cm-content {
+  max-width: 44rem;
+  margin: 0 auto;
+  padding: 16px 0 40vh;
+  caret-color: var(--foreground);
+}
+.writing-editor .cm-cursor {
+  border-left-color: var(--foreground);
+}
+.writing-editor .cm-selectionBackground,
+.writing-editor .cm-focused .cm-selectionBackground {
+  background: var(--accent-surface);
+}
+.writing-editor .tok-heading {
+  font-weight: 600;
+}
+.writing-editor .tok-heading1 {
+  font-size: 1.5em;
+}
+.writing-editor .tok-heading2 {
+  font-size: 1.25em;
+}
+.writing-editor .tok-emphasis {
+  font-style: italic;
+}
+.writing-editor .tok-strong {
+  font-weight: 700;
+}
+.writing-editor .tok-meta,
+.writing-editor .tok-processingInstruction,
+.writing-editor .tok-comment {
+  color: var(--muted);
+}
+.writing-editor .tok-link,
+.writing-editor .tok-url {
+  color: var(--accent);
+}
+.writing-editor .cm-wikilink {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: var(--control-border);
+  text-underline-offset: 3px;
+}
+.cm-tooltip.writing-hovercard,
+.cm-tooltip .writing-hovercard {
+  max-width: 24rem;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--surface-raised);
+  color: var(--foreground);
+  box-shadow: var(--shadow-floating);
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+.cm-tooltip.cm-tooltip-autocomplete {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-floating);
+}
+.cm-tooltip-autocomplete ul li[aria-selected] {
+  background: var(--accent-surface);
+  color: var(--foreground);
+}
+.cm-completionDetail {
+  margin-left: 8px;
+  color: var(--muted);
+  font-style: normal;
+}
+
+/* AI drafting: the buttons above the editor, the proposal card, the paragraph review. */
+.writing-ai-bar {
+  margin-bottom: 12px;
+}
+.writing-ai-bar .writing-actions {
+  flex-wrap: wrap;
+}
+.writing-ai-rewrite {
+  display: grid;
+  gap: 6px;
+  max-width: 28rem;
+  margin-top: 8px;
+}
+.writing-ai-panel {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+}
+.writing-ai-panel p {
+  margin: 0;
+}
+.writing-ai-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: baseline;
+}
+.writing-ai-output {
+  margin: 0;
+  max-height: 24rem;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  font:
+    14px / 1.6 "Source Serif 4 Variable",
+    Georgia,
+    serif;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.writing-ai-retry {
+  display: grid;
+  gap: 6px;
+}
+.writing-ai-sees summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.writing-ai-sees ul {
+  margin: 6px 0 0;
+  padding-left: 16px;
+}
+.writing-ai-sees h3 {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.writing-ai-sources {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.writing-diff {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+  max-height: 28rem;
+  overflow: auto;
+}
+.writing-diff-text {
+  font:
+    14px / 1.6 "Source Serif 4 Variable",
+    Georgia,
+    serif;
+  overflow-wrap: anywhere;
+}
+.writing-diff-choice {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 6px;
+  border-radius: var(--radius-small);
+  background: var(--fill);
+}
+.writing-diff-choice input {
+  margin-top: 6px;
+}
+.writing-diff ins {
+  background: var(--success-surface);
+  color: var(--success);
+  text-decoration: none;
+}
+.writing-diff del {
+  background: var(--danger-surface);
+  color: var(--danger);
+}
+.writing-ai-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 4px 8px;
+  margin-bottom: 8px;
+}
+.writing-ai-group label:first-child {
+  grid-column: 1 / -1;
+}
+.writing-ai-palette {
+  display: grid;
+  gap: 6px;
+  margin-top: 12px;
+}
+.writing-editor .cm-ghost {
+  color: var(--muted);
+  white-space: pre-wrap;
+  font-style: italic;
+}
+
+@media (max-width: 900px) {
+  .writing-view.with-left,
+  .writing-view.with-right,
+  .writing-view.with-left.with-right {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "bar" "left" "main" "right";
+  }
+  .writing-left,
+  .writing-right {
+    position: static;
+    max-height: none;
+  }
+}
+
+/* Continuity and Update bible */
+.writing-issues,
+.writing-ops {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+.writing-issue {
+  border-left: 3px solid var(--border);
+  padding-left: 8px;
+}
+.writing-issue-error {
+  border-left-color: var(--danger);
+}
+.writing-issue p {
+  margin: 2px 0;
+}
+.writing-issue-quote,
+.writing-issue-note {
+  background: none;
+  border: 0;
+  padding: 0 2px;
+  color: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+}
+.writing-ops label {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+.writing-op-text {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.writing-continuity,
+.writing-bible {
+  margin-top: 12px;
+}
+.writing-offer {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.writing-summary {
+  white-space: pre-wrap;
+}
+
+/* Outline, graph, export and import. */
+.writing-outline h2 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+.writing-outline-chapter h3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin: 16px 0 6px;
+}
+.writing-link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.writing-link-button:hover {
+  text-decoration: underline;
+}
+.writing-link-button:focus-visible,
+.writing-scene:focus-visible,
+.writing-node-dot:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.writing-scenes {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.writing-scene {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--surface);
+  color: var(--foreground);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.writing-scene:hover {
+  background: var(--fill);
+}
+.writing-grid-wrap {
+  overflow-x: auto;
+}
+.writing-grid {
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.writing-grid th,
+.writing-grid td {
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: center;
+  white-space: nowrap;
+}
+.writing-grid th[scope="row"] {
+  text-align: left;
+}
+.writing-grid td {
+  color: var(--accent);
+}
+.writing-graph-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-bottom: 8px;
+}
+.writing-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.writing-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+.writing-graph-svg {
+  width: 100%;
+  height: min(70vh, 640px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  cursor: grab;
+  touch-action: none;
+}
+.writing-edge {
+  stroke: var(--muted);
+  stroke-width: 1;
+}
+.writing-edge-override {
+  stroke-dasharray: 4 3;
+  stroke: var(--accent);
+}
+.writing-node-dot {
+  cursor: pointer;
+}
+.writing-node-label {
+  fill: var(--foreground);
+  font-size: 11px;
+  pointer-events: none;
+}
+.writing-field {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+.writing-field-value {
+  margin: 2px 0 0;
+  max-height: 6em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.writing-warnings {
+  margin: 8px 0;
+  padding: 8px 12px 8px 28px;
+  border-radius: var(--radius-small);
+  background: var(--warning-surface);
+  color: var(--warning);
+}
+.writing-import-text {
+  width: 100%;
+  font: 13px var(--mono);
+}
+@media (prefers-reduced-motion: reduce) {
+  .writing-node-dot {
+    transition: none;
+  }
+}

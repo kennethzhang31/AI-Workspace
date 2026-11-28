@@ -43,6 +43,8 @@ import {
   sessionInput,
   WorkspaceError,
   type WorkspaceState,
+  type WritingSettings,
+  writingSettingsSchema,
 } from '@ai-workspace/shared';
 import Database from 'better-sqlite3';
 import { and, eq, gt, sql } from 'drizzle-orm';
@@ -1690,6 +1692,40 @@ export class Store {
     this.sqlite
       .prepare(
         `INSERT INTO app_settings (key, value, updated_at) VALUES ('appearance', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+      )
+      .run(JSON.stringify(value), this.timestamp());
+    return value;
+  }
+  /** The Writing Library folder, or null until one is chosen. */
+  libraryRoot(): string | null {
+    const row = this.sqlite.prepare("SELECT value FROM app_settings WHERE key='library'").get() as
+      | { value: string }
+      | undefined;
+    const root = row ? (JSON.parse(row.value) as { root?: unknown }).root : null;
+    return typeof root === 'string' ? root : null;
+  }
+  setLibraryRoot(root: string | null): void {
+    this.sqlite
+      .prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES ('library', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+      )
+      .run(JSON.stringify({ root }), this.timestamp());
+  }
+  /** The Writing AI choices, or null until saved. */
+  writingSettings(): WritingSettings | null {
+    const row = this.sqlite.prepare("SELECT value FROM app_settings WHERE key='writing'").get() as
+      | { value: string }
+      | undefined;
+    const parsed = row ? writingSettingsSchema.safeParse(JSON.parse(row.value)) : null;
+    return parsed?.success ? parsed.data : null;
+  }
+  setWritingSettings(input: unknown): WritingSettings {
+    const value = writingSettingsSchema.parse(input);
+    this.sqlite
+      .prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES ('writing', ?, ?)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
       )
       .run(JSON.stringify(value), this.timestamp());

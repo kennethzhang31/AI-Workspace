@@ -20,6 +20,15 @@ import type {
   EvalRunInput,
   EvalTrial,
   EvalTrialSummary,
+  LibraryConfig,
+  LibraryExportInput,
+  LibraryExportResult,
+  LibraryGraph,
+  LibraryHistoryEntry,
+  LibraryNote,
+  LibraryOutline,
+  LibrarySearchHit,
+  LibraryTreeNode,
   MailAccount,
   MailAccountInput,
   MailFolderRole,
@@ -43,6 +52,14 @@ import type {
   SkillSelectionInput,
   TaskOverlap,
   WorkspaceState,
+  WritingAcceptOpsResult,
+  WritingChapterSummary,
+  WritingConfig,
+  WritingEvent,
+  WritingImportInput,
+  WritingProposal,
+  WritingRunInput,
+  WritingSettings,
 } from '@ai-workspace/shared';
 import {
   CHAT_LIMITS,
@@ -412,6 +429,118 @@ export function createApi() {
         throw new Error('Response interrupted. Saved state refreshed; nothing was resent.');
     },
     state: (signal?: AbortSignal) => request<WorkspaceState>('state', undefined, signal),
+    library: {
+      config: () => request<LibraryConfig>('library/config'),
+      setRoot: (root: string | null) => request<LibraryConfig>('library/root', { root }),
+      tree: () => request<{ tree: LibraryTreeNode[] }>('library/tree').then((r) => r.tree),
+      note: (path: string) => request<LibraryNote>(`library/note?${new URLSearchParams({ path })}`),
+      write: (path: string, content: string, baseVersion: string | null) =>
+        request<{ version: string }>('library/note', { path, content, baseVersion }),
+      rename: (from: string, to: string) =>
+        request<{ path: string; updated: string[] }>('library/rename', { from, to }),
+      search: (q: string) =>
+        request<{ hits: LibrarySearchHit[] }>(`library/search?${new URLSearchParams({ q })}`).then(
+          (r) => r.hits,
+        ),
+      resolve: (link: string, from: string) =>
+        request<{ path: string | null }>(`library/resolve?${new URLSearchParams({ link, from })}`),
+      history: (path: string) =>
+        request<{ entries: LibraryHistoryEntry[] }>(
+          `library/history?${new URLSearchParams({ path })}`,
+        ).then((r) => r.entries),
+      restore: (path: string, id: string, baseVersion: string) =>
+        request<{ version: string }>('library/restore', { path, id, baseVersion }),
+      create: (value: {
+        kind: 'fic' | 'canon-note' | 'chapter';
+        fandom: string;
+        title?: string;
+        ficTitle?: string;
+        type?: 'Characters' | 'Places' | 'Factions' | 'Items' | 'Lore' | 'Timeline';
+      }) => request<{ path: string; created: string[] }>('library/create', value),
+      diverge: (canonPath: string, ficPath: string) =>
+        request<{ path: string }>('library/diverge', { canonPath, ficPath }),
+      exportStory: (value: LibraryExportInput) =>
+        request<LibraryExportResult>('library/export', value),
+      outline: (fic: string) =>
+        request<LibraryOutline>(`library/outline?${new URLSearchParams({ fic })}`),
+      graph: (scope: string) =>
+        request<LibraryGraph>(`library/graph?${new URLSearchParams({ scope })}`),
+      ai: {
+        config: () => request<WritingConfig>('library/ai/config'),
+        saveSettings: (settings: WritingSettings) =>
+          request<WritingSettings>('library/ai/settings', settings),
+        proposals: (path: string) =>
+          request<{ proposals: WritingProposal[] }>(
+            `library/ai/proposals?${new URLSearchParams({ path })}`,
+          ).then((r) => r.proposals),
+        summaries: (path: string) =>
+          request<{ chapters: WritingChapterSummary[] }>(
+            `library/ai/summaries?${new URLSearchParams({ path })}`,
+          ).then((r) => r.chapters),
+        /** Extract: applies the chosen changes (by index) to the fic's notes. */
+        acceptOps: (proposalId: string, ops: number[]) =>
+          request<WritingAcceptOpsResult>('library/ai/accept', { proposalId, ops }),
+        /** Import: creates the reviewed note; fails with 409 when the title is taken. */
+        acceptNote: (proposalId: string, title: string, content: string) =>
+          request<{ path: string; version: string }>('library/ai/accept', {
+            proposalId,
+            title,
+            content,
+          }),
+        stop: (proposalId: string) => request('library/ai/stop', { proposalId }),
+        discard: (proposalId: string) => request('library/ai/discard', { proposalId }),
+        accept: (proposalId: string, text: string, baseVersion: string) =>
+          request<{ version: string; content: string }>('library/ai/accept', {
+            proposalId,
+            text,
+            baseVersion,
+          }),
+        /** Streams one run. Resolves when the stream ends; `receive` sees every event. */
+        async run(
+          input: WritingRunInput | WritingImportInput,
+          signal: AbortSignal,
+          receive: (event: WritingEvent) => void,
+        ) {
+          const response = await fetch('/api/v1/library/ai/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(input),
+            signal,
+            credentials: 'omit',
+            cache: 'no-store',
+            redirect: 'error',
+            referrerPolicy: 'no-referrer',
+          });
+          if (!response.ok || !response.body) {
+            let message = 'The draft request was rejected';
+            let code: string | undefined;
+            try {
+              const body = (await response.json()) as {
+                error?: string;
+                message?: string;
+                code?: string;
+              };
+              message = body.error ?? body.message ?? message;
+              code = body.code;
+            } catch {
+              // Keep the generic message.
+            }
+            throw new ApiError(response.status, message, code);
+          }
+          if (!response.headers.get('content-type')?.startsWith('text/event-stream'))
+            throw new Error('Invalid draft stream');
+          let terminal = false;
+          for await (const frame of readSSE(response.body, CHAT_LIMITS.streamFrameBytes, signal)) {
+            const event = JSON.parse(frame.data) as WritingEvent;
+            if (frame.event !== event.event || terminal) throw new Error('Invalid draft stream');
+            if (event.event === 'proposal.completed' || event.event === 'proposal.failed')
+              terminal = true;
+            receive(event);
+          }
+          if (!terminal) throw new Error('The draft stream ended early');
+        },
+      },
+    },
     mail: {
       config: (signal?: AbortSignal) => request<MailConfig>('mail/config', undefined, signal),
       saveSettings: (value: MailSettings) => request<MailSettings>('mail/settings', value),
