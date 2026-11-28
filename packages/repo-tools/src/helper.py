@@ -69,7 +69,9 @@ def root_open(root, expected=None):
     demand(root == os.path.normpath(root) and root != '/' and '\\' not in root)
     home = pwd.getpwuid(os.getuid()).pw_dir
     demand(root not in {home, '/home', '/tmp', '/var', '/var/tmp', '/srv'})
-    demand(not any(root == name or root.startswith(name + '/') for name in
+    # /run/media/<user>/<mount>/... holds user data mounts; the rest of /run stays blocked.
+    demand((root.startswith('/run/media/') and root.count('/') >= 4) or
+           not any(root == name or root.startswith(name + '/') for name in
                    ('/proc', '/sys', '/dev', '/run', '/etc', '/usr', '/bin', '/sbin', '/lib', '/lib64')))
     components = root[1:].split('/')
     demand(all(item and item not in ('.', '..') and
