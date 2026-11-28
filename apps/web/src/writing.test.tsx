@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { createApi } from './api';
 import { LibrarySetup } from './writing';
-import { AiPanel, type WritingAi } from './writing-ai';
+import { AiBar, AiPanel, type WritingAi } from './writing-ai';
 
 describe('Writing view', () => {
   it('asks for a Library folder before anything else', () => {
@@ -15,6 +15,32 @@ describe('Writing view', () => {
     );
     expect(html).toContain('Choose your Library folder');
     expect(html).toContain('Use this folder');
+  });
+});
+
+describe('AI bar', () => {
+  it('shows the model used for drafting and opens the settings', () => {
+    const choice = (backend: 'chat' | 'codex', model: string | null) => ({ backend, model });
+    const config = {
+      settings: {
+        actions: {
+          draft: choice('chat', 'pro6000/qwen38-flash-next'),
+          improve: choice('codex', null),
+          check: choice('chat', 'm'),
+          extract: choice('chat', 'm'),
+        },
+      },
+      backends: [],
+    };
+    const html = renderToStaticMarkup(
+      <AiBar
+        ai={{ running: false, accepting: false } as WritingAi}
+        config={config}
+        onSettings={() => {}}
+      />,
+    );
+    expect(html).toContain('Draft: Chat · pro6000/qwen38-flash-next');
+    expect(html).toContain('Improve and Rewrite: Codex · runtime default');
   });
 });
 

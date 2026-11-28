@@ -16,6 +16,7 @@ import {
   PanelRight,
   Plus,
   Search,
+  Settings,
 } from 'lucide-react';
 import {
   type FormEvent,
@@ -221,6 +222,15 @@ function Workspace({ api, root }: { api: Api; root: string }) {
         <button
           type="button"
           className="icon-button"
+          aria-label="AI settings"
+          title="AI settings: backend and model"
+          onClick={() => setAiSettings(true)}
+        >
+          <Settings size={16} strokeWidth={1.5} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="icon-button"
           aria-label="Open note (Ctrl+K)"
           onClick={() => setPalette(true)}
         >
@@ -390,6 +400,7 @@ function Workspace({ api, root }: { api: Api; root: string }) {
           outline: ficFolder ? () => setView('outline') : null,
           graph: () => setView('graph'),
           importWiki: () => setImporting(true),
+          aiSettings: () => setAiSettings(true),
         }}
         ai={
           chapter && path
@@ -1107,7 +1118,12 @@ function Palette({
 }: {
   open: boolean;
   notes: NoteRef[];
-  views: { outline: (() => void) | null; graph: () => void; importWiki: () => void };
+  views: {
+    outline: (() => void) | null;
+    graph: () => void;
+    importWiki: () => void;
+    aiSettings: () => void;
+  };
   /** The open chapter's AI commands, when a chapter is open. */
   ai: {
     run: MutableRefObject<((run: AiRun) => void) | null>;
@@ -1191,6 +1207,15 @@ function Palette({
             }}
           >
             Import from wiki…
+          </Button>
+          <Button
+            variant="secondary"
+            onClick={() => {
+              onClose();
+              views.aiSettings();
+            }}
+          >
+            AI settings…
           </Button>
         </div>
       </fieldset>

@@ -37,6 +37,9 @@ const GROUP_LABEL: Record<WritingGroup, string> = {
   check: 'Canon check',
   extract: 'Extract and summarize',
 };
+const GROUPS = ['draft', 'improve', 'check', 'extract'] as const;
+const choiceText = (choice: WritingChoice) =>
+  `${BACKEND_LABEL[choice.backend]} · ${choice.model ?? (choice.backend === 'chat' ? 'default model' : 'runtime default')}`;
 const ACTION_LABEL: Record<WritingAction, string> = {
   draft: 'Draft',
   continue: 'Continue',
@@ -479,6 +482,18 @@ export function AiBar({
           AI settings
         </Button>
       </div>
+      {config && (
+        <button
+          type="button"
+          className="fine"
+          title={GROUPS.map(
+            (group) => `${GROUP_LABEL[group]}: ${choiceText(config.settings.actions[group])}`,
+          ).join('\n')}
+          onClick={onSettings}
+        >
+          Draft: {choiceText(config.settings.actions.draft)}
+        </button>
+      )}
       {rewriting && (
         <form
           className="writing-ai-rewrite"
@@ -1095,7 +1110,7 @@ export function AiSettingsDialog({
           }}
         >
           <fieldset disabled={save.isPending}>
-            {(['draft', 'improve', 'check', 'extract'] as const).map((group) => (
+            {GROUPS.map((group) => (
               <GroupRow
                 key={group}
                 api={api}
@@ -1149,6 +1164,8 @@ function GroupRow({
     value.backend === 'chat'
       ? (chat?.models ?? [])
       : (models.data?.models.map((model) => model.id) ?? []);
+  // A runtime with no listed models (or a failed list) takes a typed model id instead.
+  const typed = runtime !== null && !models.isLoading && options.length === 0;
   return (
     <div className="writing-ai-group">
       <label htmlFor={`ai-${group}-backend`}>{GROUP_LABEL[group]}</label>
@@ -1174,19 +1191,44 @@ function GroupRow({
       <label htmlFor={`ai-${group}-model`} className="fine">
         Model
       </label>
-      <select
-        id={`ai-${group}-model`}
-        value={value.model ?? ''}
-        onChange={(event) =>
-          onChange({ backend: value.backend, model: event.target.value || null })
-        }
-      >
-        {value.backend !== 'chat' && <option value="">The runtime's default</option>}
-        {value.model && !options.includes(value.model) && <option>{value.model}</option>}
-        {options.map((model) => (
-          <option key={model}>{model}</option>
-        ))}
-      </select>
+      {typed ? (
+        <input
+          id={`ai-${group}-model`}
+          value={value.model ?? ''}
+          onChange={(event) =>
+            onChange({ backend: value.backend, model: event.target.value.trim() || null })
+          }
+          placeholder="The runtime's default"
+          maxLength={200}
+        />
+      ) : (
+        <select
+          id={`ai-${group}-model`}
+          value={value.model ?? ''}
+          onChange={(event) =>
+            onChange({ backend: value.backend, model: event.target.value || null })
+          }
+        >
+          {value.backend !== 'chat' && <option value="">The runtime's default</option>}
+          {value.model && !options.includes(value.model) && <option>{value.model}</option>}
+          {options.map((model) => (
+            <option key={model}>{model}</option>
+          ))}
+        </select>
+      )}
+      {typed && (
+        <p className={models.isError ? 'error fine' : 'fine'}>
+          {models.isError
+            ? `Could not list models: ${errorText(models.error)}. Type a model id, or leave it empty.`
+            : 'No models found. Type a model id, or leave it empty.'}
+        </p>
+      )}
+      {value.backend === 'chat' && options.length <= 1 && (
+        <p className="fine">
+          Chat models come from AI_WORKSPACE_CHAT_MODELS in the engine's .env (comma-separated);
+          restart the engine after changing it.
+        </p>
+      )}
     </div>
   );
 }
