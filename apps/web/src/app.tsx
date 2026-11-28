@@ -27,6 +27,7 @@ import {
   Mail,
   MessageSquare,
   PanelLeft,
+  PenLine,
   Sparkles,
   Trash2,
   Users,
@@ -67,6 +68,7 @@ import { SkillsView } from './skills';
 import { ApprovalsStage } from './stage';
 import { SessionTeamCard, snapshotSettings, TeamLibrary, TeamPage } from './team';
 import { useDismissDetails } from './use-dismiss';
+import { WritingView } from './writing';
 
 const stateKey = ['workspace'] as const;
 const message = (error: unknown) =>
@@ -90,6 +92,7 @@ const icons = {
   skills: Sparkles,
   chat: MessageSquare,
   mail: Mail,
+  writing: PenLine,
   build: LayoutGrid,
   inbox: Inbox,
   activity: Activity,
@@ -108,6 +111,7 @@ export type WorkspaceView =
   | 'build'
   | 'chat'
   | 'mail'
+  | 'writing'
   | 'agents'
   | 'skills'
   | 'inbox'
@@ -137,13 +141,15 @@ const viewPath = (view: WorkspaceView) =>
         ? '/chat'
         : view === 'mail'
           ? '/mail'
-          : view === 'agents'
-            ? '/agents'
-            : view === 'skills'
-              ? '/skills'
-              : view === 'inbox'
-                ? '/approvals'
-                : '/activity';
+          : view === 'writing'
+            ? '/writing'
+            : view === 'agents'
+              ? '/agents'
+              : view === 'skills'
+                ? '/skills'
+                : view === 'inbox'
+                  ? '/approvals'
+                  : '/activity';
 const viewLabel = (view: WorkspaceView) =>
   view === 'home'
     ? 'Home'
@@ -153,13 +159,15 @@ const viewLabel = (view: WorkspaceView) =>
         ? 'Chat'
         : view === 'mail'
           ? 'Mail'
-          : view === 'agents'
-            ? 'Agents'
-            : view === 'skills'
-              ? 'Skills'
-              : view === 'inbox'
-                ? 'Approvals'
-                : 'Activity';
+          : view === 'writing'
+            ? 'Writing'
+            : view === 'agents'
+              ? 'Agents'
+              : view === 'skills'
+                ? 'Skills'
+                : view === 'inbox'
+                  ? 'Approvals'
+                  : 'Activity';
 const humanize = (value: string) => {
   const text = value
     .replace(
@@ -377,6 +385,9 @@ export function WorkspaceShell({
               <div className={`chat-nav-container ${view === 'mail' ? 'selected' : ''}`}>
                 {destination('mail')}
               </div>
+              <div className={`chat-nav-container ${view === 'writing' ? 'selected' : ''}`}>
+                {destination('writing')}
+              </div>
               <div className={`projects-nav-container ${view === 'build' ? 'selected' : ''}`}>
                 {destination('build')}
                 {toggle('build', 'projects', 'sidebar-project-group')}
@@ -421,13 +432,15 @@ function PageTitle({ view }: { view: WorkspaceView }) {
               ? 'Saved conversations with your choice of model, tools disabled'
               : view === 'mail'
                 ? 'Your linked accounts in one inbox, replies drafted on request'
-                : view === 'agents'
-                  ? 'Reusable agent definitions that each project builds its team from'
-                  : view === 'skills'
-                    ? 'Read-only list of the skills your runtimes can run, from their folders'
-                    : view === 'inbox'
-                      ? 'Proposed writes wait here until you approve the exact operation'
-                      : 'A durable record of workspace changes'}
+                : view === 'writing'
+                  ? 'Fandom notes and fics as plain Markdown files, linked with [[wikilinks]]'
+                  : view === 'agents'
+                    ? 'Reusable agent definitions that each project builds its team from'
+                    : view === 'skills'
+                      ? 'Read-only list of the skills your runtimes can run, from their folders'
+                      : view === 'inbox'
+                        ? 'Proposed writes wait here until you approve the exact operation'
+                        : 'A durable record of workspace changes'}
         </p>
       </div>
     </header>
@@ -1004,6 +1017,7 @@ function Dashboard({
           />
         )}
         {view === 'mail' && <MailView api={api} />}
+        {view === 'writing' && <WritingView api={api} />}
         {view === 'chat' && (
           <ChatScreen
             key={chatId || 'new'}

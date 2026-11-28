@@ -1695,6 +1695,22 @@ export class Store {
       .run(JSON.stringify(value), this.timestamp());
     return value;
   }
+  /** The Writing Library folder, or null until one is chosen. */
+  libraryRoot(): string | null {
+    const row = this.sqlite.prepare("SELECT value FROM app_settings WHERE key='library'").get() as
+      | { value: string }
+      | undefined;
+    const root = row ? (JSON.parse(row.value) as { root?: unknown }).root : null;
+    return typeof root === 'string' ? root : null;
+  }
+  setLibraryRoot(root: string | null): void {
+    this.sqlite
+      .prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES ('library', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+      )
+      .run(JSON.stringify({ root }), this.timestamp());
+  }
   state(): WorkspaceState {
     return this.transaction(() => ({
       projects: this.db.select(schema.projectView).from(schema.projects).orderBy(sql`rowid`).all(),

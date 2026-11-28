@@ -20,6 +20,11 @@ import type {
   EvalRunInput,
   EvalTrial,
   EvalTrialSummary,
+  LibraryConfig,
+  LibraryHistoryEntry,
+  LibraryNote,
+  LibrarySearchHit,
+  LibraryTreeNode,
   MailAccount,
   MailAccountInput,
   MailFolderRole,
@@ -412,6 +417,37 @@ export function createApi() {
         throw new Error('Response interrupted. Saved state refreshed; nothing was resent.');
     },
     state: (signal?: AbortSignal) => request<WorkspaceState>('state', undefined, signal),
+    library: {
+      config: () => request<LibraryConfig>('library/config'),
+      setRoot: (root: string | null) => request<LibraryConfig>('library/root', { root }),
+      tree: () => request<{ tree: LibraryTreeNode[] }>('library/tree').then((r) => r.tree),
+      note: (path: string) => request<LibraryNote>(`library/note?${new URLSearchParams({ path })}`),
+      write: (path: string, content: string, baseVersion: string | null) =>
+        request<{ version: string }>('library/note', { path, content, baseVersion }),
+      rename: (from: string, to: string) =>
+        request<{ path: string; updated: string[] }>('library/rename', { from, to }),
+      search: (q: string) =>
+        request<{ hits: LibrarySearchHit[] }>(`library/search?${new URLSearchParams({ q })}`).then(
+          (r) => r.hits,
+        ),
+      resolve: (link: string, from: string) =>
+        request<{ path: string | null }>(`library/resolve?${new URLSearchParams({ link, from })}`),
+      history: (path: string) =>
+        request<{ entries: LibraryHistoryEntry[] }>(
+          `library/history?${new URLSearchParams({ path })}`,
+        ).then((r) => r.entries),
+      restore: (path: string, id: string, baseVersion: string) =>
+        request<{ version: string }>('library/restore', { path, id, baseVersion }),
+      create: (value: {
+        kind: 'fic' | 'canon-note' | 'chapter';
+        fandom: string;
+        title?: string;
+        ficTitle?: string;
+        type?: 'Characters' | 'Places' | 'Factions' | 'Items' | 'Lore' | 'Timeline';
+      }) => request<{ path: string; created: string[] }>('library/create', value),
+      diverge: (canonPath: string, ficPath: string) =>
+        request<{ path: string }>('library/diverge', { canonPath, ficPath }),
+    },
     mail: {
       config: (signal?: AbortSignal) => request<MailConfig>('mail/config', undefined, signal),
       saveSettings: (value: MailSettings) => request<MailSettings>('mail/settings', value),

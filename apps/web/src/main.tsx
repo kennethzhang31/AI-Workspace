@@ -42,9 +42,17 @@ function Workspace() {
   const projectMatch = /^\/projects?\/([^/]+)(?:\/sessions\/([^/]+)|\/(team))?$/.exec(pathname);
   const chatMatch = /^\/chat(?:\/([^/]+))?$/.exec(pathname);
   if (
-    !['/', '/project', '/mail', '/agents', '/skills', '/approvals', '/inbox', '/activity'].includes(
-      pathname,
-    ) &&
+    ![
+      '/',
+      '/project',
+      '/mail',
+      '/writing',
+      '/agents',
+      '/skills',
+      '/approvals',
+      '/inbox',
+      '/activity',
+    ].includes(pathname) &&
     !projectMatch &&
     !chatMatch
   )
@@ -57,17 +65,19 @@ function Workspace() {
           ? 'home'
           : pathname === '/mail'
             ? 'mail'
-            : pathname === '/inbox' || pathname === '/approvals'
-              ? 'inbox'
-              : pathname === '/agents'
-                ? 'agents'
-                : pathname === '/skills'
-                  ? 'skills'
-                  : pathname === '/activity'
-                    ? 'activity'
-                    : chatMatch
-                      ? 'chat'
-                      : 'build'
+            : pathname === '/writing'
+              ? 'writing'
+              : pathname === '/inbox' || pathname === '/approvals'
+                ? 'inbox'
+                : pathname === '/agents'
+                  ? 'agents'
+                  : pathname === '/skills'
+                    ? 'skills'
+                    : pathname === '/activity'
+                      ? 'activity'
+                      : chatMatch
+                        ? 'chat'
+                        : 'build'
       }
       projectId={projectMatch?.[1] ?? ''}
       sessionId={projectMatch?.[2] ?? ''}
@@ -100,13 +110,15 @@ function Workspace() {
                   ? '/project'
                   : view === 'mail'
                     ? '/mail'
-                    : view === 'agents'
-                      ? '/agents'
-                      : view === 'skills'
-                        ? '/skills'
-                        : view === 'inbox'
-                          ? '/approvals'
-                          : '/activity',
+                    : view === 'writing'
+                      ? '/writing'
+                      : view === 'agents'
+                        ? '/agents'
+                        : view === 'skills'
+                          ? '/skills'
+                          : view === 'inbox'
+                            ? '/approvals'
+                            : '/activity',
           });
       }}
     />
@@ -133,6 +145,7 @@ const routes = [
     component: () => null,
   }),
   createRoute({ getParentRoute: () => rootRoute, path: '/mail', component: () => null }),
+  createRoute({ getParentRoute: () => rootRoute, path: '/writing', component: () => null }),
   createRoute({ getParentRoute: () => rootRoute, path: '/agents', component: () => null }),
   createRoute({ getParentRoute: () => rootRoute, path: '/skills', component: () => null }),
   createRoute({ getParentRoute: () => rootRoute, path: '/inbox', component: () => null }),

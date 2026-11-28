@@ -95,6 +95,10 @@ New engine files are created under an owner-only umask; the default application 
 
 This is a **trusted-local-machine setup**: any local process can use the public API without a token. Host/Origin guards protect browser boundaries, not against hostile local processes. The engine cannot yet launch shell tools. Do not expose Vite or the engine to your LAN/Tailscale; remote HTTPS/auth and OS isolation remain future work. Runner-scoped transport and provider API-key authentication remain required for their respective roles.
 
+## Writing
+
+The Writing view keeps fandom notes and fics as plain Markdown files linked with `[[wikilinks]]`. On first use you pick a Library folder (any existing absolute path; it can be empty). The app writes only inside that folder, and only `.md` notes plus a hidden `.studio/` folder. `.studio/history/` holds a snapshot of each note before every save, rename-driven link rewrite or restore (last 50 per note). Files edited outside the app are picked up automatically, and a save is refused, not forced, when the file changed on disk. The design is in `docs/writing-studio.md`.
+
 ## Checks
 
 ```bash
