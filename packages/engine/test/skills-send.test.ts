@@ -55,7 +55,7 @@ describe('picked skills on the send path', () => {
   /** The pick a composer would send: the list the session's own folder shows. */
   const pick = async (
     name: string,
-    runtime: 'codex' | 'claude',
+    runtime: 'codex' | 'claude' | 'opencode',
     scope: 'personal' | 'project' = 'personal',
     sessionId?: string,
   ) => {
@@ -431,6 +431,41 @@ describe('picked skills on the send path', () => {
     }
   });
 
+  it('dispatches an OpenCode turn and its skill to a runner-hosted unit', async () => {
+    await install(join(home, '.agents', 'skills'), 'deploy');
+    const runnerHost = createAgentHost({
+      store,
+      scratchRoot: join(base, 'scratch'),
+      createAgent: () => ({
+        turn: async () => ({ status: 'completed', error: null }),
+        close: async () => {},
+      }),
+      probe: async () => available,
+      listModels: async () => ({ defaultModel: null, models: [] }),
+      skills: environment,
+      liveHost: 'runner',
+    });
+    try {
+      const picked = await session();
+      await runnerHost.send(picked.id, {
+        text: 'one',
+        runtime: 'opencode',
+        skill: await pick('deploy', 'opencode'),
+      });
+      expect(store.activeLiveRun(picked.id)?.runtime).toBe('opencode');
+      const command = JSON.parse(
+        (store.sqlite.prepare('SELECT payload FROM live_commands').get() as { payload: string })
+          .payload,
+      ) as Record<string, unknown>;
+      expect(command).toMatchObject({
+        type: 'turn',
+        skill: { name: 'deploy', path: join(home, '.agents', 'skills', 'deploy', 'SKILL.md') },
+      });
+    } finally {
+      await runnerHost.close();
+    }
+  });
+
   it('lists skills by project or session, and reports unknown ones as 404 over HTTP', async () => {
     await install(join(home, '.agents', 'skills'), 'deploy');
     await install(join(project, '.agents', 'skills'), 'local');
@@ -438,8 +473,11 @@ describe('picked skills on the send path', () => {
     const listed = (await (await request(`/api/v1/skills?projectId=${created.id}`)).json()) as {
       skills: { name: string; scope: string }[];
     };
+    // The shared `.agents/skills` folders are read by both Codex and OpenCode.
     expect(listed.skills.map((entry) => `${entry.scope}:${entry.name}`).sort()).toEqual([
       'personal:deploy',
+      'personal:deploy',
+      'project:local',
       'project:local',
     ]);
     const detail = await request(

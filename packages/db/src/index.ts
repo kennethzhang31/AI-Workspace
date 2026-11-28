@@ -3,7 +3,13 @@ import { lstat, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AgentItem, AgentStatus, LiveCommand, RunStatus } from '@ai-workspace/shared';
+import type {
+  AgentItem,
+  AgentRuntime,
+  AgentStatus,
+  LiveCommand,
+  RunStatus,
+} from '@ai-workspace/shared';
 import {
   type Activity,
   type Appearance,
@@ -106,7 +112,7 @@ export interface LiveJob {
   unitName: string;
   status: 'created' | 'running' | 'cancelPending';
   invocationId: string | null;
-  runtime: 'claude' | 'codex';
+  runtime: AgentRuntime;
   projectId: string;
   cwd: string;
 }
@@ -115,7 +121,7 @@ export interface LiveRun {
   incarnationId: string;
   sessionId: string;
   status: RunStatus;
-  runtime: 'claude' | 'codex';
+  runtime: AgentRuntime;
   cwd: string;
 }
 /** Receipts kept per live incarnation; only the newest can still be resent by its outbox. */
@@ -1129,7 +1135,7 @@ export class Store {
     );
   }
   /** Queues a runner unit for a session; the supervisor starts it. */
-  createLiveRun(input: { sessionId: string; runtime: 'claude' | 'codex'; cwd: string }): LiveRun {
+  createLiveRun(input: { sessionId: string; runtime: AgentRuntime; cwd: string }): LiveRun {
     return this.transaction(() => {
       if (this.activeLiveRun(input.sessionId))
         throw new WorkspaceError(409, 'This session already has a runner');

@@ -18,6 +18,7 @@ export interface UsageBucketOut {
   label: string;
   codex: number;
   claude: number;
+  opencode: number;
   /** New tokens: input plus output. */
   total: number;
   /** Cache reads plus cache writes. */
@@ -69,6 +70,7 @@ export function bucketUsage(
     label: bucketLabel(range, start),
     codex: 0,
     claude: 0,
+    opencode: 0,
     total: 0,
     cached: 0,
   }));
@@ -200,7 +202,7 @@ export function UsageSection({
     cached: sum((b) => b.cached),
   };
   const peak = buckets.reduce((best, bucket) => (bucket.total > best.total ? bucket : best));
-  const summary = `Use the left and right arrow keys to read each period. New tokens over ${RANGE_NAME[range]}: ${compactTokens(sum((b) => b.total))}, Codex ${compactTokens(sum((b) => b.codex))}, Claude Code ${compactTokens(sum((b) => b.claude))}${peak.total ? `. Highest: ${peak.label}, ${compactTokens(peak.total)}` : ''}.`;
+  const summary = `Use the left and right arrow keys to read each period. New tokens over ${RANGE_NAME[range]}: ${compactTokens(sum((b) => b.total))}, Codex ${compactTokens(sum((b) => b.codex))}, Claude Code ${compactTokens(sum((b) => b.claude))}, OpenCode ${compactTokens(sum((b) => b.opencode))}${peak.total ? `. Highest: ${peak.label}, ${compactTokens(peak.total)}` : ''}.`;
   const touch = (index: number) => setActive((current) => (current === index ? null : index));
   if (rows.length === 0) return <p className="empty compact">{EMPTY_COPY}</p>;
   return (
@@ -292,6 +294,13 @@ export function UsageSection({
                     style={{ flexGrow: bucket.claude }}
                   />
                 )}
+                {bucket.opencode > 0 && (
+                  <span
+                    className="usage-seg"
+                    data-runtime="opencode"
+                    style={{ flexGrow: bucket.opencode }}
+                  />
+                )}
               </div>
             </div>
           ))}
@@ -309,6 +318,7 @@ export function UsageSection({
               <th scope="col">Period</th>
               <th scope="col">Codex</th>
               <th scope="col">Claude Code</th>
+              <th scope="col">OpenCode</th>
               <th scope="col">Cached</th>
             </tr>
           </thead>
@@ -318,6 +328,7 @@ export function UsageSection({
                 <th scope="row">{bucket.label}</th>
                 <td>{bucket.codex}</td>
                 <td>{bucket.claude}</td>
+                <td>{bucket.opencode}</td>
                 <td>{bucket.cached}</td>
               </tr>
             ))}
@@ -330,6 +341,9 @@ export function UsageSection({
         </span>
         <span className="runtime-mark" data-runtime="claude">
           Claude Code
+        </span>
+        <span className="runtime-mark" data-runtime="opencode">
+          OpenCode
         </span>
       </div>
     </div>

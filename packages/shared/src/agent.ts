@@ -1,12 +1,24 @@
 import { z } from 'zod';
 import { skillSelectionInput } from './skills.js';
 
-/** Session agents talk to the owner's installed Codex / Claude Code with their native tools. */
-export const agentRuntimeSchema = z.enum(['codex', 'claude']);
+/** Session agents talk to the owner's installed Codex / Claude Code / OpenCode with their native tools. */
+export const agentRuntimeSchema = z.enum(['codex', 'claude', 'opencode']);
 /** `ask` routes every edit and command to an inline decision; `auto` lets the runtime edit the workspace. */
 export const agentPermissionSchema = z.enum(['ask', 'auto']);
 export type AgentRuntime = z.infer<typeof agentRuntimeSchema>;
 export type AgentPermission = z.infer<typeof agentPermissionSchema>;
+
+/** The product name of a session agent runtime. */
+export function runtimeName(runtime: string): string {
+  switch (runtime) {
+    case 'claude':
+      return 'Claude Code';
+    case 'opencode':
+      return 'OpenCode';
+    default:
+      return 'Codex';
+  }
+}
 
 export const AGENT_LIMITS = {
   userChars: 16_000,

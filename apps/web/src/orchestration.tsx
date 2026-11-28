@@ -16,7 +16,12 @@ import type {
   TeamMember,
   WorkerRole,
 } from '@ai-workspace/shared';
-import { COORDINATOR_GUIDANCE_BYTES, utf8Length, WORKER_ROLES } from '@ai-workspace/shared';
+import {
+  COORDINATOR_GUIDANCE_BYTES,
+  runtimeName,
+  utf8Length,
+  WORKER_ROLES,
+} from '@ai-workspace/shared';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Plus, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
@@ -61,7 +66,10 @@ const COORDINATOR_KEY = 'ai-workspace.coordinator';
 export function savedCoordinator(): ModelChoice | null {
   try {
     const saved = JSON.parse(localStorage.getItem(COORDINATOR_KEY) ?? 'null') as ModelChoice;
-    if (saved && (saved.runtime === 'claude' || saved.runtime === 'codex'))
+    if (
+      saved &&
+      (saved.runtime === 'claude' || saved.runtime === 'codex' || saved.runtime === 'opencode')
+    )
       return { runtime: saved.runtime, model: saved.model ?? '', effort: saved.effort ?? '' };
   } catch {
     /* Storage can be unavailable or hold something else; fall back to the defaults. */
@@ -77,7 +85,10 @@ const SINGLE_KEY = 'ai-workspace.single-agent';
 export function rememberedSingle(): ModelChoice | null {
   try {
     const saved = JSON.parse(localStorage.getItem(SINGLE_KEY) ?? 'null') as ModelChoice;
-    if (saved && (saved.runtime === 'claude' || saved.runtime === 'codex'))
+    if (
+      saved &&
+      (saved.runtime === 'claude' || saved.runtime === 'codex' || saved.runtime === 'opencode')
+    )
       return { runtime: saved.runtime, model: saved.model ?? '', effort: saved.effort ?? '' };
   } catch {
     /* Storage can be unavailable or hold something else; fall back to the defaults. */
@@ -153,7 +164,7 @@ export function ModelChip({
               onChange({ runtime: event.target.value as AgentRuntime, model: '', effort: '' })
             }
           >
-            {(['claude', 'codex'] as const).map((runtime) => {
+            {(['claude', 'codex', 'opencode'] as const).map((runtime) => {
               const status = runtimes?.find((item) => item.runtime === runtime);
               return (
                 <option key={runtime} value={runtime} disabled={status ? !status.available : false}>
@@ -396,7 +407,7 @@ export function AgentLibrary({
                 <>
                   <span className="runtime-mark" data-runtime={agent.runtime}>
                     {[
-                      agent.runtime === 'claude' ? 'Claude' : 'Codex',
+                      runtimeName(agent.runtime),
                       agent.model || 'default model',
                       agent.effort || null,
                     ]
@@ -623,7 +634,7 @@ export function ModelFields({
   onChange,
 }: {
   api: Api;
-  draft: Pick<AgentDraft, 'runtime' | 'model' | 'effort'>;
+  draft: { runtime: AgentRuntime; model: string; effort: string };
   disabled: boolean;
   onChange: (values: Pick<AgentDraft, 'model' | 'effort'>) => void;
 }) {
@@ -912,7 +923,7 @@ function AgentForm({
               // Model IDs and effort levels belong to a runtime, so a new runtime starts at its defaults.
               setDraft({
                 ...draft,
-                runtime: event.target.value as AgentRuntime,
+                runtime: event.target.value as AgentDraft['runtime'],
                 model: '',
                 effort: '',
               })

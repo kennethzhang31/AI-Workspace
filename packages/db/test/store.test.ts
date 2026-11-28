@@ -60,7 +60,7 @@ describe('durable coordination', () => {
     expect(store.state()).toEqual(state);
     expect(store.ingestEvent(event)).toEqual({ duplicate: true });
     expect(store.sqlite.prepare('SELECT count(*) AS n FROM __drizzle_migrations').get()).toEqual({
-      n: 34,
+      n: 36,
     });
   });
   it.each([1, 2, 3, 4, 5])(
@@ -208,7 +208,7 @@ describe('durable coordination', () => {
         expect(upgraded.state().projects[0]?.name).toBe('Preserved');
         expect(
           upgraded.sqlite.prepare('SELECT count(*) AS n FROM __drizzle_migrations').get(),
-        ).toEqual({ n: 34 });
+        ).toEqual({ n: 36 });
         expect(upgraded.state().projects[0]).toMatchObject({
           path: count >= 4 ? null : directory,
           instructions: '',

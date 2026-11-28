@@ -7,7 +7,7 @@ import type {
   AgentSession,
   WorkspaceState,
 } from '@ai-workspace/shared';
-import { SKILL_ERROR_CODE } from '@ai-workspace/shared';
+import { runtimeName, SKILL_ERROR_CODE } from '@ai-workspace/shared';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Brain,
@@ -48,8 +48,10 @@ import {
 } from './skill-picker';
 
 type Api = ReturnType<typeof createApi>;
-export const runtimeLabel = (runtime: AgentRuntime | null) =>
-  runtime === 'claude' ? 'Claude Code' : 'Codex';
+export const runtimeLabel = (runtime: AgentRuntime | null) => runtimeName(runtime ?? 'codex');
+/** The letter on a runtime's planet: Claude Code, Codex (X) or OpenCode. */
+export const runtimeInitial = (runtime: AgentRuntime) =>
+  runtime === 'claude' ? 'C' : runtime === 'opencode' ? 'O' : 'X';
 export const permissionLabel = (permission: AgentPermission) =>
   permission === 'ask' ? 'Ask before changes' : 'Auto-edit project';
 const message = (error: unknown) => (error instanceof Error ? error.message : 'Request failed.');
@@ -443,7 +445,7 @@ export function AgentComposer({
                 disabled={disabled || running}
                 onChange={(event) => onRuntime(event.target.value as AgentRuntime)}
               >
-                {(['codex', 'claude'] as const).map((item) => {
+                {(['codex', 'claude', 'opencode'] as const).map((item) => {
                   const known = runtimes?.find((entry) => entry.runtime === item);
                   return (
                     <option key={item} value={item}>

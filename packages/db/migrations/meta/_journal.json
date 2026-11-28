@@ -239,6 +239,20 @@
       "when": 1792843200033,
       "tag": "0034_chat_tools",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1792843200034,
+      "tag": "0035_opencode_runtime",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "6",
+      "when": 1792843200035,
+      "tag": "0036_opencode_live_runs",
+      "breakpoints": true
     }
   ]
 }

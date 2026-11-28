@@ -1715,6 +1715,9 @@ label.check input {
 .usage-seg[data-runtime="claude"] {
   background: var(--claude);
 }
+.usage-seg[data-runtime="opencode"] {
+  background: var(--opencode);
+}
 /* Only the top segment is rounded; the baseline stays square. */
 .usage-seg:first-child {
   border-radius: 4px 4px 0 0;
@@ -1779,6 +1782,9 @@ label.check input {
 }
 .usage-agent-bar span[data-runtime="claude"] {
   background: var(--claude);
+}
+.usage-agent-bar span[data-runtime="opencode"] {
+  background: var(--opencode);
 }
 /* No room beside the figure: the range takes its own row. */
 @media (max-width: 720px) {

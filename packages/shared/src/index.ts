@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type {
   AgentListing,
   AgentPlan,
+  AgentRuntime,
   AgentSummary,
   AgentTask,
   AgentTeam,
@@ -224,7 +225,8 @@ export interface Session {
 export interface Run {
   id: string;
   sessionId: string;
-  runtime: Runtime;
+  /** Managed runs are Claude or Codex; a live runner unit may also be OpenCode. */
+  runtime: AgentRuntime;
   status: RunStatus;
   incarnationId: string | null;
   createdAt: string;

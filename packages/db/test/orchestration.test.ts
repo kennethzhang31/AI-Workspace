@@ -64,7 +64,7 @@ describe('orchestration state', () => {
     store.agent.finishTurn(session.id, 'completed', null);
     const items = store.agent.items(session.id);
     store.sqlite.exec(
-      `DROP TABLE live_tool_calls; DROP TABLE live_commands; DROP TABLE live_runs; DROP INDEX one_active_run_per_project; ALTER TABLE runs DROP COLUMN kind; CREATE UNIQUE INDEX one_active_run_per_project ON runs(project_id) WHERE status IN ('created','running','cancelPending'); ALTER TABLE agent_sessions DROP COLUMN host; ALTER TABLE agent_items DROP COLUMN approval_id;
+      `DROP TABLE live_tool_calls; DROP TABLE live_commands; DROP TABLE live_runs; DROP INDEX one_active_run_per_project; PRAGMA foreign_keys=OFF; CREATE TABLE runs_old (id TEXT PRIMARY KEY NOT NULL, session_id TEXT NOT NULL REFERENCES sessions(id), project_id TEXT NOT NULL REFERENCES projects(id), runtime TEXT NOT NULL CONSTRAINT run_runtime CHECK(runtime IN ('claude','codex')), status TEXT NOT NULL CONSTRAINT run_status CHECK(status IN ('created','running','cancelPending','cancelled','completed','failed','runtimeUnavailable')), incarnation_id TEXT, config_version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL); INSERT INTO runs_old SELECT id,session_id,project_id,runtime,status,incarnation_id,config_version,created_at FROM runs; DROP TABLE runs; ALTER TABLE runs_old RENAME TO runs; PRAGMA foreign_keys=ON; CREATE UNIQUE INDEX one_active_run_per_project ON runs(project_id) WHERE status IN ('created','running','cancelPending'); ALTER TABLE agent_sessions DROP COLUMN host; ALTER TABLE agent_items DROP COLUMN approval_id;
        DROP TABLE eval_trials; DROP TABLE eval_runs; DROP TABLE eval_cases; DROP TABLE review_proposals; DROP TABLE review_passes; DROP TABLE agent_task_outcomes; DROP TABLE agent_session_outcomes; DROP TABLE agent_token_usage; DROP TABLE mail_uploads; DROP TABLE mail_messages; DROP TABLE mail_accounts; DROP TABLE agent_summaries; DROP TABLE project_memories; DROP TABLE agent_plans; DROP TABLE agent_team_members; DROP TABLE agent_teams; DROP TABLE agent_task_attempts; DROP TABLE agent_messages; DROP TABLE agent_tasks; DROP TABLE project_agent_settings;
        ALTER TABLE agent_sessions DROP COLUMN config_id; ALTER TABLE agent_sessions DROP COLUMN worktree_path;
        ALTER TABLE agent_sessions DROP COLUMN branch; ALTER TABLE agent_sessions DROP COLUMN base_revision;
@@ -536,6 +536,8 @@ describe('orchestration state', () => {
       '0032_review_passes',
       '0033_evals',
       '0034_chat_tools',
+      '0035_opencode_runtime',
+      '0036_opencode_live_runs',
     ];
     for (const tag of later) await rm(join(folder, `${tag}.sql`));
     const journal = JSON.parse(await readFile(join(folder, 'meta', '_journal.json'), 'utf8'));
@@ -627,6 +629,8 @@ describe('orchestration state', () => {
       '0032_review_passes',
       '0033_evals',
       '0034_chat_tools',
+      '0035_opencode_runtime',
+      '0036_opencode_live_runs',
     ];
     for (const tag of later) await rm(join(folder, `${tag}.sql`));
     const journal = JSON.parse(await readFile(join(folder, 'meta', '_journal.json'), 'utf8'));
@@ -688,9 +692,17 @@ describe('orchestration state', () => {
     await cp(fileURLToPath(new URL('../migrations', import.meta.url)), folder, { recursive: true });
     await rm(join(folder, '0033_evals.sql'));
     await rm(join(folder, '0034_chat_tools.sql'));
+    await rm(join(folder, '0035_opencode_runtime.sql'));
+    await rm(join(folder, '0036_opencode_live_runs.sql'));
     const journal = JSON.parse(await readFile(join(folder, 'meta', '_journal.json'), 'utf8'));
     journal.entries = journal.entries.filter(
-      (entry: { tag: string }) => !['0033_evals', '0034_chat_tools'].includes(entry.tag),
+      (entry: { tag: string }) =>
+        ![
+          '0033_evals',
+          '0034_chat_tools',
+          '0035_opencode_runtime',
+          '0036_opencode_live_runs',
+        ].includes(entry.tag),
     );
     await writeFile(join(folder, 'meta', '_journal.json'), JSON.stringify(journal));
     migrate(drizzle(legacy), { migrationsFolder: folder });
@@ -1244,12 +1256,19 @@ describe('orchestration state', () => {
     await rm(join(folder, '0032_review_passes.sql'));
     await rm(join(folder, '0033_evals.sql'));
     await rm(join(folder, '0034_chat_tools.sql'));
+    await rm(join(folder, '0035_opencode_runtime.sql'));
+    await rm(join(folder, '0036_opencode_live_runs.sql'));
     const journal = JSON.parse(await readFile(join(folder, 'meta', '_journal.json'), 'utf8'));
     journal.entries = journal.entries.filter(
       (entry: { tag: string }) =>
-        !['0031_outcomes', '0032_review_passes', '0033_evals', '0034_chat_tools'].includes(
-          entry.tag,
-        ),
+        ![
+          '0031_outcomes',
+          '0032_review_passes',
+          '0033_evals',
+          '0034_chat_tools',
+          '0035_opencode_runtime',
+          '0036_opencode_live_runs',
+        ].includes(entry.tag),
     );
     await writeFile(join(folder, 'meta', '_journal.json'), JSON.stringify(journal));
     migrate(drizzle(legacy), { migrationsFolder: folder });
@@ -1308,10 +1327,18 @@ describe('orchestration state', () => {
     await rm(join(folder, '0032_review_passes.sql'));
     await rm(join(folder, '0033_evals.sql'));
     await rm(join(folder, '0034_chat_tools.sql'));
+    await rm(join(folder, '0035_opencode_runtime.sql'));
+    await rm(join(folder, '0036_opencode_live_runs.sql'));
     const journal = JSON.parse(await readFile(join(folder, 'meta', '_journal.json'), 'utf8'));
     journal.entries = journal.entries.filter(
       (entry: { tag: string }) =>
-        !['0032_review_passes', '0033_evals', '0034_chat_tools'].includes(entry.tag),
+        ![
+          '0032_review_passes',
+          '0033_evals',
+          '0034_chat_tools',
+          '0035_opencode_runtime',
+          '0036_opencode_live_runs',
+        ].includes(entry.tag),
     );
     await writeFile(join(folder, 'meta', '_journal.json'), JSON.stringify(journal));
     migrate(drizzle(legacy), { migrationsFolder: folder });

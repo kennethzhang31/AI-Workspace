@@ -113,6 +113,58 @@ async function harness() {
   };
 }
 
+describe('reconcile', () => {
+  it('starts an OpenCode live job beside a Codex one, and skips an invalid job', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aiws-supervisor-'));
+    directories.push(directory);
+    const codex = job();
+    const runId = randomUUID();
+    const incarnationId = randomUUID();
+    const live = {
+      kind: 'live',
+      runId,
+      incarnationId,
+      unitName: ownedUnitName(runId, incarnationId),
+      status: 'created',
+      invocationId: null,
+      runtime: 'opencode',
+      projectId: randomUUID(),
+      cwd: '/work',
+    };
+    const invalid = { ...live, runId: randomUUID(), runtime: 'other' };
+    const starts: UnitSpec[] = [];
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const supervisor = new Supervisor({
+      engineUrl: 'http://127.0.0.1:3001',
+      token,
+      dataDirectory: directory,
+      units: {
+        async start(spec) {
+          starts.push(spec);
+        },
+        async inspect() {
+          return { active: true, invocationId };
+        },
+      },
+      fetch: async (input) => {
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith('/jobs')) return Response.json({ jobs: [invalid, live, codex] });
+        if (path.endsWith('/register'))
+          return Response.json({
+            token: runnerToken,
+            expiresAt: new Date(Date.now() + 60000).toISOString(),
+          });
+        return Response.json({ ok: true });
+      },
+    });
+    await supervisor.reconcile();
+    quiet.mockRestore();
+    expect(starts.map((spec) => spec.runId).sort()).toEqual([codex.runId, runId].sort());
+    const task = JSON.parse(await readFile(join(directory, incarnationId, 'task.json'), 'utf8'));
+    expect(task).toMatchObject({ kind: 'live', runtime: 'opencode', cwd: '/work' });
+  });
+});
+
 describe('independent managed dispatch', () => {
   it('verifies the unit before provisioning and stores credentials only in a private file', async () => {
     const h = await harness();

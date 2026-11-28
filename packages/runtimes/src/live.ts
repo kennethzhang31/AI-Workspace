@@ -201,7 +201,7 @@ export function withTimeout<T>(work: Promise<T>, ms: number, message: string): P
 }
 
 export interface LiveRuntimeStatus {
-  runtime: 'codex' | 'claude';
+  runtime: 'codex' | 'claude' | 'opencode';
   available: boolean;
   version: string | null;
   detail: string;
@@ -217,7 +217,11 @@ async function run(executable: string, args: string[]) {
 }
 /** Reports installed runtimes and their login state without starting a model turn. */
 export async function probeLiveRuntimes(
-  executables: { codex: string; claude: string } = { codex: 'codex', claude: 'claude' },
+  executables: { codex: string; claude: string; opencode: string } = {
+    codex: 'codex',
+    claude: 'claude',
+    opencode: 'opencode',
+  },
 ): Promise<LiveRuntimeStatus[]> {
   const codex = async (): Promise<LiveRuntimeStatus> => {
     let version: string | null = null;
@@ -260,5 +264,31 @@ export async function probeLiveRuntimes(
       detail: 'Run `claude` and log in first',
     };
   };
-  return Promise.all([codex(), claude()]);
+  const opencode = async (): Promise<LiveRuntimeStatus> => {
+    let version: string | null = null;
+    try {
+      version = (await run(executables.opencode, ['--version'])).stdout.trim();
+    } catch {
+      return { runtime: 'opencode', available: false, version, detail: 'OpenCode not found' };
+    }
+    try {
+      // The listing is human-readable text with colour codes, ending in "<n> credentials".
+      const listing = (await run(executables.opencode, ['auth', 'list'])).stdout.replace(
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: strips terminal colour codes
+        /\u001b\[[0-9;]*m/g,
+        '',
+      );
+      if (Number(/(\d+) credentials?/.exec(listing)?.[1] ?? 0) >= 1)
+        return { runtime: 'opencode', available: true, version, detail: 'Signed in' };
+    } catch {
+      /* Reported below. */
+    }
+    return {
+      runtime: 'opencode',
+      available: false,
+      version,
+      detail: 'Run `opencode auth login` first',
+    };
+  };
+  return Promise.all([codex(), claude(), opencode()]);
 }

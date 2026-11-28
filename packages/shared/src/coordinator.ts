@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { AgentPermission, WorkerRole } from './agent.js';
+import { type AgentPermission, runtimeName, type WorkerRole } from './agent.js';
 import { cutText, stripFence, utf8Length } from './text.js';
 
 /**
@@ -111,7 +111,7 @@ export function rosterSection(input: CoordinatorPromptInput, noteChars = Number.
   const lines = input.workers.map((worker) => {
     const meta = [
       ROLE_TEXT[worker.role],
-      worker.runtime === 'claude' ? 'Claude Code' : 'Codex',
+      runtimeName(worker.runtime),
       worker.model || 'default model',
       worker.effort || null,
     ]

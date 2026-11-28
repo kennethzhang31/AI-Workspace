@@ -818,6 +818,9 @@ input[type="checkbox"]:disabled {
 .runtime-mark[data-runtime="codex"]::before {
   background: var(--codex);
 }
+.runtime-mark[data-runtime="opencode"]::before {
+  background: var(--opencode);
+}
 
 /* Illustrated empty states: a product shot beside plain copy. */
 .empty-stage {

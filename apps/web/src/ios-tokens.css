@@ -24,6 +24,7 @@
   /* Runtime identity markers, the same in every theme. */
   --claude: #d9926a;
   --codex: #5e9be0;
+  --opencode: #5fb38a;
   /* Warm light: iOS grouped greys nudged warm. */
   --background: #f3f2ef;
   --surface: #ffffff;

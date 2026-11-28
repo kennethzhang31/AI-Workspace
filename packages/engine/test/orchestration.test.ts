@@ -2446,6 +2446,28 @@ describe('coordinated sessions', () => {
     expect(store.orchestration.plan(coordinator)).toMatchObject({ paused: false, stalledWakes: 0 });
   });
 
+  it('accepts OpenCode for agent configs and coordinators', async () => {
+    const config = await request('/api/v1/agents', {
+      name: 'OpenCode worker',
+      runtime: 'opencode',
+      model: 'opencode-go/glm-5.3-flash',
+      prompt: 'You implement.',
+    });
+    expect(config.status).toBe(201);
+    expect(((await config.json()) as { runtime: string }).runtime).toBe('opencode');
+    const created = await request(`/api/v1/projects/${projectId}/coordinated-sessions`, {
+      text: 'Plan it',
+      runtime: 'opencode',
+    });
+    expect(created.status).toBe(201);
+    const coordinator = ((await created.json()) as { session: { id: string } }).session.id;
+    await until(idle(coordinator), 'coordinator idle');
+    expect(store.agent.session(coordinator).runtime).toBe('opencode');
+    expect(turns.some((entry) => entry.runtime === 'opencode' && entry.turn.tools?.length)).toBe(
+      true,
+    );
+  });
+
   it('turns running tasks into interrupted after an engine restart, resumable by a message', async () => {
     script('coordinator', async (turn) => {
       await call(turn, 'task_delegate', { title: 'Long', spec: 'wait', criteria: ['Done'] });

@@ -4,6 +4,7 @@ import { lstat, readdir, readFile, readlink, realpath, stat } from 'node:fs/prom
 import { homedir } from 'node:os';
 import { basename, join, posix, relative, sep } from 'node:path';
 import {
+  runtimeName,
   SKILL_ERROR_CODE,
   SKILL_LIMITS,
   SKILL_NAME_PATTERN,
@@ -45,7 +46,10 @@ interface Root {
  * The folders each runtime reads skills from. Codex was checked with `codex app-server`
  * `skills/list` (0.164.0): it reads `$HOME/.agents/skills`, `$CODEX_HOME/skills` (default
  * `~/.codex`), and `<project>/.agents/skills` and `<project>/.codex/skills`. Claude Code reads
- * `$CLAUDE_CONFIG_DIR/skills` (default `~/.claude`) and `<project>/.claude/skills`.
+ * `$CLAUDE_CONFIG_DIR/skills` (default `~/.claude`) and `<project>/.claude/skills`. OpenCode
+ * reads `~/.agents/skills`, `$XDG_CONFIG_HOME/opencode/skills` (default `~/.config/opencode`),
+ * `<project>/.agents/skills` and `<project>/.opencode/skills`; this application injects the one
+ * picked skill into the turn itself.
  */
 export function skillRoots(environment: SkillEnvironment, projectDirectory: string | null): Root[] {
   const claudeHome = claudeHomeOf(environment);
@@ -54,12 +58,16 @@ export function skillRoots(environment: SkillEnvironment, projectDirectory: stri
     { runtime: 'claude', scope: 'personal', dir: join(claudeHome, 'skills') },
     { runtime: 'codex', scope: 'personal', dir: join(environment.home, '.agents', 'skills') },
     { runtime: 'codex', scope: 'personal', dir: join(codexHome, 'skills') },
+    { runtime: 'opencode', scope: 'personal', dir: join(environment.home, '.agents', 'skills') },
+    { runtime: 'opencode', scope: 'personal', dir: join(openCodeHomeOf(environment), 'skills') },
   ];
   if (projectDirectory)
     roots.push(
       { runtime: 'claude', scope: 'project', dir: join(projectDirectory, '.claude', 'skills') },
       { runtime: 'codex', scope: 'project', dir: join(projectDirectory, '.agents', 'skills') },
       { runtime: 'codex', scope: 'project', dir: join(projectDirectory, '.codex', 'skills') },
+      { runtime: 'opencode', scope: 'project', dir: join(projectDirectory, '.agents', 'skills') },
+      { runtime: 'opencode', scope: 'project', dir: join(projectDirectory, '.opencode', 'skills') },
     );
   return roots;
 }
@@ -67,6 +75,8 @@ const claudeHomeOf = (environment: SkillEnvironment) =>
   environment.env.CLAUDE_CONFIG_DIR || join(environment.home, '.claude');
 const codexHomeOf = (environment: SkillEnvironment) =>
   environment.env.CODEX_HOME || join(environment.home, '.codex');
+const openCodeHomeOf = (environment: SkillEnvironment) =>
+  join(environment.env.XDG_CONFIG_HOME || join(environment.home, '.config'), 'opencode');
 
 const sha256 = (...parts: string[]) => {
   const hash = createHash('sha256');
@@ -488,7 +498,7 @@ export async function resolveSkillSelection(options: {
   if (entry.runtime !== runtime)
     throw new WorkspaceError(
       400,
-      `${entry.runtime === 'claude' ? 'Claude Code' : 'Codex'} skills cannot run in this session`,
+      `${runtimeName(entry.runtime)} skills cannot run in this session`,
       SKILL_ERROR_CODE,
     );
   if (entry.runtime === 'claude' && entry.scope === 'project' && options.restricted)

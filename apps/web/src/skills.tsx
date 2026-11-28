@@ -1,4 +1,5 @@
 import type { AgentRuntime, Project, SkillDetail, SkillMetadata } from '@ai-workspace/shared';
+import { runtimeName } from '@ai-workspace/shared';
 import { useQuery } from '@tanstack/react-query';
 import { type ReactNode, useState } from 'react';
 import type { createApi } from './api';
@@ -7,7 +8,6 @@ import './skills.css';
 type Api = ReturnType<typeof createApi>;
 type RuntimeFilter = 'all' | AgentRuntime;
 
-const runtimeName = (runtime: AgentRuntime) => (runtime === 'claude' ? 'Claude Code' : 'Codex');
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : 'The skills could not be loaded.';
 
@@ -16,7 +16,9 @@ const folders = (
   <>
     Claude Code reads <code>~/.claude/skills</code> and <code>.claude/skills</code> in a project.
     Codex reads <code>~/.agents/skills</code>, <code>~/.codex/skills</code>, and{' '}
-    <code>.agents/skills</code> or <code>.codex/skills</code> in a project.
+    <code>.agents/skills</code> or <code>.codex/skills</code> in a project. OpenCode reads{' '}
+    <code>~/.agents/skills</code>, <code>~/.config/opencode/skills</code>, and{' '}
+    <code>.agents/skills</code> or <code>.opencode/skills</code> in a project.
   </>
 );
 
@@ -130,7 +132,7 @@ export function SkillsPanel({
         </label>
         <fieldset className="skills-runtimes">
           <legend className="visually-hidden">Runtime</legend>
-          {(['all', 'claude', 'codex'] as const).map((item) => (
+          {(['all', 'claude', 'codex', 'opencode'] as const).map((item) => (
             <button
               key={item}
               type="button"

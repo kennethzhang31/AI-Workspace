@@ -21,7 +21,7 @@ const sha256Hex = z.string().regex(/^[a-f0-9]{64}$/, 'Invalid skill reference');
 export const skillIdSchema = sha256Hex;
 export const skillContentHashSchema = sha256Hex;
 // Defined here rather than imported from agent.ts, which imports this module.
-export const skillRuntimeSchema = z.enum(['codex', 'claude']);
+export const skillRuntimeSchema = z.enum(['codex', 'claude', 'opencode']);
 export const skillScopeSchema = z.enum(['personal', 'project']);
 export const skillStatusSchema = z.enum(['ok', 'invalid']);
 

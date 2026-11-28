@@ -56,6 +56,7 @@ describe('bucketUsage', () => {
       [
         row('2026-11-03T10:00:00.000Z'),
         row('2026-11-03T10:00:00.000Z', { runtime: 'claude', input: 5, output: 5 }),
+        row('2026-11-03T10:00:00.000Z', { runtime: 'opencode', input: 2, output: 1 }),
         row('2026-11-02T11:00:00.000Z'),
         row('2026-11-02T10:00:00.000Z'),
       ],
@@ -63,9 +64,15 @@ describe('bucketUsage', () => {
       now,
     );
     expect(buckets).toHaveLength(24);
-    expect(buckets[23]).toMatchObject({ codex: 120, claude: 10, total: 130, cached: 20 });
+    expect(buckets[23]).toMatchObject({
+      codex: 120,
+      claude: 10,
+      opencode: 3,
+      total: 133,
+      cached: 30,
+    });
     expect(buckets[0]).toMatchObject({ total: 120 });
-    expect(total(buckets)).toBe(250);
+    expect(total(buckets)).toBe(253);
     expect(buckets[1]?.total).toBe(0);
   });
 

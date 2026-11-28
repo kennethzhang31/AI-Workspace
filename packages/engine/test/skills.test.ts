@@ -45,7 +45,24 @@ describe('skills inventory', () => {
     await skill(join(home, '.claude', 'skills', '.cache'), 'delta');
     await mkdir(join(home, '.claude', 'skills', 'no-skill-md'), { recursive: true });
     const listed = (await list()).map((entry) => `${entry.runtime}:${entry.name}:${entry.status}`);
-    expect(listed).toEqual(['claude:alpha:ok', 'codex:beta:ok']);
+    expect(listed).toEqual(['claude:alpha:ok', 'codex:beta:ok', 'opencode:beta:ok']);
+  });
+
+  it('reads the OpenCode roots, honouring XDG_CONFIG_HOME', async () => {
+    const project = join(base, 'project');
+    await skill(join(home, '.config', 'opencode', 'skills'), 'one');
+    await skill(join(project, '.opencode', 'skills'), 'two');
+    await skill(join(project, '.agents', 'skills'), 'three');
+    const found = (await listSkills({ environment, projectDirectory: project }))
+      .filter((entry) => entry.runtime === 'opencode')
+      .map((entry) => `${entry.scope}:${entry.name}`)
+      .sort();
+    expect(found).toEqual(['personal:one', 'project:three', 'project:two']);
+    environment = { home, env: { XDG_CONFIG_HOME: join(base, 'xdg') } };
+    await skill(join(base, 'xdg', 'opencode', 'skills'), 'four');
+    expect(
+      (await list()).filter((entry) => entry.runtime === 'opencode').map((entry) => entry.name),
+    ).toEqual(['four']);
   });
 
   it('honours CLAUDE_CONFIG_DIR and CODEX_HOME', async () => {
@@ -68,7 +85,7 @@ describe('skills inventory', () => {
     await mkdir(join(home, '.codex', 'skills'), { recursive: true });
     await symlink(real, join(home, '.codex', 'skills', 'shared'));
     const listed = await list();
-    expect(listed.map((entry) => entry.runtime).sort()).toEqual(['claude', 'codex']);
+    expect(listed.map((entry) => entry.runtime).sort()).toEqual(['claude', 'codex', 'opencode']);
     expect(listed.every((entry) => entry.status === 'ok')).toBe(true);
     expect(listed.find((entry) => entry.runtime === 'codex')?.path).toBe(
       join(home, '.agents', 'skills', 'shared', 'SKILL.md'),
@@ -83,7 +100,11 @@ describe('skills inventory', () => {
     await write(join(root, 'no-desc', 'SKILL.md'), '---\nname: no-desc\n---\n');
     await write(join(root, 'spaced', 'SKILL.md'), '---\nname: has space\ndescription: x\n---\n');
     await skill(root, 'extra', body('extra', 'allowed-tools: [Bash]\nmetadata:\n  team: x\n'));
-    const byName = Object.fromEntries((await list()).map((entry) => [entry.name, entry]));
+    const byName = Object.fromEntries(
+      (await list())
+        .filter((entry) => entry.runtime === 'codex')
+        .map((entry) => [entry.name, entry]),
+    );
     expect(byName.extra?.status).toBe('ok');
     for (const name of ['no-front', 'bad-yaml', 'dup-keys', 'no-desc', 'spaced'])
       expect(byName[name]).toMatchObject({ status: 'invalid', runtime: 'codex' });

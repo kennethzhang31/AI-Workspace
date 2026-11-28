@@ -44,7 +44,8 @@ const liveJobInput = z
       .string()
       .regex(/^[a-f0-9]{32}$/)
       .nullable(),
-    runtime: z.enum(['claude', 'codex']),
+    // The session agent runtimes; this package takes no dependency on the shared schema.
+    runtime: z.enum(['claude', 'codex', 'opencode']),
     projectId: z.string().uuid(),
     cwd: z.string().min(1).max(4096),
   })
@@ -132,10 +133,17 @@ export class Supervisor {
     this.busy = true;
     try {
       await privateDirectory(this.options.dataDirectory, true);
-      const { jobs } = z
-        .object({ jobs: z.array(anyJobInput).max(64) })
+      const { jobs: listed } = z
+        .object({ jobs: z.array(z.unknown()).max(64) })
         .strict()
         .parse(await this.request('jobs'));
+      // One job that does not parse is skipped, so it cannot block the others.
+      const jobs: ManagedJob[] = [];
+      for (const item of listed) {
+        const parsed = anyJobInput.safeParse(item);
+        if (parsed.success) jobs.push(parsed.data);
+        else console.error('Supervisor skipped an invalid job:', parsed.error.issues[0]?.message);
+      }
       if (new Set(jobs.map((job) => job.runId)).size !== jobs.length) throw new SupervisorError();
       for (const job of jobs) await this.job(job);
     } finally {

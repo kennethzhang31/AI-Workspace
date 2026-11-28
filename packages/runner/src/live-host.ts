@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   createClaudeLiveAgent,
   createCodexLiveAgent,
+  createOpenCodeLiveAgent,
   type LiveAgent,
   type LiveApproval,
   type LiveDecision,
@@ -11,6 +12,7 @@ import {
   type LiveTool,
 } from '@ai-workspace/runtimes';
 import {
+  agentRuntimeSchema,
   chunkText,
   LIVE_CHUNK_BYTES,
   LIVE_LIMITS,
@@ -26,12 +28,23 @@ import { LiveRunnerClient } from './client.js';
 import { RunnerOutbox } from './outbox.js';
 import { repositoryFingerprint } from './repository.js';
 
+const createRuntimeAgent = (runtime: LiveTask['runtime']): LiveAgent => {
+  switch (runtime) {
+    case 'claude':
+      return createClaudeLiveAgent();
+    case 'opencode':
+      return createOpenCodeLiveAgent();
+    case 'codex':
+      return createCodexLiveAgent();
+  }
+};
+
 export const liveTaskInput = z
   .object({
     kind: z.literal('live'),
     runId: z.string().uuid(),
     incarnationId: z.string().uuid(),
-    runtime: z.enum(['claude', 'codex']),
+    runtime: agentRuntimeSchema,
     cwd: z.string().min(1).max(4096),
     engineUrl: z.string().max(200),
   })
@@ -160,9 +173,7 @@ export async function runLiveHost(options: LiveHostOptions): Promise<void> {
   const agentFor = (runtime: LiveTask['runtime']) => {
     let agent = agents.get(runtime);
     if (!agent) {
-      agent =
-        options.createAgent?.(runtime) ??
-        (runtime === 'codex' ? createCodexLiveAgent() : createClaudeLiveAgent());
+      agent = options.createAgent?.(runtime) ?? createRuntimeAgent(runtime);
       agents.set(runtime, agent);
     }
     return agent;

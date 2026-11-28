@@ -1,4 +1,4 @@
-import type { Approval, RunStatus, Runtime } from '@ai-workspace/shared';
+import type { AgentRuntime, Approval, RunStatus } from '@ai-workspace/shared';
 import { sql } from 'drizzle-orm';
 import {
   check,
@@ -85,7 +85,8 @@ export const runs = sqliteTable(
     projectId: text('project_id')
       .notNull()
       .references(() => projects.id),
-    runtime: text('runtime').$type<Runtime>().notNull(),
+    /** Live rows may be OpenCode; managed rows are Claude or Codex. */
+    runtime: text('runtime').$type<AgentRuntime>().notNull(),
     status: text('status').$type<RunStatus>().notNull(),
     incarnationId: text('incarnation_id'),
     configVersion: integer('config_version').notNull().default(1),
@@ -94,7 +95,11 @@ export const runs = sqliteTable(
     kind: text('kind').$type<'managed' | 'live'>().notNull().default('managed'),
   },
   (table) => [
-    check('run_runtime', sql`${table.runtime} IN ('claude','codex')`),
+    check('run_runtime', sql`${table.runtime} IN ('claude','codex','opencode')`),
+    check(
+      'run_managed_runtime',
+      sql`${table.kind}='live' OR ${table.runtime} IN ('claude','codex')`,
+    ),
     check(
       'run_status',
       sql`${table.status} IN ('created','running','cancelPending','cancelled','completed','failed','runtimeUnavailable')`,

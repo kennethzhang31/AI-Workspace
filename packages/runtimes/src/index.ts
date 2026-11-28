@@ -53,6 +53,13 @@ export {
   requireCodexSkill,
 } from './live-codex.js';
 export {
+  createOpenCodeLiveAgent,
+  listOpenCodeModels,
+  openCodeModelList,
+  openCodePermissions,
+  openCodeTokenUsage,
+} from './live-opencode.js';
+export {
   REPO_TOOL_NAMES,
   REPO_TOOL_SPECS,
   type RepositoryToolHandler,

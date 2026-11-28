@@ -880,7 +880,7 @@ export function ProjectOverview({
         </Card>
         <Card title="Runtimes">
           <ul className="runtime-list">
-            {(['codex', 'claude'] as const).map((item) => {
+            {(['codex', 'claude', 'opencode'] as const).map((item) => {
               const status = runtimes?.find((entry) => entry.runtime === item);
               return (
                 <li key={item}>

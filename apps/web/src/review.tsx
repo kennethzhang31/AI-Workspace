@@ -723,7 +723,7 @@ export function ReviewControlsView({
         these notes, the playbook and the agents. You approve each one in Needs you.{' '}
         {choice.runtime === 'codex'
           ? 'Codex keeps a read-only shell it cannot give up, so this agent can read files on this computer; it has no network, MCP servers or web search and cannot write.'
-          : 'On Claude Code it has only the review tools: no repository, files, shell or MCP servers.'}
+          : `On ${runtimeLabel(choice.runtime)} it has only the review tools: no repository, files, shell or MCP servers.`}
       </p>
       <div className="pt-memory-actions">
         <Button disabled={busy || running} onClick={onStart}>

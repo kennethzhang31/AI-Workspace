@@ -5,6 +5,7 @@ import type { Store } from '@ai-workspace/db';
 import {
   createClaudeLiveAgent,
   createCodexLiveAgent,
+  createOpenCodeLiveAgent,
   type LiveAgent,
   type LiveApproval,
   type LiveDecision,
@@ -17,6 +18,7 @@ import {
   type LiveToolResult,
   listClaudeModels,
   listCodexModels,
+  listOpenCodeModels,
   probeLiveRuntimes,
 } from '@ai-workspace/runtimes';
 import {
@@ -32,6 +34,7 @@ import {
   effectiveRole,
   liveToolCallInput,
   type RuntimeModels,
+  runtimeName,
   type SkillSelectionInput,
   WorkspaceError,
 } from '@ai-workspace/shared';
@@ -64,9 +67,28 @@ const FALLBACK_MODELS: Record<AgentRuntime, LiveModelList> = {
     ),
   },
   codex: { defaultModel: null, models: [] },
+  opencode: { defaultModel: null, models: [] },
 };
-const listRuntimeModels = (runtime: AgentRuntime, cwd: string) =>
-  runtime === 'codex' ? listCodexModels({ cwd }) : listClaudeModels({ cwd });
+const listRuntimeModels = (runtime: AgentRuntime, cwd: string) => {
+  switch (runtime) {
+    case 'claude':
+      return listClaudeModels({ cwd });
+    case 'opencode':
+      return listOpenCodeModels({ cwd });
+    case 'codex':
+      return listCodexModels({ cwd });
+  }
+};
+const createRuntimeAgent = (runtime: AgentRuntime): LiveAgent => {
+  switch (runtime) {
+    case 'claude':
+      return createClaudeLiveAgent();
+    case 'opencode':
+      return createOpenCodeLiveAgent();
+    case 'codex':
+      return createCodexLiveAgent();
+  }
+};
 const storableEffort = (effort: string) => agentEffortSchema.safeParse(effort).success;
 
 /** The reason recorded when the person stops a runner turn before its unit started. */
@@ -150,10 +172,7 @@ interface Live {
 export function createAgentHost(options: AgentHostOptions) {
   const { store } = options;
   const skillEnvironment = options.skills ?? defaultSkillEnvironment();
-  const create =
-    options.createAgent ??
-    ((runtime: AgentRuntime) =>
-      runtime === 'codex' ? createCodexLiveAgent() : createClaudeLiveAgent());
+  const create = options.createAgent ?? createRuntimeAgent;
   const live = new Map<string, Live>();
   /** Coordinators whose native thread was dropped; their next turn starts from the record. */
   const rebuilds = new Set<string>();
@@ -634,10 +653,7 @@ export function createAgentHost(options: AgentHostOptions) {
     const rebuild = rebuilds.has(sessionId) && !current.threadId;
     const status = (await runtimes().catch(() => [])).find((item) => item.runtime === runtime);
     if (status && !status.available)
-      throw new WorkspaceError(
-        503,
-        `${runtime === 'codex' ? 'Codex' : 'Claude Code'} is unavailable: ${status.detail}`,
-      );
+      throw new WorkspaceError(503, `${runtimeName(runtime)} is unavailable: ${status.detail}`);
     // The probe above awaits, and a delete may have claimed the session meanwhile.
     if (deleting.has(sessionId)) throw new WorkspaceError(409, 'This session is being deleted');
     // The final skill check: the last await before beginTurn, so no change can land between them.
@@ -669,7 +685,7 @@ export function createAgentHost(options: AgentHostOptions) {
         store.agent.addItem(sessionId, started.item.turnId, {
           kind: 'notice',
           status: 'complete',
-          text: `Rebuilt the coordinator on ${runtime === 'codex' ? 'Codex' : 'Claude Code'} from the session record.`,
+          text: `Rebuilt the coordinator on ${runtimeName(runtime)} from the session record.`,
         });
       }
     }

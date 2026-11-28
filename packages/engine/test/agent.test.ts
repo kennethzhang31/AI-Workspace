@@ -319,7 +319,10 @@ describe('live session agents', () => {
     await request('/api/v1/agent/runtimes/claude/models');
     expect(listed).toEqual(['codex', 'codex', 'claude', 'claude']);
 
-    expect((await request('/api/v1/agent/runtimes/opencode/models')).status).toBe(404);
+    expect((await request('/api/v1/agent/runtimes/unknown/models')).status).toBe(404);
+    const opencode = await (await request('/api/v1/agent/runtimes/opencode/models')).json();
+    expect(opencode).toMatchObject({ runtime: 'opencode', source: 'fallback' });
+    expect(opencode.models).toEqual([]);
   });
 
   it('streams a snapshot first over SSE', async () => {

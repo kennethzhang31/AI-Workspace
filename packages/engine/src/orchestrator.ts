@@ -2188,7 +2188,11 @@ export function createOrchestrator(options: OrchestratorOptions) {
         const pointer = {
           line: `The repository's instructions are in ${found.file}; read them before you start.`,
         };
-        if (session.runtime === 'codex' && name === 'AGENTS.md' && session.worktree?.path) {
+        if (
+          (session.runtime === 'codex' || session.runtime === 'opencode') &&
+          name === 'AGENTS.md' &&
+          session.worktree?.path
+        ) {
           const own = await readRepositoryInstructions([session.worktree.path]);
           if (
             own &&

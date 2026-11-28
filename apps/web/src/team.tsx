@@ -24,6 +24,7 @@ import {
   effectiveRole,
   ORCHESTRATION_LIMITS,
   ORCHESTRATOR_PRESETS,
+  runtimeName,
 } from '@ai-workspace/shared';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -46,6 +47,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { runtimeInitial } from './agent';
 import type { createApi } from './api';
 import { Button } from './button';
 import { EvalsSection } from './evals';
@@ -421,13 +423,9 @@ function AgentMeta({ agent }: { agent: Agent | undefined }) {
       <span
         className="runtime-mark"
         data-runtime={agent.runtime}
-        title={agent.runtime === 'claude' ? 'Claude Code' : 'Codex'}
+        title={runtimeName(agent.runtime)}
       >
-        {[
-          agent.runtime === 'claude' ? 'Claude' : 'Codex',
-          agent.model || 'default model',
-          agent.effort,
-        ]
+        {[runtimeName(agent.runtime), agent.model || 'default model', agent.effort]
           .filter(Boolean)
           .join(' · ')}
       </span>
@@ -1475,7 +1473,7 @@ function VariantB({ p, mode }: { p: P; mode: Mode }) {
             {...p.dropOn('coordinator')}
           >
             <span className="pt-sun-core" aria-hidden="true">
-              {p.coordinatorRuntime === 'codex' ? 'X' : 'C'}
+              {runtimeInitial(p.coordinatorRuntime ?? 'claude')}
             </span>
             <span className="pt-body-label">
               <strong>Coordinator</strong>
@@ -1513,7 +1511,7 @@ function VariantB({ p, mode }: { p: P; mode: Mode }) {
                 {...p.dropOn('worker')}
               >
                 <span className="pt-planet-core" aria-hidden="true">
-                  {planet.agent?.runtime === 'claude' ? 'C' : 'X'}
+                  {runtimeInitial(planet.agent?.runtime ?? 'codex')}
                 </span>
                 <span className="pt-body-label">
                   <strong>
@@ -1529,7 +1527,7 @@ function VariantB({ p, mode }: { p: P; mode: Mode }) {
                   {planet.agent?.status === 'ok' && (
                     <span className="runtime-mark" data-runtime={planet.agent.runtime}>
                       {[
-                        planet.agent.runtime === 'claude' ? 'Claude' : 'Codex',
+                        runtimeName(planet.agent.runtime),
                         planet.agent.model || 'default model',
                         planet.agent.effort,
                       ]
