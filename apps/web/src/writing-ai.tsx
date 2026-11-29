@@ -12,6 +12,7 @@ import type {
   WritingSettings,
 } from '@ai-workspace/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import type { ReactNode } from 'react';
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, type createApi } from './api';
 import { Button } from './button';
@@ -493,6 +494,7 @@ export function AiBar({
   onSettings,
   rewriting = false,
   onRewrite,
+  children,
 }: {
   ai: WritingAi;
   config: WritingConfig | undefined;
@@ -500,6 +502,8 @@ export function AiBar({
   /** The rewrite box is open beside the text. */
   rewriting?: boolean;
   onRewrite?: () => void;
+  /** The rewrite box, shown under the buttons while it is open. */
+  children?: ReactNode;
 }) {
   const busy = ai.running || ai.accepting;
   const go = (options: AiRun) => void ai.run(options);
@@ -600,6 +604,7 @@ export function AiBar({
           </button>
         )}
       </div>
+      {children}
     </div>
   );
 }
@@ -621,6 +626,47 @@ function Words({ before, after }: { before: string; after: string }) {
         ),
       )}
     </p>
+  );
+}
+
+/** The suggested version as clean prose, one block per paragraph, beside the current text. */
+function ParallelReview({
+  rows,
+  picked,
+  onToggle,
+}: {
+  rows: DiffRow[];
+  picked: ReadonlySet<number>;
+  onToggle: (index: number) => void;
+}) {
+  return (
+    <ol className="writing-parallel">
+      {rows.map((row, index) =>
+        row.kind === 'same' ? (
+          // biome-ignore lint/suspicious/noArrayIndexKey: rows are rebuilt as a whole
+          <li key={index} className="writing-parallel-same">
+            {row.before}
+          </li>
+        ) : (
+          // biome-ignore lint/suspicious/noArrayIndexKey: rows are rebuilt as a whole
+          <li key={index} className={`writing-parallel-changed${picked.has(index) ? '' : ' off'}`}>
+            <label className="writing-parallel-pick">
+              <input type="checkbox" checked={picked.has(index)} onChange={() => onToggle(index)} />
+              {row.kind === 'removed'
+                ? 'Remove this paragraph'
+                : row.kind === 'added'
+                  ? 'Add this paragraph'
+                  : 'Use this paragraph'}
+            </label>
+            {row.kind === 'removed' ? (
+              <p className="writing-parallel-removed">{row.before}</p>
+            ) : (
+              <p>{row.after}</p>
+            )}
+          </li>
+        ),
+      )}
+    </ol>
   );
 }
 
@@ -818,7 +864,20 @@ export function AiPanel({
         streaming ? (
           <pre className="writing-ai-output">{proposal.output}</pre>
         ) : (
-          rows.length > 0 && (
+          rows.length > 0 &&
+          (placement === 'margin' ? (
+            <ParallelReview
+              rows={rows}
+              picked={picked}
+              onToggle={(index) =>
+                setPicked((old) => {
+                  const next = new Set(old);
+                  if (!next.delete(index)) next.add(index);
+                  return next;
+                })
+              }
+            />
+          ) : (
             <DiffReview
               rows={rows}
               picked={picked}
@@ -830,7 +889,7 @@ export function AiPanel({
                 })
               }
             />
-          )
+          ))
         )
       ) : !textual ? (
         streaming ? (

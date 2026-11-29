@@ -194,7 +194,7 @@ function Workspace({ api, root }: { api: Api; root: string }) {
     setReveal(heading ? { heading, nonce: Date.now() } : null);
   };
   const ficFolder = path ? ficOfPath(path) : null;
-  const showLeft = left && !focus;
+  const showLeft = left && !focus && !margin;
   const showRight = right && !focus && !margin && path !== null;
   return (
     <div className={`writing-view${showLeft ? ' with-left' : ''}${showRight ? ' with-right' : ''}`}>
@@ -871,7 +871,8 @@ function EditorHost({
   const lastAction = ai.last.current?.action;
   const preparing =
     ai.running && !proposal && (lastAction === 'improve' || lastAction === 'rewrite');
-  const margin = isChapter && (composer !== null || reviewing || preparing);
+  /** Review shows the suggested version side by side with the current text. */
+  const margin = isChapter && (reviewing || preparing);
   const page = useRef<HTMLDivElement>(null);
   // Measured a frame later, once the editor and the page have finished laying out.
   const measure = useCallback(() => {
@@ -1032,10 +1033,25 @@ function EditorHost({
           onSettings={onAiSettings}
           rewriting={composer !== null}
           onRewrite={() => (composer ? setComposer(null) : openComposer())}
-        />
+        >
+          {composer && (
+            <RewriteComposer
+              ai={ai}
+              config={aiConfig.data}
+              quote={composer.quote}
+              onClose={() => setComposer(null)}
+              beforeRun={() => {
+                const range = editor.current?.suggestion();
+                if (range) editor.current?.select(range.from, range.to);
+              }}
+            />
+          )}
+        </AiBar>
       )}
       {isChapter && (aiHost ? createPortal(panel, aiHost) : !margin && panel)}
       <div ref={page} className={`writing-page${margin ? ' with-margin' : ''}`}>
+        {margin && <p className="writing-col-label">Current</p>}
+        {margin && <p className="writing-col-label">Suggested</p>}
         <WritingEditor
           handle={editor}
           onGhostAccept={() => void ai.accept(ai.proposal?.output.trim() ?? '')}
@@ -1065,18 +1081,7 @@ function EditorHost({
         {margin && (
           <aside className="writing-margin" aria-label="Suggestion">
             <div className="writing-card" style={{ ['--card-top' as string]: `${top}px` }}>
-              {composer ? (
-                <RewriteComposer
-                  ai={ai}
-                  config={aiConfig.data}
-                  quote={composer.quote}
-                  onClose={() => setComposer(null)}
-                  beforeRun={() => {
-                    const range = editor.current?.suggestion();
-                    if (range) editor.current?.select(range.from, range.to);
-                  }}
-                />
-              ) : reviewing ? (
+              {reviewing ? (
                 <AiPanel ai={ai} config={aiConfig.data} onOpen={onOpen} placement="margin" />
               ) : (
                 <div className="writing-ai-panel">

@@ -27,7 +27,8 @@
 .writing-toolbar {
   grid-area: bar;
   position: sticky;
-  top: 8px;
+  /* Below the app's 48px connection bar, which is sticky too. */
+  top: calc(var(--writing-header, 48px) + 8px);
   z-index: 2;
   display: flex;
   align-items: center;
@@ -106,9 +107,9 @@
 .writing-left,
 .writing-right {
   position: sticky;
-  top: 72px;
+  top: calc(var(--writing-header, 48px) + 72px);
   align-self: start;
-  max-height: calc(100dvh - 88px);
+  max-height: calc(100dvh - var(--writing-header, 48px) - 88px);
   overflow-y: auto;
   overscroll-behavior: contain;
   min-width: 0;
@@ -415,11 +416,18 @@
 }
 
 /* AI drafting: the buttons above the editor, the proposal card, the paragraph review. */
+/* Stays in reach under the toolbar while the prose scrolls past. */
 .writing-ai-bar {
+  position: sticky;
+  top: calc(var(--writing-header, 48px) + 64px);
+  z-index: 1;
   max-width: 44rem;
-  margin: 0 auto 4px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--border);
+  margin: 0 auto 12px;
+  padding: 6px 6px 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--material-sheet);
+  backdrop-filter: var(--blur);
 }
 .writing-ai-row {
   display: flex;
@@ -507,6 +515,13 @@
 .writing-ai-rewrite {
   display: grid;
   gap: 8px;
+  margin-top: 8px;
+  padding: 12px 8px 4px;
+  border-top: 1px solid var(--border);
+  animation: writing-pop var(--dur) var(--ease-out);
+}
+.writing-ai-rewrite .writing-card-head {
+  display: none;
 }
 .writing-ai-rewrite textarea {
   width: 100%;
@@ -634,7 +649,13 @@
     max-height: none;
   }
   .writing-toolbar {
-    top: 0;
+    top: var(--writing-header, 48px);
+  }
+  .writing-ai-bar {
+    top: calc(var(--writing-header, 48px) + 52px);
+  }
+  .writing-model {
+    display: none;
   }
   .writing-crumb,
   .writing-sep {
@@ -960,8 +981,16 @@
 }
 .writing-page.with-margin {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(280px, 340px);
-  gap: 24px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 4px 32px;
+}
+.writing-col-label {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
 }
 .writing-page.with-margin .cm-content {
   margin: 0;
@@ -980,12 +1009,11 @@
   top: var(--card-top, 0);
   left: 0;
   right: 0;
-  padding: 14px;
+  padding: 12px 14px;
   border: 1px solid var(--border);
   border-left: 3px solid var(--accent);
   border-radius: var(--radius-small);
   background: var(--material-sheet);
-  box-shadow: var(--shadow-floating);
   transition: top var(--dur-sheet) var(--ease-out);
   animation: writing-pop var(--dur) var(--ease-out);
 }
@@ -994,9 +1022,54 @@
   content: "";
   position: absolute;
   top: 18px;
-  right: 100%;
-  width: 24px;
+  right: calc(100% + 3px);
+  width: 29px;
   border-top: 1px dashed var(--accent);
+}
+/* The suggested passage reads like the prose it would replace. */
+.writing-parallel {
+  display: grid;
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 60vh;
+  overflow: auto;
+  font:
+    18px / 1.7 "Source Serif 4 Variable",
+    Georgia,
+    serif;
+}
+.writing-parallel p {
+  margin: 0;
+}
+.writing-parallel-same {
+  color: var(--muted);
+}
+.writing-parallel-changed p {
+  background: var(--success-surface);
+  box-shadow: inset 0 -2px 0 var(--success);
+  border-radius: 2px;
+}
+.writing-parallel-changed.off p {
+  background: none;
+  box-shadow: none;
+  color: var(--muted);
+  text-decoration: line-through;
+  text-decoration-color: var(--control-border);
+}
+.writing-parallel-removed {
+  text-decoration: line-through;
+  color: var(--danger);
+}
+.writing-parallel-pick {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  font: 12px var(--font-body);
+  color: var(--muted);
+  cursor: pointer;
 }
 .writing-card .writing-diff {
   max-height: 50vh;
@@ -1041,6 +1114,9 @@
   }
   .writing-margin {
     order: -1;
+  }
+  .writing-col-label {
+    display: none;
   }
   .writing-card {
     position: static;
