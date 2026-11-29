@@ -1056,3 +1056,175 @@
     animation: none;
   }
 }
+
+/* Status line under the chapter: counts, daily goal, live preview. */
+.writing-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  margin-top: 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+}
+.writing-status-spacer {
+  flex: 1;
+}
+.writing-status-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.writing-goal,
+.writing-goal-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font: inherit;
+  color: inherit;
+}
+.writing-goal-button {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: transparent;
+  cursor: pointer;
+}
+.writing-goal-button:hover {
+  background: var(--fill);
+  color: var(--foreground);
+}
+.writing-goal-button:focus-visible,
+.writing-scenes button:focus-visible,
+.writing-selbar button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+}
+.writing-goal input {
+  width: 6em;
+}
+.writing-goal-button progress {
+  width: 72px;
+  height: 6px;
+  accent-color: var(--accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .writing-goal-button progress {
+    transition: all var(--dur) var(--ease-out);
+  }
+}
+
+/* Live preview: marks that stay visible are quiet. */
+.writing-editor .cm-live-dim {
+  color: var(--muted);
+  opacity: 0.6;
+}
+.writing-editor .tok-strikethrough {
+  text-decoration: line-through;
+}
+
+/* The bar above selected text. */
+.cm-tooltip:has(.writing-selbar) {
+  border: 0;
+  background: transparent;
+}
+.writing-selbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--material-sheet);
+  backdrop-filter: var(--blur);
+  font-family: inherit;
+}
+.writing-selbar button {
+  padding: 3px 8px;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: transparent;
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--foreground);
+  cursor: pointer;
+}
+.writing-selbar button:hover {
+  background: var(--fill-strong);
+}
+.writing-selbar .is-bold {
+  font-weight: 700;
+}
+.writing-selbar .is-italic {
+  font-style: italic;
+}
+.writing-selbar .is-strike {
+  text-decoration: line-through;
+}
+.writing-selbar-rule {
+  width: 1px;
+  align-self: stretch;
+  margin: 2px 4px;
+  background: var(--border);
+}
+
+/* Scene outline in the details pane. */
+.writing-scenes {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.writing-scenes li {
+  border-radius: var(--radius-small);
+}
+.writing-scenes li.is-over {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.writing-scenes li.is-current {
+  background: var(--accent-surface);
+}
+.writing-scenes button {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  color: var(--foreground);
+  cursor: pointer;
+}
+.writing-scenes button:hover {
+  background: var(--fill);
+}
+.writing-scene-title {
+  font-weight: 600;
+}
+.writing-scene-gist {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.writing-scenes li {
+  display: flex;
+  align-items: stretch;
+}
+.writing-scenes li > button {
+  flex: 1;
+  min-width: 0;
+}
+.writing-scene-grip {
+  display: flex;
+  align-items: center;
+  padding: 0 4px;
+  font-size: 11px;
+  letter-spacing: -2px;
+  color: var(--muted);
+  cursor: grab;
+  user-select: none;
+}

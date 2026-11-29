@@ -1,8 +1,8 @@
 import { autocompletion, type CompletionContext } from '@codemirror/autocomplete';
-import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
-import { markdown } from '@codemirror/lang-markdown';
+import { defaultKeymap, history, historyKeymap, isolateHistory } from '@codemirror/commands';
+import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { syntaxHighlighting } from '@codemirror/language';
-import { EditorState, Prec, StateEffect, StateField } from '@codemirror/state';
+import { Compartment, EditorState, Prec, StateEffect, StateField } from '@codemirror/state';
 import {
   Decoration,
   type DecorationSet,
@@ -16,6 +16,7 @@ import {
 } from '@codemirror/view';
 import { classHighlighter } from '@lezer/highlight';
 import { type RefObject, useEffect, useRef } from 'react';
+import { formatExtensions } from './writing-format';
 import {
   findLinks,
   linkAt,
@@ -24,6 +25,9 @@ import {
   matchNotes,
   type NoteRef,
 } from './writing-links';
+import { livePreview } from './writing-preview';
+import { refreshToolbar, selectionToolbar, type ToolbarActions } from './writing-toolbar';
+import { smartTypography } from './writing-typography';
 
 const linkMark = Decoration.mark({ class: 'cm-wikilink' });
 
@@ -118,6 +122,8 @@ export type WritingEditorHandle = {
   setSuggestion: (range: { from: number; to: number } | null) => void;
   /** The marked passage now, after any edits around it. */
   suggestion: () => { from: number; to: number } | null;
+  /** Replaces a range as one editor transaction (one undo step). */
+  replace: (from: number, to: number, insert: string) => void;
   /** The top of the line holding `pos`, in pixels from the top of the editor box. */
   topOf: (pos: number) => number;
 };
@@ -134,6 +140,14 @@ export type WritingEditorProps = {
   onGeometry?: () => void;
   /** The text loaded into the editor; remount (change `key`) to load other text. */
   initial: string;
+  /** Hide Markdown marks away from the cursor (default on). */
+  livePreview?: boolean;
+  /** `smart` turns quotes, dashes and ellipses into typographic ones as you type. */
+  typography?: 'smart' | 'straight';
+  /** Actions for the bar above a selection; leave out for none. */
+  toolbar?: ToolbarActions;
+  /** The text and selection, shortly after they change (and once when the editor opens). */
+  onSnapshot?: (state: { text: string; from: number; to: number; head: number }) => void;
   notes: NoteRef[];
   onChange: (text: string) => void;
   onOpenLink: (target: string) => void;
@@ -145,6 +159,10 @@ export function WritingEditor(props: WritingEditorProps) {
   const host = useRef<HTMLDivElement>(null);
   const latest = useRef(props);
   latest.current = props;
+  const viewRef = useRef<EditorView | null>(null);
+  const previewSlot = useRef(new Compartment());
+  const typingSlot = useRef(new Compartment());
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the editor is made once; later props reach it through `latest` and the slots below
   useEffect(() => {
     if (!host.current) return;
     const lineLink = (view: EditorView, pos: number) => {
@@ -214,8 +232,12 @@ export function WritingEditor(props: WritingEditorProps) {
               },
             ]),
           ),
+          formatExtensions,
+          previewSlot.current.of(props.livePreview === false ? [] : livePreview),
+          typingSlot.current.of(props.typography === 'smart' ? smartTypography : []),
+          selectionToolbar(() => latest.current.toolbar),
           keymap.of([...defaultKeymap, ...historyKeymap]),
-          markdown(),
+          markdown({ base: markdownLanguage }),
           syntaxHighlighting(classHighlighter),
           EditorView.lineWrapping,
           EditorView.contentAttributes.of({ 'aria-label': 'Note text', spellcheck: 'true' }),
@@ -223,6 +245,7 @@ export function WritingEditor(props: WritingEditorProps) {
           autocompletion({ override: [complete], icons: false }),
           EditorView.updateListener.of((update) => {
             if (update.docChanged) latest.current.onChange(update.state.doc.toString());
+            if (update.docChanged || update.selectionSet) schedule();
             if (update.docChanged || update.geometryChanged || update.viewportChanged)
               latest.current.onGeometry?.();
           }),
@@ -276,6 +299,17 @@ export function WritingEditor(props: WritingEditorProps) {
         ],
       }),
     });
+    viewRef.current = view;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const emit = () => {
+      const { from, to, head } = view.state.selection.main;
+      latest.current.onSnapshot?.({ text: view.state.doc.toString(), from, to, head });
+    };
+    function schedule() {
+      clearTimeout(timer);
+      timer = setTimeout(emit, 250);
+    }
+    emit();
     const handle = latest.current.handle;
     if (handle)
       handle.current = {
@@ -302,6 +336,12 @@ export function WritingEditor(props: WritingEditorProps) {
             ),
           });
         },
+        replace: (from, to, insert) =>
+          view.dispatch({
+            changes: { from, to, insert },
+            userEvent: 'input.move',
+            annotations: isolateHistory.of('full'),
+          }),
         suggestion: () => view.state.field(suggestionField),
         topOf: (pos) => {
           const at = Math.min(pos, view.state.doc.length);
@@ -326,8 +366,25 @@ export function WritingEditor(props: WritingEditorProps) {
       };
     return () => {
       if (handle) handle.current = null;
+      clearTimeout(timer);
+      viewRef.current = null;
       view.destroy();
     };
   }, []);
+  const { livePreview: preview, typography, toolbar } = props;
+  useEffect(() => {
+    viewRef.current?.dispatch({
+      effects: [
+        previewSlot.current.reconfigure(preview === false ? [] : livePreview),
+        typingSlot.current.reconfigure(typography === 'smart' ? smartTypography : []),
+      ],
+    });
+  }, [preview, typography]);
+  const hasToolbar = toolbar !== undefined;
+  const busy = toolbar?.busy;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the bar reads the latest actions
+  useEffect(() => {
+    if (viewRef.current) refreshToolbar(viewRef.current);
+  }, [hasToolbar, busy]);
   return <div className="writing-editor" ref={host} />;
 }

@@ -46,8 +46,11 @@ import {
 } from './writing-ai';
 import { WritingEditor, type WritingEditorHandle } from './writing-editor';
 import { ficFolders, matchNotes, type NoteRef, noteRefs } from './writing-links';
+import { live } from './writing-live';
 import { ficOfPath, headingOffset } from './writing-publish';
 import { createSaveQueue, type SaveState, saveAsCopy } from './writing-save';
+import { SceneOutline } from './writing-scenes';
+import { StatusLine } from './writing-status';
 import { ExportDialog, GraphView, ImportDialog, OutlineView } from './writing-views';
 import './writing.css';
 
@@ -923,6 +926,41 @@ function EditorHost({
     };
   }, [menu]);
   const busy = ai.running || ai.accepting;
+  // Live preview is a per-browser choice; typography comes from the fic's Fic.md.
+  const [livePreview, setLivePreview] = useState(() => {
+    try {
+      return window.localStorage.getItem('writing.livePreview') !== 'off';
+    } catch {
+      return true;
+    }
+  });
+  const choosePreview = (on: boolean) => {
+    setLivePreview(on);
+    try {
+      window.localStorage.setItem('writing.livePreview', on ? 'on' : 'off');
+    } catch {}
+  };
+  const fic = ficOfPath(path);
+  const ficNote = useQuery({
+    ...noteQuery(api, `${fic}/Fic.md`),
+    enabled: isChapter && fic !== null,
+    staleTime: 60_000,
+    refetchOnMount: true,
+  });
+  const typography =
+    isChapter && ficNote.data?.frontmatter?.typography !== 'straight' ? 'smart' : 'straight';
+  useEffect(() => {
+    live.attach(path, editor);
+    return () => live.detach(path);
+  }, [path]);
+  // A draft is under way or waiting for a decision: the text must stay as the draft expects.
+  const pending =
+    busy ||
+    (proposal !== null && proposal.status !== 'accepted' && proposal.status !== 'discarded');
+  useEffect(() => {
+    live.setLocked(pending);
+    return () => live.setLocked(false);
+  }, [pending]);
   const panel = (
     <AiPanel ai={ai} config={aiConfig.data} onOpen={onOpen} placement={margin ? 'side' : 'all'} />
   );
@@ -1005,6 +1043,19 @@ function EditorHost({
           onContinue={() => void ai.run({ action: 'continue' })}
           onSelectionMenu={isChapter ? (x, y) => setMenu({ x, y }) : undefined}
           onGeometry={margin ? measure : undefined}
+          livePreview={livePreview}
+          typography={typography}
+          onSnapshot={(snap) => live.set({ path, ...snap })}
+          toolbar={
+            isChapter
+              ? {
+                  busy: pending,
+                  onImprove: () => void ai.run({ action: 'improve' }),
+                  onRewrite: openComposer,
+                  onCheck: () => void ai.run({ action: 'check' }),
+                }
+              : undefined
+          }
           initial={initial}
           notes={notes}
           onChange={(text) => queue.current?.edit(text)}
@@ -1041,6 +1092,14 @@ function EditorHost({
           </aside>
         )}
       </div>
+      {isChapter && (
+        <StatusLine
+          path={path}
+          preview={livePreview}
+          onPreview={choosePreview}
+          typography={typography}
+        />
+      )}
       {menu && (
         <div
           className="writing-menu writing-context"
@@ -1164,6 +1223,12 @@ function Details({
           </dl>
         )}
       </section>
+      {isChapter && (
+        <section>
+          <h2>Scenes</h2>
+          <SceneOutline path={path} />
+        </section>
+      )}
       {isChapter && (
         <section>
           <h2>Summary</h2>
