@@ -315,6 +315,22 @@ export function appendToSection(
     const body = inherited ? `${inherited}\n${options.blank ? '\n' : ''}${addition}` : addition;
     return `${head}${head ? '\n\n' : ''}## ${heading}\n${body}\n`;
   }
+  // `- Label: value` fills an empty `- Label:` line of the section instead of repeating it.
+  const field = added.length === 1 ? /^\s*[-*]\s+([^:\n]+):\s*(\S.*)$/.exec(addition) : null;
+  if (field) {
+    const label = (field[1] as string).trim().toLowerCase();
+    for (let i = start + 1; i < end; i++) {
+      const empty = /^\s*[-*]\s+([^:\n]+):\s*$/.exec((lines[i] as string).replace(/\r$/, ''));
+      if (
+        empty &&
+        (empty[1] as string).trim().toLowerCase() === label &&
+        !/^\s+\S/.test(lines[i + 1] ?? '')
+      ) {
+        lines[i] = `${(lines[i] as string).trimEnd()} ${field[2]}`;
+        return lines.join('\n');
+      }
+    }
+  }
   let last = end - 1;
   while (last > start && (lines[last] as string).trim() === '') last--;
   const insert = options.blank && last > start ? ['', ...added] : added;

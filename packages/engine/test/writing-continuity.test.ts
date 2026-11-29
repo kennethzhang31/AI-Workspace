@@ -369,7 +369,9 @@ describe('extract to the bible', () => {
     expect(read(OVERRIDE)).toContain('The Avenger');
     const mira = read(`${FIC}/Characters/Mira.md`);
     expect(mira).toContain('type: character');
-    expect(mira).toContain('## Personality\nA young medic.');
+    expect(mira).toContain('## Summary\nA young medic.\n\n## Appearance');
+    expect(mira).toContain('role: supporting');
+    expect(mira).toContain('## Wound & Lie');
     expect(mira).not.toContain('canon:');
     expect(read('Naruto/Canon/Places/Konoha.md')).not.toContain('Walls');
   });
@@ -403,6 +405,16 @@ describe('extract to the bible', () => {
     );
     expect(appendToSection('## A\none\n', 'C', 'x', { inherited: 'old' })).toBe(
       '## A\none\n\n## C\nold\nx\n',
+    );
+    // A value for an empty "- Label:" line fills it, whatever the case.
+    expect(appendToSection('## V\n- Never says:\n- Fear:\n', 'V', '- never SAYS: sorry')).toBe(
+      '## V\n- Never says: sorry\n- Fear:\n',
+    );
+    expect(appendToSection('## V\n- Fear: dark\n', 'V', '- Fear: heights')).toBe(
+      '## V\n- Fear: dark\n- Fear: heights\n',
+    );
+    expect(appendToSection('## V\n- Fear:\n  - dark\n', 'V', '- Fear: heights')).toBe(
+      '## V\n- Fear:\n  - dark\n- Fear: heights\n',
     );
     expect(addAlias('body', 'Al', ['Base'])).toBe('---\naliases: ["Base","Al"]\n---\nbody');
     expect(addAlias('---\naliases: [Al]\n---\nbody', 'al')).toBe('---\naliases: [Al]\n---\nbody');

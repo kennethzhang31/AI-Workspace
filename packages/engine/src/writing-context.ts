@@ -5,7 +5,7 @@ import {
   type WritingRunAction,
   type WritingSummary,
 } from '@ai-workspace/shared';
-import type { LibraryEngine } from './library.js';
+import { type LibraryEngine, maskComments, stripComments } from './library.js';
 
 /**
  * Pure helpers for AI drafting: split a chapter into scenes, merge a fic note over its canon note,
@@ -147,7 +147,6 @@ interface Section {
   heading: string;
   text: string;
 }
-const stripComments = (text: string) => text.replace(/<!--[\s\S]*?-->/g, '');
 const sameHeading = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 export function sectionsOf(body: string): Section[] {
@@ -167,12 +166,24 @@ export function sectionsOf(body: string): Section[] {
     .map((section) => ({ heading: section.heading, text: section.text.trim() }))
     .filter((section) => section.heading !== '' || section.text !== '');
 }
+/** Template placeholders (a bare `- Label:`) say nothing, so they are not sent to a model. */
+const EMPTY_FIELD = /^\s*[-*]\s+[^:\n]+:\s*$/;
+const continues = (line: string | undefined) => line !== undefined && /^\s+\S/.test(line);
+/** The lines of a section without empty template fields: a bare label with no value under it. */
+const withoutEmptyFields = (text: string): string =>
+  text
+    .split('\n')
+    .filter(
+      (line, i, lines) =>
+        !(EMPTY_FIELD.test(line) && !line.includes('[[') && !continues(lines[i + 1])),
+    )
+    .join('\n')
+    .trim();
 export const renderSections = (sections: Section[]) =>
   sections
-    .map((section) =>
-      (section.heading ? `## ${section.heading}\n${section.text}` : section.text).trim(),
-    )
-    .filter(Boolean)
+    .map((section) => ({ heading: section.heading, text: withoutEmptyFields(section.text) }))
+    .filter((section) => section.text !== '')
+    .map((section) => (section.heading ? `## ${section.heading}\n${section.text}` : section.text))
     .join('\n\n');
 
 /**
@@ -347,22 +358,12 @@ export function hiddenStateLine(
 export function filterStateLines(content: string, hide: (line: string) => boolean): string {
   let fence: string | null = null;
   let inState = false;
-  let inComment = false;
+  // Comments are not text: a commented-out heading or State line changes nothing.
+  const masked = maskComments(content).split('\n');
   return content
     .split('\n')
-    .filter((line) => {
-      // Comments are not text: a commented-out heading or State line changes nothing.
-      let visible = '';
-      for (let rest = line; rest !== ''; ) {
-        const at = rest.indexOf(inComment ? '-->' : '<!--');
-        if (at < 0) {
-          if (!inComment) visible += rest;
-          break;
-        }
-        if (!inComment) visible += rest.slice(0, at);
-        rest = rest.slice(at + (inComment ? 3 : 4));
-        inComment = !inComment;
-      }
+    .filter((line, n) => {
+      const visible = masked[n] ?? line;
       if (visible.trim() === '') return true;
       const marker = /^\s*(```|~~~)/.exec(visible)?.[1];
       if (marker) fence = fence === null ? marker : fence === marker ? null : fence;
@@ -373,6 +374,78 @@ export function filterStateLines(content: string, hide: (line: string) => boolea
     .join('\n');
 }
 
+/** The Canon notes of a fic's fandoms, indexed once so many `canon:` links resolve cheaply. */
+export interface CanonIndex {
+  paths: string[];
+  byBase: Map<string, string[]>;
+  byTitle: Map<string, string[]>;
+  byAlias: Map<string, string[]>;
+  types: Map<string, unknown>;
+}
+export function canonIndex(library: LibraryEngine, fic: string | null): CanonIndex {
+  const index: CanonIndex = {
+    paths: [],
+    byBase: new Map(),
+    byTitle: new Map(),
+    byAlias: new Map(),
+    types: new Map(),
+  };
+  const add = (map: Map<string, string[]>, key: string, path: string) =>
+    map.set(key, [...(map.get(key) ?? []), path]);
+  for (const fandom of fic ? library.ficFandoms(fic) : [])
+    for (const path of library.list(`${fandom}/Canon`)) {
+      const note = library.indexed(path);
+      index.paths.push(path);
+      index.types.set(path, note?.frontmatter.type);
+      add(index.byBase, (path.split('/').pop() ?? path).replace(/\.md$/, '').toLowerCase(), path);
+      if (!note) continue;
+      add(index.byTitle, note.title.toLowerCase(), path);
+      const aliases = note.frontmatter.aliases;
+      for (const alias of Array.isArray(aliases) ? aliases : [aliases])
+        if (typeof alias === 'string') add(index.byAlias, alias.toLowerCase(), path);
+    }
+  return index;
+}
+
+/**
+ * The canon note a fic note's `canon:` link points at. Only the Canon folders of the fic's
+ * fandoms are searched, so a link never resolves to the note itself or to another fic note.
+ * An exact path always wins. Otherwise (path suffix or basename, then title, then alias), when
+ * the override has a type only notes of that type count; ties go like `library.resolve`: the
+ * shortest path, then alphabetical.
+ */
+export function resolveCanon(
+  library: LibraryEngine,
+  link: string,
+  from: string,
+  type?: unknown,
+  index?: CanonIndex,
+): string | null {
+  const target = linkTarget(link).replace(/\.md$/, '').replace(/^\/+/, '').trim();
+  if (!target) return null;
+  const fic = library.ficOf(from);
+  if (!fic) {
+    const found = library.resolve(target, from);
+    return found === from ? null : found;
+  }
+  const canon = index ?? canonIndex(library, fic);
+  const key = target.toLowerCase();
+  const slash = key.includes('/');
+  const base = key.split('/').pop() ?? key;
+  const bare = (path: string) => path.replace(/\.md$/, '');
+  const typed = (list: string[]) =>
+    typeof type === 'string' ? list.filter((path) => canon.types.get(path) === type) : list;
+  const exact = (canon.byBase.get(base) ?? []).find((path) => bare(path) === target);
+  if (exact) return exact;
+  let found = typed(canon.byBase.get(base) ?? []).filter(
+    (path) =>
+      !slash || bare(path).toLowerCase().endsWith(`/${key}`) || bare(path).toLowerCase() === key,
+  );
+  if (!found.length && !slash) found = typed(canon.byTitle.get(key) ?? []);
+  if (!found.length && !slash) found = typed(canon.byAlias.get(key) ?? []);
+  return found.sort((x, y) => x.length - y.length || collator.compare(x, y))[0] ?? null;
+}
+
 /** A note as the AI should see it for a scene: merged over canon, State as of this chapter. */
 export function noteForScene(
   library: LibraryEngine,
@@ -380,6 +453,7 @@ export function noteForScene(
   chapter: string,
   inScope: (path: string) => boolean = () => true,
   showPath = false,
+  canonIdx?: CanonIndex,
 ): ResolvedNote | null {
   const note = library.indexed(path);
   if (!note) return null;
@@ -388,7 +462,9 @@ export function noteForScene(
   let sections = sectionsOf(note.body);
   const canonLink =
     typeof note.frontmatter.canon === 'string' ? linkTarget(note.frontmatter.canon) : '';
-  const canonPath = canonLink ? library.resolve(canonLink, path) : null;
+  const canonPath = canonLink
+    ? resolveCanon(library, canonLink, path, note.frontmatter.type, canonIdx)
+    : null;
   const canon =
     canonPath && canonPath !== path && inScope(canonPath) ? library.indexed(canonPath) : null;
   if (canon) {
@@ -469,6 +545,135 @@ const clip = (text: string, max: number, keep: 'start' | 'end' = 'start') =>
     : keep === 'start'
       ? `${text.slice(0, max)}\n… [cut]`
       : `[cut] …\n${text.slice(-max)}`;
+const BEFORE_MAX = 9000;
+const AFTER_MAX = 3000;
+const MENTION_TYPES = new Set(['character', 'place', 'faction', 'item', 'lore']);
+const MIN_NAME = 3;
+const MIN_CJK_NAME = 2;
+const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const CJK_ONLY = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+$/u;
+const WORD_CLASS = '[\\p{L}\\p{N}\\p{M}_]';
+const WORD_CHAR = new RegExp(`^${WORD_CLASS}$`, 'u');
+const MASKED = '\u0001';
+/** NFC, straight apostrophes and single spaces: the form names and texts are compared in. */
+const plainForm = (text: string) =>
+  text
+    .normalize('NFC')
+    .replace(/[\u2019\u02bc]/g, "'")
+    .replace(/\s+/g, ' ');
+/**
+ * Finds the notes in scope whose title or alias occurs as a whole word in a text (comments,
+ * inline code and [[links]] ignored), in order of first occurrence. An override note answers to
+ * its canon note's names too.
+ */
+function mentionFinder(
+  library: LibraryEngine,
+  scope: ReturnType<typeof ficScope>,
+  canonPaths: CanonIndex,
+) {
+  const byName = new Map<string, string[]>();
+  const candidates = [...new Set(scope.roots.flatMap((root) => library.list(root)))].filter(
+    (path) => !isChapter(path) && scope.has(path),
+  );
+  const stringsOf = (value: unknown): string[] =>
+    (Array.isArray(value) ? value : [value]).filter(
+      (item): item is string => typeof item === 'string',
+    );
+  const shadowed = new Set<string>();
+  const entries: { path: string; type: unknown; names: string[] }[] = [];
+  for (const path of candidates) {
+    const note = library.indexed(path);
+    if (!note) continue;
+    const names = [note.title, ...stringsOf(note.frontmatter.aliases)];
+    let type = note.frontmatter.type;
+    const link =
+      typeof note.frontmatter.canon === 'string' ? linkTarget(note.frontmatter.canon) : '';
+    const target = link ? resolveCanon(library, link, path, type, canonPaths) : null;
+    const base = target && candidates.includes(target) ? library.indexed(target) : null;
+    if (target && base) {
+      shadowed.add(target);
+      names.push(base.title, ...stringsOf(base.frontmatter.aliases));
+      type ??= base.frontmatter.type;
+    }
+    entries.push({ path, type, names });
+  }
+  for (const { path, type, names } of entries) {
+    if (shadowed.has(path) || !MENTION_TYPES.has(String(type))) continue;
+    for (const name of names) {
+      const word = plainForm(name).trim();
+      if (word.length < (CJK_ONLY.test(word) ? MIN_CJK_NAME : MIN_NAME)) continue;
+      const paths = byName.get(word) ?? [];
+      if (!paths.includes(path)) paths.push(path);
+      byName.set(word, paths);
+    }
+  }
+  if (!byName.size) return () => [] as string[];
+  // Names are looked up by their first word, or by their first two words when they have them,
+  // so a text is scanned once however many notes exist. Names in CJK or starting with a symbol
+  // are looked up by their first two characters.
+  const WORDS = new RegExp(`${WORD_CLASS}+`, 'gu');
+  const TWO = new RegExp(`${WORD_CLASS}+[^\\p{L}\\p{N}\\p{M}_]{1,4}${WORD_CLASS}+`, 'uy');
+  const LEADING = new RegExp(`^${WORD_CLASS}+`, 'u');
+  const byFirst = new Map<string, string[]>();
+  const byTwo = new Map<string, string[]>();
+  const byChars = new Map<string, string[]>();
+  const put = (map: Map<string, string[]>, key: string, name: string) =>
+    map.set(key, [...(map.get(key) ?? []), name]);
+  const twoOf = (text: string, at: number) => {
+    TWO.lastIndex = at;
+    return TWO.exec(text)?.[0];
+  };
+  for (const name of [...byName.keys()].sort((x, y) => y.length - x.length)) {
+    const first = LEADING.exec(name)?.[0];
+    const two = first && !CJK_CHAR.test(name) ? twoOf(name, 0) : undefined;
+    if (!first || CJK_CHAR.test(name)) put(byChars, name.slice(0, 2), name);
+    else if (two && name.startsWith(two)) put(byTwo, two, name);
+    else put(byFirst, first, name);
+  }
+  const isWord = (char: string | undefined) => char !== undefined && WORD_CHAR.test(char);
+  const latin = (char: string | undefined) => isWord(char) && !CJK_CHAR.test(char as string);
+  const maskRuns = (text: string, pattern: RegExp) =>
+    text.replace(pattern, (match) => MASKED.repeat(match.length));
+  return (text: string): string[] => {
+    const nfc = text.normalize('NFC');
+    const masked = maskComments(nfc);
+    // What a comment masked is replaced by a mark, so words either side never join up.
+    let marked = '';
+    for (let i = 0; i < nfc.length; i++)
+      marked += masked[i] === nfc[i] ? nfc[i] : /\s/.test(nfc[i] as string) ? nfc[i] : MASKED;
+    const plain = plainForm(
+      maskRuns(maskRuns(marked, /\[\[[^\]\n]*\]\]/g), /(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)/g),
+    );
+    const wholeAt = (name: string, at: number) =>
+      plain.startsWith(name, at) &&
+      !(latin(name[0]) && isWord(plain[at - 1])) &&
+      !(latin(name.at(-1)) && isWord(plain[at + name.length]));
+    const longest = (names: string[] | undefined, at: number) =>
+      names?.find((name) => wholeAt(name, at));
+    const hits: { at: number; name: string }[] = [];
+    for (const token of plain.matchAll(WORDS)) {
+      const at = token.index;
+      const two = twoOf(plain, at);
+      const a = two ? longest(byTwo.get(two), at) : undefined;
+      const b = longest(byFirst.get(token[0]), at);
+      const name = a && (!b || a.length >= b.length) ? a : b;
+      if (name) hits.push({ at, name });
+    }
+    for (let at = 0; at < plain.length - 1; at++) {
+      const name = longest(byChars.get(plain.slice(at, at + 2)), at);
+      if (name) hits.push({ at, name });
+    }
+    // A longer name hides the shorter names that lie inside it.
+    const found: string[] = [];
+    let covered = 0;
+    for (const { at, name } of hits.sort((x, y) => x.at - y.at || y.name.length - x.name.length)) {
+      if (at + name.length <= covered) continue;
+      covered = at + name.length;
+      for (const path of byName.get(name) ?? []) if (!found.includes(path)) found.push(path);
+    }
+    return found;
+  };
+}
 const invalid = (message: string) => new WorkspaceError(400, message, 'invalid_request');
 
 /** Where the output of an action lands, and the text it replaces. */
@@ -561,7 +766,14 @@ export function assemble(input: AssembleInput): Assembled {
   if (!fic) throw invalid('This chapter is not inside a fic folder');
   const content = lineFeeds(library.read(path).content);
   const scope = ficScope(library, fic);
-  const scene = sceneAt(content, input.offset);
+  const scene = sceneAt(
+    content,
+    (input.action === 'improve' || input.action === 'rewrite') &&
+      input.selection &&
+      input.selection.to > input.selection.from
+      ? Math.min(Math.max(input.selection.from, 0), content.length)
+      : input.offset,
+  );
   const picked = target(content, scene, input);
   if (picked.original.length > PASSAGE_MAX) throw invalid('Select a shorter passage');
   const ficNote = library.indexed(`${fic}/Fic.md`);
@@ -577,6 +789,7 @@ export function assemble(input: AssembleInput): Assembled {
   const json = input.action === 'check' || input.action === 'extract';
   const light = input.action === 'summarize';
   const point = canonPoint(library, fic);
+  const canonPaths = canonIndex(library, light ? null : fic);
 
   const system = [
     json
@@ -636,6 +849,23 @@ export function assemble(input: AssembleInput): Assembled {
       keep: 'start',
     });
 
+  const improving = input.action === 'improve' || input.action === 'rewrite';
+  const windowBefore = clip(
+    content
+      .slice(scene.bodyStart, Math.min(Math.max(picked.range.from, scene.bodyStart), scene.end))
+      .trim(),
+    BEFORE_MAX,
+    'end',
+  );
+  const windowAfter = clip(
+    content
+      .slice(Math.min(Math.max(picked.range.to, scene.bodyStart), scene.end), scene.end)
+      .trim(),
+    AFTER_MAX,
+  );
+  const mentionTexts = improving
+    ? [picked.original, windowBefore, windowAfter]
+    : inPlay.map((item) => item.body);
   // Notes for the people and places of the scene, and anything the scene text links to.
   const names = inPlay.flatMap((item) => [
     ...cardNames(item.card.pov),
@@ -650,18 +880,31 @@ export function assemble(input: AssembleInput): Assembled {
   const seen = new Set<string>();
   const noted: ResolvedNote[] = [];
   const outside: string[] = [];
+  // A note counts as seen only once it is added, so one dropped by the cap can still reach Hard lore.
+  const take = (resolved: string) => {
+    if (noted.length >= 12) return;
+    const note = noteForScene(library, resolved, path, scope.has, json, canonPaths);
+    if (!note) return;
+    seen.add(resolved);
+    noted.push(note);
+  };
   for (const name of light ? [] : names) {
     const resolved = library.resolve(name, path);
     if (!resolved || seen.has(resolved) || isChapter(resolved) || resolved === `${fic}/Fic.md`)
       continue;
-    seen.add(resolved);
     // A link out of the fic's scope is named, never read.
     if (!scope.has(resolved)) {
+      seen.add(resolved);
       outside.push(name);
       continue;
     }
-    const note = noteForScene(library, resolved, path, scope.has, json);
-    if (note && noted.length < 12) noted.push(note);
+    take(resolved);
+  }
+  // Then notes named in plain text: the passage first, then the text around it.
+  if (!light) {
+    const mentioned = mentionFinder(library, scope, canonPaths);
+    for (const source of mentionTexts)
+      for (const resolved of mentioned(source)) if (!seen.has(resolved)) take(resolved);
   }
   add({
     label: 'Notes',
@@ -680,7 +923,7 @@ export function assemble(input: AssembleInput): Assembled {
     const resolved = library.resolve(name, path);
     const note =
       resolved && !seen.has(resolved) && scope.has(resolved)
-        ? noteForScene(library, resolved, path, scope.has, json)
+        ? noteForScene(library, resolved, path, scope.has, json, canonPaths)
         : null;
     return { name, note };
   });
@@ -705,7 +948,7 @@ export function assemble(input: AssembleInput): Assembled {
         !seen.has(candidate) &&
         scope.has(candidate)
       ) {
-        const resolved = noteForScene(library, candidate, path, scope.has, json);
+        const resolved = noteForScene(library, candidate, path, scope.has, json, canonPaths);
         if (resolved) lore.push(resolved);
       }
     }
@@ -803,7 +1046,16 @@ export function assemble(input: AssembleInput): Assembled {
       cut: 5,
       keep: 'start',
     });
-  } else if (input.action === 'improve' || input.action === 'rewrite' || json || light) {
+  } else if (improving || json || light) {
+    if (improving)
+      add({
+        label: 'Text before the passage',
+        tag: 'text_before',
+        text: windowBefore,
+        sources: [path],
+        cut: 5,
+        keep: 'end',
+      });
     add({
       label: light ? 'Chapter text' : 'Passage',
       tag: 'passage',
@@ -812,14 +1064,14 @@ export function assemble(input: AssembleInput): Assembled {
       cut: 0,
       keep: 'start',
     });
-    if (!json && !light)
+    if (improving)
       add({
-        label: 'Scene text',
-        tag: 'scene_text',
-        text: clip(content.slice(scene.bodyStart, scene.end).trim(), CURRENT_MAX, 'end'),
+        label: 'Text after the passage',
+        tag: 'text_after',
+        text: windowAfter,
         sources: [path],
-        cut: 5,
-        keep: 'end',
+        cut: 4.5,
+        keep: 'start',
       });
   } else if (input.mode === 'prose') {
     add({
@@ -837,9 +1089,9 @@ export function assemble(input: AssembleInput): Assembled {
       case 'continue':
         return 'Continue the scene directly after the end of the text so far, about 300 to 600 words. Do not repeat or summarise existing text. Start a new paragraph unless the text so far stops mid-sentence.';
       case 'improve':
-        return 'Improve the passage: tighten the prose, fix rhythm and clarity, keep the events, voice, point of view, tense and rough length. Keep the paragraph breaks (blank lines) where they are, so each paragraph can be reviewed on its own. Output only the revised passage.';
+        return 'Improve the passage: tighten the prose, fix rhythm and clarity, keep the events, voice, point of view, tense and rough length. Keep the paragraph breaks (blank lines) where they are, so each paragraph can be reviewed on its own. The passage sits between the text before and the text after: make it flow from the text before and into the text after, and do not repeat or rewrite them. Output only the revised passage.';
       case 'rewrite':
-        return `Rewrite the passage as the author instructs: ${(input.instruction ?? '').trim()}\nKeep paragraphs separated by blank lines. Output only the rewritten passage.`;
+        return `Rewrite the passage as the author instructs: ${(input.instruction ?? '').trim()}\nKeep paragraphs separated by blank lines. The passage sits between the text before and the text after: make it flow from the text before and into the text after, and do not repeat or rewrite them. Output only the rewritten passage.`;
       case 'check':
         return `Check the passage for continuity against the notes, hard lore, character state, canon timeline and the voice the author has established. Divergences recorded in the fic's own notes (notes in the fic folder that replace canon) are intentional, not errors: do not report them. Report only real contradictions with the notes, and cite the paths of the notes involved (each note shows its Path). Do not invent canon, and do not report style preferences. Answer with one JSON object and nothing else: {"issues":[{"quote":"exact text copied from the passage","problem":"what contradicts what","notes":["note paths"],"severity":"error or warning","suggestion":"optional fix"}]}. If there is nothing to report, answer {"issues":[]}.`;
       case 'extract':

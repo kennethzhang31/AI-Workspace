@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { Store } from '@ai-workspace/db';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
-import { createLibraryEngine, type LibraryEngine } from '../src/library.js';
+import { createLibraryEngine, type LibraryEngine, MAJOR_HEADINGS } from '../src/library.js';
 
 let dir: string;
 let store: Store;
@@ -101,6 +101,81 @@ describe('writing and history', () => {
   });
 });
 
+describe('character templates', () => {
+  const headings = (text: string) => [...text.matchAll(/^## (.+)$/gm)].map((m) => m[1]);
+  it('makes the Major template by default and the Minor one on request', () => {
+    const major = lib.read(
+      lib.create({ kind: 'canon-note', fandom: 'W', title: 'A', type: 'Characters' }).path,
+    );
+    expect(headings(major.content)).toEqual(MAJOR_HEADINGS);
+    expect(major.frontmatter).toMatchObject({ type: 'character', role: 'supporting', age: '' });
+    expect(Object.keys(major.frontmatter)).toEqual([
+      'type',
+      'aliases',
+      'role',
+      'age',
+      'pronouns',
+      'occupation',
+      'affiliation',
+      'origin',
+    ]);
+    const minor = lib.read(
+      lib.create({
+        kind: 'canon-note',
+        fandom: 'W',
+        title: 'B',
+        type: 'Characters',
+        template: 'minor',
+      }).path,
+    );
+    expect(headings(minor.content)).toEqual([
+      'Summary',
+      'Appearance',
+      'Voice',
+      'Relationships',
+      'State',
+    ]);
+    expect(minor.frontmatter.role).toBe('minor');
+    expect(minor.outgoing.map((o) => o.target)).toEqual([]);
+  });
+  it('refuses a template on other types', () => {
+    expect(
+      code(() =>
+        lib.create({
+          kind: 'canon-note',
+          fandom: 'W',
+          title: 'P',
+          type: 'Places',
+          template: 'minor',
+        }),
+      ),
+    ).toBe(400);
+  });
+  it('treats only closed comments outside code as comments', () => {
+    put('W/Canon/Characters/D.md', '<!-- open [[A]]\n[[B]]');
+    expect(lib.read('W/Canon/Characters/D.md').outgoing.map((o) => o.target)).toEqual(['A', 'B']);
+    put('W/Canon/Characters/E.md', '`<!--` [[A]] <!-- [[B]] -->');
+    expect(lib.read('W/Canon/Characters/E.md').outgoing.map((o) => o.target)).toEqual(['A']);
+    put('W/Canon/Characters/F.md', '<!--\n```\n-->\n[[A]]\n```\n[[B]]\n```\n[[C]]');
+    expect(lib.read('W/Canon/Characters/F.md').outgoing.map((o) => o.target)).toEqual(['A', 'C']);
+  });
+  it('scans many comments in linear time', () => {
+    const started = performance.now();
+    put('W/Canon/Characters/G.md', 'a [[X]] <!-- c -->\n'.repeat(20_000));
+    const note = lib.read('W/Canon/Characters/G.md');
+    expect(note.outgoing).toHaveLength(1);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+  it('ignores links inside HTML comments, even across lines', () => {
+    put('W/Canon/Characters/C.md', 'a [[X]] <!-- [[Y]]\n[[Z]] --> b [[V]] <!-- [[Q]] --> [[R]]');
+    expect(lib.read('W/Canon/Characters/C.md').outgoing.map((o) => o.target)).toEqual([
+      'X',
+      'V',
+      'R',
+    ]);
+  });
+});
+
 describe('templates, links, search', () => {
   it('creates a fic, canon note and chapter', () => {
     const fic = lib.create({ kind: 'fic', fandom: 'Naruto', title: 'Dawn' });
@@ -117,6 +192,7 @@ describe('templates, links, search', () => {
     });
     expect(note.path).toBe('Naruto/Canon/Characters/Sasuke.md');
     expect(lib.read(note.path).content).toContain('## Voice');
+    expect(lib.read(note.path).outgoing.map((o) => o.target)).toEqual([]);
     const chapter = lib.create({ kind: 'chapter', fandom: 'Naruto', ficTitle: 'Dawn' });
     expect(chapter.path).toBe('Naruto/Fics/Dawn/Chapters/02 Chapter 2.md');
     expect(lib.create({ kind: 'fic', fandom: 'Crossovers', title: 'Mix' }).path).toBe(

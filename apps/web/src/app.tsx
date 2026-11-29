@@ -1005,7 +1005,7 @@ function Dashboard({
             {deleteError}
           </p>
         )}
-        {view !== 'home' && (view !== 'build' || !data || (!routeProjectId && !project)) && (
+        {view !== 'home' && view !== 'writing' && (view !== 'build' || !data || (!routeProjectId && !project)) && (
           <PageTitle view={view} />
         )}
         {view === 'home' && (

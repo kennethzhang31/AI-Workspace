@@ -12,6 +12,7 @@ import type {
   WritingSettings,
 } from '@ai-workspace/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import type { ReactNode } from 'react';
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, type createApi } from './api';
 import { Button } from './button';
@@ -37,6 +38,9 @@ const GROUP_LABEL: Record<WritingGroup, string> = {
   check: 'Canon check',
   extract: 'Extract and summarize',
 };
+const GROUPS = ['draft', 'improve', 'check', 'extract'] as const;
+const choiceText = (choice: WritingChoice) =>
+  `${BACKEND_LABEL[choice.backend]} · ${choice.model ?? (choice.backend === 'chat' ? 'default model' : 'runtime default')}`;
 const ACTION_LABEL: Record<WritingAction, string> = {
   draft: 'Draft',
   continue: 'Continue',
@@ -407,102 +411,200 @@ export function RunBackendPicker({
 }
 
 /** The buttons above the editor. Rewrite asks what to change first. */
+/** The rewrite box, shown in the margin beside the passage it rewrites. */
+export function RewriteComposer({
+  ai,
+  config,
+  quote,
+  onClose,
+  beforeRun,
+}: {
+  ai: WritingAi;
+  config: WritingConfig | undefined;
+  /** The selected passage, or empty when nothing is selected. */
+  quote: string;
+  onClose: () => void;
+  /** Runs just before the rewrite starts, to put the selection back on the passage. */
+  beforeRun?: () => void;
+}) {
+  const [instruction, setInstruction] = useState('');
+  const [override, setOverride] = useState<WritingChoice | null>(null);
+  const busy = ai.running || ai.accepting;
+  return (
+    <form
+      className="writing-ai-rewrite"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!instruction.trim() || !quote) return;
+        beforeRun?.();
+        void ai.run({
+          action: 'rewrite',
+          instruction: instruction.trim(),
+          ...(override ? { backend: override } : {}),
+        });
+        onClose();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') onClose();
+      }}
+    >
+      <p className="writing-card-head">
+        <strong>Rewrite</strong>
+      </p>
+      {quote ? (
+        <blockquote className="writing-quote">{quote}</blockquote>
+      ) : (
+        <p className="fine">Select a passage in the text first.</p>
+      )}
+      <label htmlFor="ai-rewrite" className="fine">
+        How should it change?
+      </label>
+      <textarea
+        id="ai-rewrite"
+        // biome-ignore lint/a11y/noAutofocus: the box opens because the person asked to type here
+        autoFocus
+        rows={2}
+        value={instruction}
+        onChange={(event) => setInstruction(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && !event.shiftKey) {
+            event.preventDefault();
+            event.currentTarget.form?.requestSubmit();
+          }
+        }}
+        maxLength={2000}
+        placeholder="Make it colder and shorter"
+      />
+      <RunBackendPicker config={config} value={override} onChange={setOverride} />
+      <div className="writing-actions writing-card-actions">
+        <Button type="button" variant="secondary" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button type="submit" disabled={busy || !quote || !instruction.trim()}>
+          Rewrite
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 export function AiBar({
   ai,
   config,
   onSettings,
+  rewriting = false,
+  onRewrite,
+  children,
 }: {
   ai: WritingAi;
   config: WritingConfig | undefined;
   onSettings: () => void;
+  /** The rewrite box is open beside the text. */
+  rewriting?: boolean;
+  onRewrite?: () => void;
+  /** The rewrite box, shown under the buttons while it is open. */
+  children?: ReactNode;
 }) {
-  const [rewriting, setRewriting] = useState(false);
-  const [instruction, setInstruction] = useState('');
-  const [override, setOverride] = useState<WritingChoice | null>(null);
   const busy = ai.running || ai.accepting;
-  const go = (options: AiRun) =>
-    void ai.run({ ...options, ...(override ? { backend: override } : {}) });
+  const go = (options: AiRun) => void ai.run(options);
   return (
     <div className="writing-ai-bar">
-      <div className="writing-actions" role="toolbar" aria-label="AI drafting">
-        <Button
-          variant="secondary"
-          disabled={busy}
-          onClick={() => go({ action: 'draft', mode: 'beats' })}
-        >
-          Draft beats
-        </Button>
-        <Button
-          variant="secondary"
-          disabled={busy}
-          onClick={() => go({ action: 'draft', mode: 'prose' })}
-        >
-          Draft prose
-        </Button>
-        <Button
-          variant="secondary"
-          disabled={busy}
-          title="Ctrl+Enter"
-          onClick={() => go({ action: 'continue' })}
-        >
-          Continue
-        </Button>
-        <Button variant="secondary" disabled={busy} onClick={() => go({ action: 'improve' })}>
-          Improve
-        </Button>
-        <Button
-          variant="secondary"
-          aria-expanded={rewriting}
-          disabled={busy}
-          onClick={() => setRewriting(!rewriting)}
-        >
-          Rewrite…
-        </Button>
-        <Button variant="secondary" disabled={busy} onClick={() => go({ action: 'check' })}>
-          Check canon
-        </Button>
-        <Button
-          variant="secondary"
-          disabled={busy}
-          onClick={() => go({ action: 'check', scope: 'chapter' })}
-        >
-          Check chapter
-        </Button>
-        <Button
-          variant="secondary"
-          disabled={busy}
-          onClick={() => go({ action: 'extract', scope: 'chapter' })}
-        >
-          Update bible
-        </Button>
-        <Button variant="secondary" onClick={onSettings}>
-          AI settings
-        </Button>
-      </div>
-      {rewriting && (
-        <form
-          className="writing-ai-rewrite"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!instruction.trim()) return;
-            go({ action: 'rewrite', instruction: instruction.trim() });
-            setRewriting(false);
-          }}
-        >
-          <label htmlFor="ai-rewrite">Select a passage, then say how to rewrite it</label>
-          <input
-            id="ai-rewrite"
-            value={instruction}
-            onChange={(event) => setInstruction(event.target.value)}
-            maxLength={2000}
-            placeholder="Make it colder and shorter"
-          />
-          <RunBackendPicker config={config} value={override} onChange={setOverride} />
-          <Button type="submit" disabled={busy || !instruction.trim()}>
-            Rewrite
+      <div className="writing-ai-row">
+        <div className="writing-actions" role="toolbar" aria-label="AI drafting">
+          <Button
+            variant="secondary"
+            className="writing-chip"
+            disabled={busy}
+            title="Ctrl+Enter"
+            onClick={() => go({ action: 'continue' })}
+          >
+            Continue
           </Button>
-        </form>
-      )}
+          <Button
+            variant="secondary"
+            className="writing-chip"
+            disabled={busy}
+            onClick={() => go({ action: 'draft', mode: 'prose' })}
+          >
+            Draft prose
+          </Button>
+          <Button
+            variant="secondary"
+            className="writing-chip"
+            disabled={busy}
+            onClick={() => go({ action: 'improve' })}
+          >
+            Improve
+          </Button>
+          <Button
+            variant="secondary"
+            className="writing-chip"
+            aria-expanded={rewriting}
+            disabled={busy}
+            onClick={onRewrite}
+          >
+            Rewrite…
+          </Button>
+          <details className="writing-more">
+            <summary className="button button-secondary writing-chip">More</summary>
+            <div
+              className="writing-menu"
+              role="menu"
+              onClick={(event) => event.currentTarget.closest('details')?.removeAttribute('open')}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy}
+                onClick={() => go({ action: 'draft', mode: 'beats' })}
+              >
+                Draft beats
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy}
+                onClick={() => go({ action: 'check' })}
+              >
+                Check canon
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy}
+                onClick={() => go({ action: 'check', scope: 'chapter' })}
+              >
+                Check chapter
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy}
+                onClick={() => go({ action: 'extract', scope: 'chapter' })}
+              >
+                Update bible
+              </button>
+              <hr />
+              <button type="button" role="menuitem" onClick={onSettings}>
+                AI settings…
+              </button>
+            </div>
+          </details>
+        </div>
+        {config && (
+          <button
+            type="button"
+            className="fine writing-model"
+            title={GROUPS.map(
+              (group) => `${GROUP_LABEL[group]}: ${choiceText(config.settings.actions[group])}`,
+            ).join('\n')}
+            onClick={onSettings}
+          >
+            Draft: {choiceText(config.settings.actions.draft)}
+          </button>
+        )}
+      </div>
+      {children}
     </div>
   );
 }
@@ -524,6 +626,47 @@ function Words({ before, after }: { before: string; after: string }) {
         ),
       )}
     </p>
+  );
+}
+
+/** The suggested version as clean prose, one block per paragraph, beside the current text. */
+function ParallelReview({
+  rows,
+  picked,
+  onToggle,
+}: {
+  rows: DiffRow[];
+  picked: ReadonlySet<number>;
+  onToggle: (index: number) => void;
+}) {
+  return (
+    <ol className="writing-parallel">
+      {rows.map((row, index) =>
+        row.kind === 'same' ? (
+          // biome-ignore lint/suspicious/noArrayIndexKey: rows are rebuilt as a whole
+          <li key={index} className="writing-parallel-same">
+            {row.before}
+          </li>
+        ) : (
+          // biome-ignore lint/suspicious/noArrayIndexKey: rows are rebuilt as a whole
+          <li key={index} className={`writing-parallel-changed${picked.has(index) ? '' : ' off'}`}>
+            <label className="writing-parallel-pick">
+              <input type="checkbox" checked={picked.has(index)} onChange={() => onToggle(index)} />
+              {row.kind === 'removed'
+                ? 'Remove this paragraph'
+                : row.kind === 'added'
+                  ? 'Add this paragraph'
+                  : 'Use this paragraph'}
+            </label>
+            {row.kind === 'removed' ? (
+              <p className="writing-parallel-removed">{row.before}</p>
+            ) : (
+              <p>{row.after}</p>
+            )}
+          </li>
+        ),
+      )}
+    </ol>
   );
 }
 
@@ -621,12 +764,19 @@ export function AiPanel({
   ai,
   config,
   onOpen,
+  placement = 'all',
 }: {
   ai: WritingAi;
   config: WritingConfig | undefined;
   onOpen: (path: string) => void;
+  /**
+   * Where this copy sits. `side` leaves improve and rewrite results to the margin beside the
+   * text; `margin` shows only that result, as a card. `all` shows everything in one place.
+   */
+  placement?: 'all' | 'side' | 'margin';
 }) {
-  const { proposal } = ai;
+  const proposal =
+    placement === 'side' && ai.proposal && isReview(ai.proposal) ? null : ai.proposal;
   const [retry, setRetry] = useState<WritingChoice | null>(null);
   const rows = useMemo(
     () =>
@@ -658,14 +808,17 @@ export function AiPanel({
   if (!proposal)
     return (
       <div className="writing-ai-panel">
-        {ai.running && <p className="fine">Preparing the draft…</p>}
+        {placement === 'side' && ai.proposal && (
+          <p className="fine">The suggestion is shown beside the text.</p>
+        )}
+        {ai.running && !ai.proposal && <p className="fine">Preparing the draft…</p>}
         {ai.info && <output className="fine">{ai.info}</output>}
         {ai.error && (
           <p role="alert" className="error">
             {ai.error}
           </p>
         )}
-        {!ai.running && !ai.error && (
+        {!ai.running && !ai.error && !ai.proposal && (
           <p className="fine">
             Draft beats or prose from the scene card, continue at the cursor, or improve a
             selection. Nothing changes until you accept.
@@ -711,7 +864,20 @@ export function AiPanel({
         streaming ? (
           <pre className="writing-ai-output">{proposal.output}</pre>
         ) : (
-          rows.length > 0 && (
+          rows.length > 0 &&
+          (placement === 'margin' ? (
+            <ParallelReview
+              rows={rows}
+              picked={picked}
+              onToggle={(index) =>
+                setPicked((old) => {
+                  const next = new Set(old);
+                  if (!next.delete(index)) next.add(index);
+                  return next;
+                })
+              }
+            />
+          ) : (
             <DiffReview
               rows={rows}
               picked={picked}
@@ -723,7 +889,7 @@ export function AiPanel({
                 })
               }
             />
-          )
+          ))
         )
       ) : !textual ? (
         streaming ? (
@@ -793,9 +959,14 @@ export function AiPanel({
         </p>
       )}
       <SeesPanel proposal={proposal} />
-      {results}
+      {placement !== 'margin' && results}
     </div>
   );
+}
+
+/** Improve and rewrite: results reviewed paragraph by paragraph beside the passage. */
+export function isReview(proposal: WritingProposal) {
+  return proposal.action === 'improve' || proposal.action === 'rewrite';
 }
 
 /** Canon check results: each issue selects its text, cites notes, and can start a rewrite. */
@@ -1077,7 +1248,7 @@ export function AiSettingsDialog({
   return (
     <Modal
       title="AI settings"
-      id="writing-ai-settings"
+      id="writing-ai-settings" className="writing-dialog"
       open={open}
       pending={save.isPending}
       onClose={onClose}
@@ -1095,7 +1266,7 @@ export function AiSettingsDialog({
           }}
         >
           <fieldset disabled={save.isPending}>
-            {(['draft', 'improve', 'check', 'extract'] as const).map((group) => (
+            {GROUPS.map((group) => (
               <GroupRow
                 key={group}
                 api={api}
@@ -1149,6 +1320,8 @@ function GroupRow({
     value.backend === 'chat'
       ? (chat?.models ?? [])
       : (models.data?.models.map((model) => model.id) ?? []);
+  // A runtime with no listed models (or a failed list) takes a typed model id instead.
+  const typed = runtime !== null && !models.isLoading && options.length === 0;
   return (
     <div className="writing-ai-group">
       <label htmlFor={`ai-${group}-backend`}>{GROUP_LABEL[group]}</label>
@@ -1174,19 +1347,44 @@ function GroupRow({
       <label htmlFor={`ai-${group}-model`} className="fine">
         Model
       </label>
-      <select
-        id={`ai-${group}-model`}
-        value={value.model ?? ''}
-        onChange={(event) =>
-          onChange({ backend: value.backend, model: event.target.value || null })
-        }
-      >
-        {value.backend !== 'chat' && <option value="">The runtime's default</option>}
-        {value.model && !options.includes(value.model) && <option>{value.model}</option>}
-        {options.map((model) => (
-          <option key={model}>{model}</option>
-        ))}
-      </select>
+      {typed ? (
+        <input
+          id={`ai-${group}-model`}
+          value={value.model ?? ''}
+          onChange={(event) =>
+            onChange({ backend: value.backend, model: event.target.value.trim() || null })
+          }
+          placeholder="The runtime's default"
+          maxLength={200}
+        />
+      ) : (
+        <select
+          id={`ai-${group}-model`}
+          value={value.model ?? ''}
+          onChange={(event) =>
+            onChange({ backend: value.backend, model: event.target.value || null })
+          }
+        >
+          {value.backend !== 'chat' && <option value="">The runtime's default</option>}
+          {value.model && !options.includes(value.model) && <option>{value.model}</option>}
+          {options.map((model) => (
+            <option key={model}>{model}</option>
+          ))}
+        </select>
+      )}
+      {typed && (
+        <p className={models.isError ? 'error fine' : 'fine'}>
+          {models.isError
+            ? `Could not list models: ${errorText(models.error)}. Type a model id, or leave it empty.`
+            : 'No models found. Type a model id, or leave it empty.'}
+        </p>
+      )}
+      {value.backend === 'chat' && options.length <= 1 && (
+        <p className="fine">
+          Chat models come from AI_WORKSPACE_CHAT_MODELS in the engine's .env (comma-separated);
+          restart the engine after changing it.
+        </p>
+      )}
     </div>
   );
 }
